@@ -8,6 +8,7 @@ import type { PrismaClient } from "../../src/generated/prisma/client.ts";
 import { reportSnapshotAudit } from "../../src/modules/profit-reports/profit-reports.schema.ts";
 import { buildDemoData, DEMO_MARKER, DEMO_VERSION } from "./demo-data.ts";
 import type { DemoData } from "./data-types.ts";
+import { assertLegacyProfitSnapshot } from "./legacy-profit-snapshot.ts";
 import { validateDemoData } from "./validate-data.ts";
 
 const seedMarker = z.object({
@@ -75,6 +76,11 @@ export function upgradeDemoProfitReports(client: PrismaClient, apply: boolean) {
       if (!marker) throw new Error("Demo seed marker was not found.");
       const { referenceDate } = seedMarker.parse(JSON.parse(marker.value));
       const legacy = buildDemoData(referenceDate, "legacy");
+      assertLegacyProfitSnapshot(legacy, referenceDate);
+      const originalCreations = legacy.auditLog.filter(
+        ({ action, entityType }) =>
+          action === "REPORT_CREATED" && entityType === "ProfitReport",
+      );
       const ids = legacy.profitReport.map(({ id }) => id);
       const reports = await tx.profitReport.findMany({
         where: { id: { in: ids } },
@@ -124,10 +130,10 @@ export function upgradeDemoProfitReports(client: PrismaClient, apply: boolean) {
         latestLogs.some(
           (row, i) =>
             !row ||
-            row.employeeId !== 1 ||
-            !isDeepStrictEqual(row.details, {}) ||
+            row.employeeId !== originalCreations[i].employeeId ||
+            !isDeepStrictEqual(row.details, originalCreations[i].details) ||
             row.createdAt.getTime() !==
-              legacy.profitReport[i].createdAt.getTime(),
+              originalCreations[i].createdAt.getTime(),
         )
       ) {
         throw new Error(
@@ -171,9 +177,13 @@ export function upgradeDemoProfitReports(client: PrismaClient, apply: boolean) {
             isDeepStrictEqual(row.entityKey, { id }),
         )!;
         const snapshot = reportSnapshotAudit.parse(creation.details);
+        const originalCreation = latestLogs.find((row) =>
+          isDeepStrictEqual(row?.entityKey, { id }),
+        )!;
         await tx.auditLog.create({
           data: {
             action: "REPORT_CREATED",
+            employeeId: originalCreation.employeeId,
             entityType: "ProfitReport",
             entityKey: { id },
             details: snapshot,

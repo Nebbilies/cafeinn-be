@@ -46,6 +46,7 @@ export const createExpenseSchema = expenseInput.superRefine(
   (expense, context) => {
     if (
       expense.monthlyStatementReceivedOn &&
+      calendarDate.safeParse(expense.allocationEndsOn).success &&
       monthEnd(expense.allocationEndsOn) !== expense.allocationEndsOn
     ) {
       context.addIssue({

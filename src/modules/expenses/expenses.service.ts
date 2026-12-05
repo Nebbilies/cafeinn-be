@@ -126,6 +126,8 @@ export function cancelExpense(
   return transaction(async (tx) => {
     const actor = await authorize(tx, token, EXPENSES_MANAGE_PERMISSION);
     const before = await requireExpense(tx, id);
+    if (before.voidedAt || before.revision !== revision)
+      throw new ApiError(409, "EXPENSE_STATE_CONFLICT");
     const row = await voidExpense(tx, id, revision);
     const after = expenseDto(row, before);
     await audit(tx, {

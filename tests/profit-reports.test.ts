@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   buildDemoData,
   DEMO_MARKER,
   DEMO_VERSION,
 } from "../prisma/seed/demo-data.ts";
+import { assertLegacyProfitSnapshot } from "../prisma/seed/legacy-profit-snapshot.ts";
 import { upgradeDemoProfitReports } from "../prisma/seed/upgrade-profit.ts";
 import { createApp } from "../src/app.ts";
 import type { PrismaClient } from "../src/generated/prisma/client.ts";
@@ -88,6 +91,78 @@ test("new seed uses the BM28 mapping and preserves per-period evidence", () => {
     fixture.expenseEntry.filter(({ sourceCode }) => sourceCode).length,
     fixture.expenseEntry.length,
   );
+  const currentCost = evidence.expenseEvidence.find(
+    ({ code }) => code === "F",
+  )!.evidence;
+  assert.equal(currentCost.confirmedById, 1);
+  assert.equal(total(currentCost.entries), line(1, "F")?.amount);
+
+  const upgradeCreation = buildDemoData(referenceDate, "upgrade").auditLog.find(
+    ({ action }) => action === "REPORT_CREATED",
+  )!;
+  const upgradeEvidence = reportSnapshotAudit.parse(upgradeCreation.details);
+  const legacyCost = upgradeEvidence.expenseEvidence.find(
+    ({ code }) => code === "F",
+  )!.evidence;
+  assert.equal(legacyCost.confirmedById, null);
+  assert.equal(total(legacyCost.entries), total(currentCost.entries));
+});
+
+test("legacy profit reports match the original captured snapshot and reject drift", () => {
+  for (const date of [
+    "1971-01-01",
+    "2026-11-24",
+    referenceDate,
+    "2037-12-01",
+  ]) {
+    assertLegacyProfitSnapshot(buildDemoData(date, "legacy"), date);
+  }
+  const variations = [
+    (fixture: ReturnType<typeof buildDemoData>) => {
+      fixture.profitReport[0].version++;
+    },
+    (fixture: ReturnType<typeof buildDemoData>) => {
+      fixture.profitReportLine[0].amount = 1;
+    },
+    (fixture: ReturnType<typeof buildDemoData>) => {
+      fixture.auditLog.find(
+        ({ action }) => action === "REPORT_CREATED",
+      )!.employeeId = null;
+    },
+  ];
+  for (const change of variations) {
+    const fixture = buildDemoData(referenceDate, "legacy");
+    change(fixture);
+    assert.throws(
+      () => assertLegacyProfitSnapshot(fixture, referenceDate),
+      /captured original seed/,
+    );
+  }
+});
+
+test("demo upgrade CLI explains conflicting flags and sanitizes database failures", () => {
+  const script = fileURLToPath(
+    new URL("../prisma/upgrade-demo-profit.ts", import.meta.url),
+  );
+  const env = { ...process.env, DATABASE_URL: "invalid-test-url" };
+  const conflicting = spawnSync(
+    process.execPath,
+    [script, "--apply", "--dry-run"],
+    { env, encoding: "utf8" },
+  );
+  assert.equal(conflicting.status, 1);
+  assert.equal(
+    conflicting.stderr.trim(),
+    "Choose either --dry-run or --apply.",
+  );
+
+  const unexpected = spawnSync(process.execPath, [script, "--dry-run"], {
+    env,
+    encoding: "utf8",
+  });
+  assert.equal(unexpected.status, 1);
+  assert.match(unexpected.stderr, /^Demo report upgrade failed\./);
+  assert.doesNotMatch(unexpected.stderr, /invalid-test-url/);
 });
 
 test("seed upgrade previews, replaces only three legacy reports and is idempotent", async () => {
@@ -164,6 +239,10 @@ test("seed upgrade previews, replaces only three legacy reports and is idempoten
   assert.deepEqual(changedReports, []);
   fixture.profitReportLine[0].amount = 1;
   await assert.rejects(
+    upgradeDemoProfitReports(client, false),
+    /differ from the original fixture/,
+  );
+  await assert.rejects(
     upgradeDemoProfitReports(client, true),
     /differ from the original fixture/,
   );
@@ -178,6 +257,10 @@ test("seed upgrade previews, replaces only three legacy reports and is idempoten
   );
   assert.deepEqual(changedReports, [1, 2, 3]);
   assert.equal(changedLines.length, 30);
+  assert.deepEqual(
+    auditRows.slice(0, 3).map(({ employeeId }) => employeeId),
+    [1, 1, 1],
+  );
   assert.equal(
     (await upgradeDemoProfitReports(client, true)).state,
     "unchanged",

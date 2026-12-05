@@ -109,6 +109,24 @@ export async function findActiveExpensesInPeriod(
   return withAllocationDates(tx, rows);
 }
 
+export async function lockPeriodExpenseRevisions(
+  tx: Transaction,
+  fromDate: string,
+  toDate: string,
+  take: number,
+) {
+  // In RepeatableRead the date-index range locks cover rows and insertion gaps.
+  // They also block inserts and corrections that move a row into this period.
+  const rows = await tx.$queryRaw<{ id: number; revision: number | bigint }[]>`
+    SELECT id, revision FROM expense_entries
+    FORCE INDEX (expense_entries_occurred_on_category_idx)
+    WHERE occurred_on BETWEEN ${toDatabaseDate(fromDate)} AND ${toDatabaseDate(toDate)}
+      AND voided_at IS NULL
+    LIMIT ${take}
+    FOR UPDATE`;
+  return rows.map(({ id, revision }) => ({ id, revision: Number(revision) }));
+}
+
 function allocationData(input: ExpenseInput) {
   const {
     allocationEndsOn,

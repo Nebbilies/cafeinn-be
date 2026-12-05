@@ -8,7 +8,10 @@ import { pageResult } from "../../common/pagination.ts";
 import { transaction, type Transaction } from "../../database/transaction.ts";
 import { Prisma } from "../../generated/prisma/client.ts";
 import { authorize } from "../auth/auth.service.ts";
-import { listPeriodExpenses } from "../expenses/expenses.public.ts";
+import {
+  listPeriodExpenses,
+  lockPeriodExpenseRevisions,
+} from "../expenses/expenses.public.ts";
 import {
   MAX_REPORT_EXPENSES,
   PROFIT_REPORT_AUDIT_ENTITY,
@@ -27,6 +30,7 @@ import {
 import {
   reportSnapshotAudit,
   type CreateReport,
+  type ProfitReportDto,
   type ReportList,
   type ReportPeriod,
 } from "./profit-reports.schema.ts";
@@ -46,6 +50,41 @@ async function periodGroups(tx: Transaction, period: ReportPeriod) {
   if (rows.length > MAX_REPORT_EXPENSES)
     throw new ApiError(422, "REPORT_PERIOD_TOO_LARGE");
   return expenseGroups(period, rows);
+}
+
+async function lockReviewedExpenses(tx: Transaction, report: ProfitReportDto) {
+  const groups = await periodGroups(tx, report);
+  if (
+    groups.some(
+      ({ code, digest, canConfirm }) =>
+        !canConfirm ||
+        report.lines.find((line) => line.code === code)?.expenseEvidence
+          ?.expenseDigest !== digest,
+    )
+  ) {
+    throw new ApiError(409, "REPORT_EXPENSES_CHANGED");
+  }
+
+  // A locking read sees commits newer than the snapshot used for the digests.
+  const reviewedRevisions = new Map(
+    groups.flatMap(({ entries }) =>
+      entries.map(({ id, revision }) => [id, revision] as const),
+    ),
+  );
+  const currentRevisions = await lockPeriodExpenseRevisions(
+    tx,
+    report.fromDate,
+    report.toDate,
+    MAX_REPORT_EXPENSES + 1,
+  );
+  if (
+    currentRevisions.length !== reviewedRevisions.size ||
+    currentRevisions.some(
+      ({ id, revision }) => reviewedRevisions.get(id) !== revision,
+    )
+  ) {
+    throw new ApiError(409, "REPORT_EXPENSES_CHANGED");
+  }
 }
 
 async function snapshot(tx: Transaction, id: number) {
@@ -146,8 +185,8 @@ export async function createProfitReport(token: string, input: CreateReport) {
   }
 }
 
-export function reviewProfitReport(token: string, id: number) {
-  return transaction(async (tx) => {
+export async function reviewProfitReport(token: string, id: number) {
+  const reviewed = await transaction(async (tx) => {
     const actor = await authorize(tx, token, REPORTS_MANAGE_PERMISSION);
     const report = await snapshot(tx, id);
     if (report.status === "CHECKED") return report;
@@ -164,27 +203,23 @@ export function reviewProfitReport(token: string, id: number) {
     );
     if (hasUnverifiedRevenue || (await hasRevenueActivity(tx, report)))
       throw new ApiError(409, "REPORT_REVENUE_UNVERIFIED");
-    const groups = await periodGroups(tx, report);
-    if (
-      groups.some(
-        ({ code, digest, canConfirm }) =>
-          !canConfirm ||
-          report.lines.find((line) => line.code === code)?.expenseEvidence
-            ?.expenseDigest !== digest,
-      )
-    ) {
-      throw new ApiError(409, "REPORT_EXPENSES_CHANGED");
-    }
+    await lockReviewedExpenses(tx, report);
     const result = await checkReport(tx, id, actor.id);
-    if (result.count === 1) {
-      await audit(tx, {
-        employeeId: actor.id,
-        action: "REPORT_CHECKED",
-        entityType: PROFIT_REPORT_AUDIT_ENTITY,
-        entityKey: { id },
-        details: { version: report.version },
-      });
-    }
+    if (result.count === 0) return null;
+    await audit(tx, {
+      employeeId: actor.id,
+      action: "REPORT_CHECKED",
+      entityType: PROFIT_REPORT_AUDIT_ENTITY,
+      entityKey: { id },
+      details: { version: report.version },
+    });
+    return snapshot(tx, id);
+  }, "RepeatableRead");
+
+  if (reviewed) return reviewed;
+  // A concurrent check won. Read its committed result outside the original snapshot.
+  return transaction(async (tx) => {
+    await authorize(tx, token, REPORTS_MANAGE_PERMISSION);
     return snapshot(tx, id);
   });
 }

@@ -4,6 +4,7 @@ import { expenseDto } from "../../src/modules/expenses/expenses.presenter.ts";
 import {
   REPORT_EXPENSE_CODES,
   REPORT_LINE_CODES,
+  REVENUE_CODES,
 } from "../../src/modules/profit-reports/constants/profit-reports.constants.ts";
 import { expenseGroups } from "../../src/modules/profit-reports/utils/expense-confirmation.ts";
 import type { ExpenseLineEvidence } from "../../src/modules/profit-reports/profit-reports.schema.ts";
@@ -22,6 +23,16 @@ type DemoProfitEvidence = {
   revenueEvidence: { code: "A" | "B" | "C" | "D"; entries: Contribution[] }[];
 };
 
+const reportPeriods = [
+  { id: 1, fromDay: -29, toDay: -1 },
+  { id: 2, fromDay: 0, toDay: 0 },
+  { id: 3, fromDay: -40, toDay: -40 },
+];
+
+type Period = { fromDate: string; toDate: string };
+type ExpenseGroup = ReturnType<typeof expenseGroups>[number];
+type ReportLine = DemoData["profitReportLine"][number];
+
 export function addDemoProfitReports(
   data: DemoData,
   { date, at }: DemoDates,
@@ -31,155 +42,197 @@ export function addDemoProfitReports(
   const createdAt = at(0, 8);
   const meta = { createdAt, updatedAt: createdAt };
   const evidence = new Map<number, DemoProfitEvidence>();
-  for (let id = 1; id <= 3; id++) {
-    const fromDate = date(id === 3 ? -40 : id === 1 ? -29 : 0);
-    const toDate = date(id === 3 ? -40 : id === 1 ? -1 : 0);
+  for (const { id, fromDay, toDay } of reportPeriods) {
+    const fromDate = date(fromDay);
+    const toDate = date(toDay);
     const period = {
       fromDate: formatDatabaseDate(fromDate),
       toDate: formatDatabaseDate(toDate),
     };
     const inPeriod = (day: string) =>
       day >= period.fromDate && day <= period.toDate;
-    const expenses = data.expenseEntry
-      .filter((entry) => inPeriod(formatDatabaseDate(entry.occurredOn)))
-      .map((entry) =>
-        expenseDto(
-          {
-            ...entry,
-            revision: 1,
-            voidedAt: null,
-            sourceCode: entry.sourceCode ?? null,
-          },
-          entry.sourceCode
-            ? {
-                allocationEndsOn: formatDatabaseDate(entry.occurredOn),
-                monthlyStatementReceivedOn: null,
-              }
-            : undefined,
-        ),
-      );
-    const groups = expenseGroups(period, expenses);
-    const quantities = data.auditLog.filter(
-      (event) =>
-        event.action === "ITEM_PREPARED" &&
-        inPeriod(vietnamDate(event.createdAt)),
-    );
-    const revenue = {
-      A: quantities.map((event) => {
-        const details = event.details as {
-          quantity: number;
-          unitPrice: number;
-        };
-        return {
-          sourceId: String(event.id),
-          amount: details.quantity * details.unitPrice,
-          occurredOn: vietnamDate(event.createdAt),
-        };
-      }),
-      B: data.eventSurcharge.flatMap((charge) => {
-        const checkIn = data.eventCheckIn.find(
-          (row) => row.id === charge.checkInId,
-        )!;
-        const occurredOn = vietnamDate(checkIn.createdAt);
-        return inPeriod(occurredOn)
-          ? [{ sourceId: String(charge.id), amount: charge.amount, occurredOn }]
-          : [];
-      }),
-      C: data.roomRental.flatMap((rental) =>
-        rental.checkedOutAt &&
-        rental.amount !== null &&
-        inPeriod(vietnamDate(rental.checkedOutAt))
-          ? [
-              {
-                sourceId: String(rental.id),
-                amount: rental.amount,
-                occurredOn: vietnamDate(rental.checkedOutAt),
-              },
-            ]
-          : [],
-      ),
-      D: upgrading
-        ? []
-        : data.refundRequest
-            .filter(
-              (request) =>
-                request.status === "COMPLETED" &&
-                inPeriod(vietnamDate(request.updatedAt)),
-            )
-            .map((request) => ({
-              sourceId: String(request.id),
-              amount: request.amount,
-              occurredOn: vietnamDate(request.updatedAt),
-            })),
-    };
-    const active = id === 1;
-    const missingCost = id === 2;
-    const missingRecognition = upgrading;
-    const checked = active && !upgrading;
-    const dataCompleteness =
-      missingCost || missingRecognition ? "MISSING_DATA" : "COMPLETE";
-    data.profitReport.push({
-      id,
-      fromDate,
-      toDate,
-      version: 1,
-      status: checked ? "CHECKED" : "PROVISIONAL",
-      dataCompleteness,
-      reviewerId: checked ? 1 : null,
-      checkedAt: checked ? createdAt : null,
-      notes: missingCost
-        ? "Current-day expenses not yet entered."
-        : missingRecognition
-          ? "Legacy preparation and deduction evidence is incomplete."
-          : null,
-      ...meta,
-    });
-
+    const groups = collectExpenses(data, period, inPeriod);
+    const revenue = collectRevenue(data, inPeriod, upgrading);
+    const report = demoReport(id, fromDate, toDate, createdAt, upgrading);
+    data.profitReport.push(report);
     for (const code of REPORT_LINE_CODES) {
       const group = groups.find((row) => row.code === code);
-      const missing = group
-        ? missingCost
-        : missingRecognition && (code === "A" || code === "D");
-      const amount = legacy
-        ? legacyAmount(data, code, active)
-        : (group?.recordedAmount ??
-          revenue[code as keyof typeof revenue].reduce(
-            (sum, entry) => sum + entry.amount,
-            0,
-          ));
       data.profitReportLine.push({
-        reportId: id,
-        id: code,
-        amount: missing ? null : amount,
-        dataStatus: missing
-          ? "MISSING_DATA"
-          : amount === 0
-            ? "NO_ACTIVITY"
-            : "AVAILABLE",
-        notes: missing
-          ? group
-            ? "Awaiting expense documents"
-            : "Legacy source evidence is incomplete."
-          : null,
+        ...demoReportLine(data, id, code, group, revenue, legacy, upgrading),
         ...meta,
       });
     }
     evidence.set(id, {
-      expenseEvidence: groups.map(({ code, digest, entries }) => ({
+      expenseEvidence: groups.map(({ code, digest, entries, canConfirm }) => ({
         code,
         evidence: {
           expenseDigest: digest,
-          confirmedById: missingCost ? null : 1,
+          confirmedById: id !== 2 && canConfirm ? 1 : null,
           entries,
         },
       })),
-      revenueEvidence: (["A", "B", "C", "D"] as const).map((code) => ({
+      revenueEvidence: REVENUE_CODES.map((code) => ({
         code,
         entries: revenue[code],
       })),
     });
   }
   return evidence;
+}
+
+function collectExpenses(
+  data: DemoData,
+  period: Period,
+  inPeriod: (day: string) => boolean,
+) {
+  const expenses = data.expenseEntry
+    .filter((entry) => inPeriod(formatDatabaseDate(entry.occurredOn)))
+    .map((entry) =>
+      expenseDto(
+        {
+          ...entry,
+          revision: 1,
+          voidedAt: null,
+          sourceCode: entry.sourceCode ?? null,
+        },
+        entry.sourceCode
+          ? {
+              allocationEndsOn: formatDatabaseDate(entry.occurredOn),
+              monthlyStatementReceivedOn: null,
+            }
+          : undefined,
+      ),
+    );
+  return expenseGroups(period, expenses);
+}
+
+function collectRevenue(
+  data: DemoData,
+  inPeriod: (day: string) => boolean,
+  upgrading: boolean,
+) {
+  const quantities = data.auditLog.filter(
+    (event) =>
+      event.action === "ITEM_PREPARED" &&
+      inPeriod(vietnamDate(event.createdAt)),
+  );
+  return {
+    A: quantities.map((event) => {
+      const details = event.details as {
+        quantity: number;
+        unitPrice: number;
+      };
+      return {
+        sourceId: String(event.id),
+        amount: details.quantity * details.unitPrice,
+        occurredOn: vietnamDate(event.createdAt),
+      };
+    }),
+    B: data.eventSurcharge.flatMap((charge) => {
+      const checkIn = data.eventCheckIn.find(
+        (row) => row.id === charge.checkInId,
+      )!;
+      const occurredOn = vietnamDate(checkIn.createdAt);
+      return inPeriod(occurredOn)
+        ? [{ sourceId: String(charge.id), amount: charge.amount, occurredOn }]
+        : [];
+    }),
+    C: data.roomRental.flatMap((rental) =>
+      rental.checkedOutAt &&
+      rental.amount !== null &&
+      inPeriod(vietnamDate(rental.checkedOutAt))
+        ? [
+            {
+              sourceId: String(rental.id),
+              amount: rental.amount,
+              occurredOn: vietnamDate(rental.checkedOutAt),
+            },
+          ]
+        : [],
+    ),
+    D: upgrading
+      ? []
+      : data.refundRequest
+          .filter(
+            (request) =>
+              request.status === "COMPLETED" &&
+              inPeriod(vietnamDate(request.updatedAt)),
+          )
+          .map((request) => ({
+            sourceId: String(request.id),
+            amount: request.amount,
+            occurredOn: vietnamDate(request.updatedAt),
+          })),
+  };
+}
+
+function demoReport(
+  id: number,
+  fromDate: Date,
+  toDate: Date,
+  createdAt: Date,
+  upgrading: boolean,
+): DemoData["profitReport"][number] {
+  const missingCost = id === 2;
+  const checked = id === 1 && !upgrading;
+  const recognitionNote = upgrading
+    ? "Legacy preparation and deduction evidence is incomplete."
+    : null;
+  return {
+    id,
+    fromDate,
+    toDate,
+    version: 1,
+    status: checked ? "CHECKED" : "PROVISIONAL",
+    dataCompleteness: missingCost || upgrading ? "MISSING_DATA" : "COMPLETE",
+    reviewerId: checked ? 1 : null,
+    checkedAt: checked ? createdAt : null,
+    notes: missingCost
+      ? "Current-day expenses not yet entered."
+      : recognitionNote,
+    createdAt,
+    updatedAt: createdAt,
+  };
+}
+
+function demoReportLine(
+  data: DemoData,
+  reportId: number,
+  code: ReportLine["id"],
+  group: ExpenseGroup | undefined,
+  revenue: ReturnType<typeof collectRevenue>,
+  legacy: boolean,
+  upgrading: boolean,
+): Omit<ReportLine, "createdAt" | "updatedAt"> {
+  const missing = group
+    ? reportId === 2
+    : upgrading && (code === "A" || code === "D");
+  if (missing) {
+    const notes = group
+      ? "Awaiting expense documents"
+      : "Legacy source evidence is incomplete.";
+    return {
+      reportId,
+      id: code,
+      amount: null,
+      dataStatus: "MISSING_DATA",
+      notes,
+    };
+  }
+  const amount = legacy
+    ? legacyAmount(data, code, reportId === 1)
+    : (group?.recordedAmount ??
+      revenue[code as keyof typeof revenue].reduce(
+        (sum, entry) => sum + entry.amount,
+        0,
+      ));
+  return {
+    reportId,
+    id: code,
+    amount,
+    dataStatus: amount === 0 ? "NO_ACTIVITY" : "AVAILABLE",
+    notes: null,
+  };
 }
 
 function legacyAmount(

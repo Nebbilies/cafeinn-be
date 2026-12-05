@@ -8,8 +8,11 @@ async function main() {
     options: { "dry-run": { type: "boolean" }, apply: { type: "boolean" } },
     strict: true,
   });
-  if (values.apply && values["dry-run"])
-    throw new Error("Choose either --dry-run or --apply.");
+  if (values.apply && values["dry-run"]) {
+    console.error("Choose either --dry-run or --apply.");
+    process.exitCode = 1;
+    return;
+  }
   loadEnvironment();
   try {
     const result = await upgradeDemoProfitReports(

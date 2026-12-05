@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import mariadb from "mariadb";
 import { buildDemoData } from "../prisma/seed/demo-data.ts";
 import { populate } from "../prisma/seed/populate.ts";
 import { upgradeDemoProfitReports } from "../prisma/seed/upgrade-profit.ts";
 import { createApp } from "../src/app.ts";
+import { formatDatabaseDate } from "../src/common/utils/calendar-date.ts";
+import { createDatabaseOptions } from "../src/database/connection-options.ts";
 import { disconnectDatabase, getPrisma } from "../src/database/prisma.ts";
 import { hashPassword } from "../src/modules/auth/auth-password.ts";
+import { lockPeriodExpenseRevisions } from "../src/modules/expenses/expenses.public.ts";
 import { expenseOutput } from "../src/modules/expenses/expenses.schema.ts";
+import { MAX_REPORT_EXPENSES } from "../src/modules/profit-reports/constants/profit-reports.constants.ts";
 import {
   expenseSummaryOutput,
   reportOutput,
@@ -123,6 +128,7 @@ test(`profit reports use the real MySQL schema with the ${scenario} seed`, async
       await (await request("GET", `${path}/1`)).json(),
     );
     assert.equal(upgraded.status, "PROVISIONAL");
+    assert.equal(upgraded.createdById, 1);
     for (const code of ["A", "D"])
       assert.equal(
         upgraded.lines.find((line) => line.code === code)?.dataStatus,
@@ -145,15 +151,159 @@ test(`profit reports use the real MySQL schema with the ${scenario} seed`, async
     initial.lines.find(({ code }) => code === "B")?.amount,
     2_050_000,
   );
-  const checked = reportOutput.parse(
-    await (await request("POST", `${path}/3/check`)).json(),
+  const otherCookie = await login("admin.sales");
+  let releaseExpenseReads!: () => void;
+  const expenseReadsReady = new Promise<void>((resolve) => {
+    releaseExpenseReads = resolve;
+  });
+  let expenseReads = 0;
+  let lateExpenseId: number | undefined;
+  const reader = db.$extends({
+    query: {
+      expenseEntry: {
+        async findMany({ args, query }) {
+          expenseReads++;
+          if (expenseReads === 2) {
+            // Both reviews have read revenue. Commit before either can read expenses.
+            try {
+              const lateExpense = await db.expenseEntry.create({
+                data: {
+                  occurredOn: fixture.profitReport[2].fromDate,
+                  category: "H4",
+                  amount: 10_000,
+                  description: "Committed after the review snapshot began",
+                },
+              });
+              lateExpenseId = lateExpense.id;
+            } finally {
+              releaseExpenseReads();
+            }
+          }
+          await expenseReadsReady;
+          return query(args);
+        },
+      },
+    },
+  });
+  const originalTransaction = db.$transaction;
+  db.$transaction = reader.$transaction.bind(
+    reader,
+  ) as typeof originalTransaction;
+  const gateTimeout = setTimeout(releaseExpenseReads, 5_000);
+  let checkResponses: Response[];
+  try {
+    checkResponses = await Promise.all([
+      request("POST", `${path}/3/check`),
+      request("POST", `${path}/3/check`, undefined, otherCookie),
+    ]);
+  } finally {
+    clearTimeout(gateTimeout);
+    db.$transaction = originalTransaction;
+  }
+  assert.equal(expenseReads, 2);
+  assert.ok(
+    lateExpenseId,
+    "the expense write must occur between both reviews' source reads",
   );
+  for (const response of checkResponses) {
+    const body = await response.json();
+    assert.equal(response.status, 409, JSON.stringify(body));
+    assert.equal(body.error.code, "REPORT_EXPENSES_CHANGED");
+  }
+  assert.equal(
+    (await db.profitReport.findUniqueOrThrow({ where: { id: 3 } })).status,
+    "PROVISIONAL",
+  );
+  await db.expenseEntry.delete({ where: { id: lateExpenseId } });
+
+  const [checked, concurrent] = await Promise.all(
+    [
+      request("POST", `${path}/3/check`),
+      request("POST", `${path}/3/check`, undefined, otherCookie),
+    ].map(async (pending) => {
+      const response = await pending;
+      const body = await response.json();
+      assert.equal(response.status, 200, JSON.stringify(body));
+      return reportOutput.parse(body);
+    }),
+  );
+  assert.deepEqual(concurrent, checked);
   assert.equal(checked.status, "CHECKED");
   assert.ok(checked.checkedAt);
   assert.deepEqual(
     await (await request("POST", `${path}/3/check`)).json(),
     checked,
   );
+  assert.equal(
+    await db.auditLog.count({
+      where: {
+        entityType: "ProfitReport",
+        entityKey: { path: "$.id", equals: 3 },
+        action: "REPORT_CHECKED",
+      },
+    }),
+    1,
+  );
+
+  const writer = await mariadb.createConnection(createDatabaseOptions(target));
+  try {
+    await writer.query("SET SESSION innodb_lock_wait_timeout = 1");
+    await db.$transaction(
+      async (tx) => {
+        const outside = fixture.expenseEntry.at(-1)!;
+        const inside = fixture.expenseEntry[0];
+        const occupiedDay = formatDatabaseDate(inside.occurredOn);
+        const limit = MAX_REPORT_EXPENSES + 1;
+        const locked = await lockPeriodExpenseRevisions(
+          tx,
+          occupiedDay,
+          occupiedDay,
+          limit,
+        );
+        assert.deepEqual(
+          locked.find(({ id }) => id === inside.id),
+          { id: inside.id, revision: 1 },
+        );
+        assert.deepEqual(
+          await lockPeriodExpenseRevisions(
+            tx,
+            checked.fromDate,
+            checked.toDate,
+            limit,
+          ),
+          [],
+        );
+
+        const moveExpense =
+          "UPDATE expense_entries SET occurred_on = ?, revision = revision + 1 WHERE id = ?";
+        const writes: [string, (number | string)[]][] = [
+          [
+            "UPDATE expense_entries SET amount = amount + 1, revision = revision + 1 WHERE id = ?",
+            [inside.id],
+          ],
+          [
+            "UPDATE expense_entries SET voided_at = CURRENT_TIMESTAMP(3), revision = revision + 1 WHERE id = ?",
+            [inside.id],
+          ],
+          [moveExpense, ["2026-12-31", inside.id]],
+          [moveExpense, [checked.fromDate, outside.id]],
+          [
+            `INSERT INTO expense_entries (category, amount, occurred_on, description, updated_at)
+              VALUES ('H4', 1, ?, 'Lock fixture', CURRENT_TIMESTAMP(3))`,
+            [checked.fromDate],
+          ],
+        ];
+        for (const [sql, args] of writes) {
+          await assert.rejects(writer.query(sql, args), {
+            code: "ER_LOCK_WAIT_TIMEOUT",
+          });
+        }
+      },
+      { isolationLevel: "RepeatableRead", timeout: 10_000 },
+    );
+  } finally {
+    await writer.end();
+  }
 
   const period = { fromDate: "2026-12-31", toDate: "2026-12-31" };
   const expenseResponse = await request("POST", "/api/v1/expenses", {
@@ -210,12 +360,13 @@ test(`profit reports use the real MySQL schema with the ${scenario} seed`, async
     { code: "P2002" },
   );
 
-  const otherCookie = await login("admin.sales");
   const simultaneous = await Promise.all([
     request("POST", path, input),
     request("POST", path, input, otherCookie),
   ]);
-  const statuses = simultaneous.map(({ status }) => status).sort();
+  const statuses = simultaneous
+    .map(({ status }) => status)
+    .sort((a, b) => a - b);
   assert.ok(
     statuses[0] === 201 && (statuses[1] === 201 || statuses[1] === 409),
   );

@@ -110,7 +110,10 @@ test("expense dates, unique source keys and concurrent revisions through HTTP an
     request("POST", "", input),
     request("POST", "", input, secondCookie),
   ]);
-  assert.deepEqual(created.map(({ status }) => status).sort(), [201, 409]);
+  assert.deepEqual(
+    created.map(({ status }) => status).sort((a, b) => a - b),
+    [201, 409],
+  );
   const expense = expenseOutput.parse(
     await created.find(({ status }) => status === 201)!.json(),
   );
@@ -139,13 +142,61 @@ test("expense dates, unique source keys and concurrent revisions through HTTP an
     request("PATCH", `/${expense.id}`, patch),
     request("PATCH", `/${expense.id}`, patch, secondCookie),
   ]);
-  assert.deepEqual(updated.map(({ status }) => status).sort(), [200, 409]);
+  assert.deepEqual(
+    updated.map(({ status }) => status).sort((a, b) => a - b),
+    [200, 409],
+  );
   const corrected = expenseOutput.parse(
     await (await request("GET", `/${expense.id}`)).json(),
   );
   assert.equal(corrected.revision, 2);
   assert.equal(corrected.amount, 600_000);
   assert.equal(corrected.monthlyStatementReceivedOn, "2026-12-02");
+
+  const originalTransaction = db.$transaction;
+  const instrumented = db.$extends({
+    query: {
+      expenseEntry: {
+        async updateMany({ args, query }) {
+          if (args.data.voidedAt) {
+            // Advance the row to the submitted future revision if cancel reaches its write.
+            const intervening = await request(
+              "PATCH",
+              `/${expense.id}`,
+              {
+                revision: corrected.revision,
+                amount: corrected.amount + 1,
+                reason: "Concurrent statement correction",
+              },
+              secondCookie,
+            );
+            assert.equal(intervening.status, 200);
+          }
+          return query(args);
+        },
+      },
+    },
+  });
+  db.$transaction = instrumented.$transaction.bind(
+    instrumented,
+  ) as typeof originalTransaction;
+  try {
+    const futureCancel = await request("POST", `/${expense.id}/cancel`, {
+      revision: corrected.revision + 1,
+      reason: "Cancellation based on a future revision",
+    });
+    assert.equal(futureCancel.status, 409);
+    assert.equal(
+      (await futureCancel.json()).error.code,
+      "EXPENSE_STATE_CONFLICT",
+    );
+    assert.deepEqual(
+      await (await request("GET", `/${expense.id}`)).json(),
+      corrected,
+    );
+  } finally {
+    db.$transaction = originalTransaction;
+  }
 
   const voidResponse = await request("POST", `/${expense.id}/cancel`, {
     revision: 2,

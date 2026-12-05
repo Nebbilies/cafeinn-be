@@ -1,0 +1,44 @@
+{
+  "reports": [
+    {"id": 1, "fromDate": -2505600000, "toDate": -86400000, "version": 1, "status": "CHECKED", "dataCompleteness": "COMPLETE", "reviewerId": 1, "checkedAt": 3600000, "notes": null, "createdAt": 3600000, "updatedAt": 3600000},
+    {"id": 2, "fromDate": 0, "toDate": 0, "version": 1, "status": "PROVISIONAL", "dataCompleteness": "MISSING_DATA", "reviewerId": null, "checkedAt": null, "notes": "Current-day expenses not yet entered.", "createdAt": 3600000, "updatedAt": 3600000},
+    {"id": 3, "fromDate": -3456000000, "toDate": -3456000000, "version": 1, "status": "PROVISIONAL", "dataCompleteness": "COMPLETE", "reviewerId": null, "checkedAt": null, "notes": null, "createdAt": 3600000, "updatedAt": 3600000}
+  ],
+  "lines": [
+    {"reportId": 1, "id": "A", "amount": 27710000, "dataStatus": "AVAILABLE", "notes": null, "createdAt": 3600000, "updatedAt": 3600000},
+    {"reportId": 1, "id": "B", "amount": 4590000, "dataStatus": "AVAILABLE", "notes": null, "createdAt": 3600000, "updatedAt": 3600000},
+    {"reportId": 1, "id": "C", "amount": 2050000, "dataStatus": "AVAILABLE", "notes": null, "createdAt": 3600000, "updatedAt": 3600000},
+    {"reportId": 1, "id": "D", "amount": 397500, "dataStatus": "AVAILABLE", "notes": null, "createdAt": 3600000, "updatedAt": 3600000},
+    {"reportId": 1, "id": "F", "amount": 460000, "dataStatus": "AVAILABLE", "notes": null, "createdAt": 3600000, "updatedAt": 3600000},
+    {"reportId": 1, "id": "H1", "amount": 860000, "dataStatus": "AVAILABLE", "notes": null, "createdAt": 3600000, "updatedAt": 3600000},
+    {"reportId": 1, "id": "H2", "amount": 1260000, "dataStatus": "AVAILABLE", "notes": null, "createdAt": 3600000, "updatedAt": 3600000},
+    {"reportId": 1, "id": "H3", "amount": 1660000, "dataStatus": "AVAILABLE", "notes": null, "createdAt": 3600000, "updatedAt": 3600000},
+    {"reportId": 1, "id": "H4", "amount": 2060000, "dataStatus": "AVAILABLE", "notes": null, "createdAt": 3600000, "updatedAt": 3600000},
+    {"reportId": 1, "id": "H5", "amount": 2460000, "dataStatus": "AVAILABLE", "notes": null, "createdAt": 3600000, "updatedAt": 3600000},
+    {"reportId": 2, "id": "A", "amount": 0, "dataStatus": "NO_ACTIVITY", "notes": null, "createdAt": 3600000, "updatedAt": 3600000},
+    {"reportId": 2, "id": "B", "amount": 0, "dataStatus": "NO_ACTIVITY", "notes": null, "createdAt": 3600000, "updatedAt": 3600000},
+    {"reportId": 2, "id": "C", "amount": 0, "dataStatus": "NO_ACTIVITY", "notes": null, "createdAt": 3600000, "updatedAt": 3600000},
+    {"reportId": 2, "id": "D", "amount": 0, "dataStatus": "NO_ACTIVITY", "notes": null, "createdAt": 3600000, "updatedAt": 3600000},
+    {"reportId": 2, "id": "F", "amount": null, "dataStatus": "MISSING_DATA", "notes": "Awaiting expense documents", "createdAt": 3600000, "updatedAt": 3600000},
+    {"reportId": 2, "id": "H1", "amount": null, "dataStatus": "MISSING_DATA", "notes": "Awaiting expense documents", "createdAt": 3600000, "updatedAt": 3600000},
+    {"reportId": 2, "id": "H2", "amount": null, "dataStatus": "MISSING_DATA", "notes": "Awaiting expense documents", "createdAt": 3600000, "updatedAt": 3600000},
+    {"reportId": 2, "id": "H3", "amount": null, "dataStatus": "MISSING_DATA", "notes": "Awaiting expense documents", "createdAt": 3600000, "updatedAt": 3600000},
+    {"reportId": 2, "id": "H4", "amount": null, "dataStatus": "MISSING_DATA", "notes": "Awaiting expense documents", "createdAt": 3600000, "updatedAt": 3600000},
+    {"reportId": 2, "id": "H5", "amount": null, "dataStatus": "MISSING_DATA", "notes": "Awaiting expense documents", "createdAt": 3600000, "updatedAt": 3600000},
+    {"reportId": 3, "id": "A", "amount": 0, "dataStatus": "NO_ACTIVITY", "notes": null, "createdAt": 3600000, "updatedAt": 3600000},
+    {"reportId": 3, "id": "B", "amount": 0, "dataStatus": "NO_ACTIVITY", "notes": null, "createdAt": 3600000, "updatedAt": 3600000},
+    {"reportId": 3, "id": "C", "amount": 0, "dataStatus": "NO_ACTIVITY", "notes": null, "createdAt": 3600000, "updatedAt": 3600000},
+    {"reportId": 3, "id": "D", "amount": 0, "dataStatus": "NO_ACTIVITY", "notes": null, "createdAt": 3600000, "updatedAt": 3600000},
+    {"reportId": 3, "id": "F", "amount": 0, "dataStatus": "NO_ACTIVITY", "notes": null, "createdAt": 3600000, "updatedAt": 3600000},
+    {"reportId": 3, "id": "H1", "amount": 0, "dataStatus": "NO_ACTIVITY", "notes": null, "createdAt": 3600000, "updatedAt": 3600000},
+    {"reportId": 3, "id": "H2", "amount": 0, "dataStatus": "NO_ACTIVITY", "notes": null, "createdAt": 3600000, "updatedAt": 3600000},
+    {"reportId": 3, "id": "H3", "amount": 0, "dataStatus": "NO_ACTIVITY", "notes": null, "createdAt": 3600000, "updatedAt": 3600000},
+    {"reportId": 3, "id": "H4", "amount": 0, "dataStatus": "NO_ACTIVITY", "notes": null, "createdAt": 3600000, "updatedAt": 3600000},
+    {"reportId": 3, "id": "H5", "amount": 0, "dataStatus": "NO_ACTIVITY", "notes": null, "createdAt": 3600000, "updatedAt": 3600000}
+  ],
+  "creation": [
+    {"id": "626", "action": "REPORT_CREATED", "entityType": "ProfitReport", "entityKey": {"id": 1}, "details": {}, "employeeId": 1, "createdAt": 3600000},
+    {"id": "628", "action": "REPORT_CREATED", "entityType": "ProfitReport", "entityKey": {"id": 2}, "details": {}, "employeeId": 1, "createdAt": 3600000},
+    {"id": "629", "action": "REPORT_CREATED", "entityType": "ProfitReport", "entityKey": {"id": 3}, "details": {}, "employeeId": 1, "createdAt": 3600000}
+  ]
+}

@@ -52,6 +52,19 @@ test("expense routes reject invalid filters, dates, identifiers and revision inp
   for (const [method, path, body] of [
     ["GET", `${expenses}/1e1`, undefined],
     ["POST", expenses, { occurredOn: "2026-11-30" }],
+    [
+      "POST",
+      expenses,
+      {
+        allocationEndsOn: "bad-date",
+        monthlyStatementReceivedOn: "2026-12-02",
+        allocationBasis: "November statement",
+        amount: 1000,
+        category: "H4",
+        description: "Electricity",
+        sourceCode: "UTILITY/NOVEMBER",
+      },
+    ],
     ["PATCH", `${expenses}/1`, { revision: 1, reason: "No change" }],
     ["POST", `${expenses}/1/cancel`, { revision: 0, reason: "Void" }],
   ] as const) {
