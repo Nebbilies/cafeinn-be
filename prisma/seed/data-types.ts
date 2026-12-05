@@ -37,7 +37,7 @@ export interface DemoData {
   itemCancellationRequest: ItemCancellationRequest[];
   refundRequest: RefundRequest[];
   cashierShift: CashierShift[];
-  expenseEntry: ExpenseEntry[];
+  expenseEntry: (Omit<ExpenseEntry, 'sourceCode' | 'revision' | 'voidedAt'> & { sourceCode?: string })[];
   profitReport: ProfitReport[];
   profitReportLine: ProfitReportLine[];
 }

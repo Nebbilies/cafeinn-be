@@ -1,11 +1,12 @@
 import { emptyData } from './data-types.ts';
 import { staffGrants } from '../../src/modules/auth/auth-permissions.ts';
+import { addDemoProfitReports } from './profit-fixtures.ts';
 
 export const DEMO_VERSION = '1';
 export const DEMO_MARKER = 'DEMO_SEED_V1';
 export const DEMO_PASSWORD = 'cafeinn@123';
 
-export function buildDemoData(referenceDate: string) {
+export function buildDemoData(referenceDate: string, mode: 'current' | 'legacy' | 'upgrade' = 'current') {
   const data = emptyData();
   const base = Date.parse(`${referenceDate}T00:00:00+07:00`);
   const at = (day: number, hour = 8, minute = 0) => new Date(base + ((day * 24 + hour) * 60 + minute) * 60000);
@@ -120,6 +121,9 @@ export function buildDemoData(referenceDate: string) {
       const cancelledQuantity = cancelled ? quantity : id % 12 === 0 && line === 0 ? 1 : 0;
       const itemId = data.orderItem.length + 1;
       data.orderItem.push({ id: itemId, orderId: id, menuItemId, quantity, preparedQuantity: open ? 0 : quantity - cancelledQuantity, cancelledQuantity, unitPrice: data.menuItem[menuItemId - 1].unitPrice, notes: line === 0 && id % 5 === 0 ? 'Less sugar, no ice' : null, ...meta(time) });
+      if (mode === 'current' && !open && quantity > cancelledQuantity) {
+        data.auditLog.push({ id: BigInt(data.auditLog.length + 1), employeeId: hour >= 15 ? 5 : 4, action: 'ITEM_PREPARED', entityType: 'OrderItem', entityKey: { id: itemId }, details: { quantity: quantity - cancelledQuantity, unitPrice: data.menuItem[menuItemId - 1].unitPrice }, createdAt: at(day, hour, id === 131 ? 55 : 10) });
+      }
       if (cancelledQuantity) data.itemCancellationRequest.push({ id: data.itemCancellationRequest.length + 1, orderItemId: itemId, quantity: cancelledQuantity, reason: 'Customer changed their order before preparation', createdAt: time });
     }
     const itemAmount = data.orderItem.filter(item => item.orderId === id).reduce((sum, item) => sum + (item.quantity - item.cancelledQuantity) * item.unitPrice, 0);
@@ -193,26 +197,11 @@ export function buildDemoData(referenceDate: string) {
     }
   });
   (['F', 'H1', 'H2', 'H3', 'H4', 'H5'] as const).forEach((category, i) => {
-    for (let week = 0; week < 4; week++) data.expenseEntry.push({ id: data.expenseEntry.length + 1, category, amount: (i + 1) * 100000 + week * 10000, occurredOn: date(-28 + week * 7), documentNumber: `DEMO-EXP-${i}-${week}`, allocationBasis: 'Actual expense for this reporting period', description: `Demo ${category} expense`, ...meta(at(-28 + week * 7)) });
+    for (let week = 0; week < 4; week++) data.expenseEntry.push({ id: data.expenseEntry.length + 1, category, amount: (i + 1) * 100000 + week * 10000, occurredOn: date(-28 + week * 7), documentNumber: `DEMO-EXP-${i}-${week}`, ...(mode === 'current' && { sourceCode: `DEMO-EXP-${i}-${week}` }), allocationBasis: 'Actual expense for this reporting period', description: `Demo ${category} expense`, ...meta(at(-28 + week * 7)) });
   });
-  for (let id = 1; id <= 3; id++) {
-    const zero = id === 3;
-    data.profitReport.push({ id, fromDate: date(zero ? -40 : id === 1 ? -29 : 0), toDate: date(zero ? -40 : id === 1 ? -1 : 0), version: 1, status: id === 1 ? 'CHECKED' : 'PROVISIONAL', dataCompleteness: id === 2 ? 'MISSING_DATA' : 'COMPLETE', reviewerId: id === 1 ? 1 : null, checkedAt: id === 1 ? at(0, 8) : null, notes: id === 2 ? 'Current-day expenses not yet entered.' : null, ...meta(at(0, 8)) });
-    (['A', 'B', 'C', 'D', 'F', 'H1', 'H2', 'H3', 'H4', 'H5'] as const).forEach(code => {
-      const missing = id === 2 && ['F', 'H1', 'H2', 'H3', 'H4', 'H5'].includes(code);
-      let amount = 0;
-      if (id === 1) {
-        if (code === 'A') amount = data.paymentAllocation.filter(row => row.orderId !== null && data.paymentTransaction.find(tx => tx.id === row.transactionId)!.kind === 'COLLECTION' && data.paymentTransaction.find(tx => tx.id === row.transactionId)!.status === 'SUCCEEDED').reduce((sum, row) => sum + row.amount, 0);
-        else if (code === 'B') amount = data.paymentAllocation.filter(row => row.roomRentalId !== null && data.paymentTransaction.find(tx => tx.id === row.transactionId)!.kind === 'COLLECTION' && data.paymentTransaction.find(tx => tx.id === row.transactionId)!.status === 'SUCCEEDED').reduce((sum, row) => sum + row.amount, 0);
-        else if (code === 'C') amount = data.paymentAllocation.filter(row => row.eventSurchargeId !== null && data.paymentTransaction.find(tx => tx.id === row.transactionId)!.kind === 'COLLECTION' && data.paymentTransaction.find(tx => tx.id === row.transactionId)!.status === 'SUCCEEDED').reduce((sum, row) => sum + row.amount, 0);
-        else if (code === 'D') amount = data.paymentTransaction.filter(tx => tx.kind === 'REFUND' && tx.status === 'SUCCEEDED').reduce((sum, tx) => sum + tx.amount, 0);
-        else amount = data.expenseEntry.filter(row => row.category === code).reduce((sum, row) => sum + row.amount, 0);
-      }
-      data.profitReportLine.push({ reportId: id, id: code, amount: missing ? null : amount, dataStatus: missing ? 'MISSING_DATA' : amount === 0 ? 'NO_ACTIVITY' : 'AVAILABLE', notes: missing ? 'Awaiting expense documents' : null, ...meta(at(0, 8)) });
-    });
-  }
+  const profitEvidence = addDemoProfitReports(data, { date, at }, mode === 'legacy', mode === 'upgrade');
   data.roomRental.forEach(row => { row.updatedAt = row.checkedOutAt ?? row.checkedInAt; });
-  const audit = (action: typeof data.auditLog[number]['action'], entityType: string, id: number, time: Date, details: Record<string, number | string> = {}, employeeId = 1) => data.auditLog.push({ id: BigInt(data.auditLog.length + 1), action, entityType, entityKey: { id }, details, employeeId, createdAt: time });
+  const audit = (action: typeof data.auditLog[number]['action'], entityType: string, id: number, time: Date, details: typeof data.auditLog[number]['details'] = {}, employeeId = 1) => data.auditLog.push({ id: BigInt(data.auditLog.length + 1), action, entityType, entityKey: { id }, details, employeeId, createdAt: time });
   data.paymentTransaction.forEach(row => {
     if (row.status === 'SUCCEEDED' && row.kind === 'COLLECTION') audit('PAYMENT_CONFIRMED', 'PaymentTransaction', row.id, row.updatedAt, { amount: row.amount }, data.cashierShift.find(shift => shift.id === row.receivedInShiftId)!.employeeId);
     if (row.status === 'RECONCILIATION_REQUIRED') audit('PAYMENT_MISMATCH', 'PaymentTransaction', row.id, row.updatedAt);
@@ -232,7 +221,8 @@ export function buildDemoData(referenceDate: string) {
   });
   data.eventCheckIn.forEach(row => audit('CHECKIN_RECORDED', 'EventCheckIn', row.id, row.createdAt, { guestCount: row.guestCount }));
   data.cashierShift.forEach(row => { audit('SHIFT_OPENED', 'CashierShift', row.id, row.openedAt, {}, row.employeeId); if (row.closedAt) audit('SHIFT_CLOSED', 'CashierShift', row.id, row.closedAt, {}, row.employeeId); });
-  data.profitReport.forEach(row => { audit('REPORT_CREATED', 'ProfitReport', row.id, row.createdAt); if (row.checkedAt) audit('REPORT_CHECKED', 'ProfitReport', row.id, row.checkedAt); });
+  data.expenseEntry.filter(row => row.sourceCode).forEach(row => audit('RECORD_CREATED', 'ExpenseEntry', row.id, row.createdAt, { after: { id: row.id, revision: 1, allocationEndsOn: row.occurredOn.toISOString().slice(0, 10), monthlyStatementReceivedOn: null } }));
+  data.profitReport.forEach(row => { audit('REPORT_CREATED', 'ProfitReport', row.id, row.createdAt, mode === 'legacy' ? {} : profitEvidence.get(row.id)!); if (row.checkedAt) audit('REPORT_CHECKED', 'ProfitReport', row.id, row.checkedAt); });
   data.systemSetting.push({ key: 'DEMO_CURRENCY', value: 'VND', description: 'Demo amounts use whole Vietnamese dong', ...meta() });
   for (const rows of [data.employee, data.menuItem, data.diningTable]) for (const row of rows) if (row.deletedAt) row.updatedAt = row.deletedAt;
   return data;

@@ -163,6 +163,24 @@ After applying migrations to an **empty development database**, set `DATABASE_UR
 
 Preview without a database connection: `npm run db:seed -- --dry-run`. Add `--reference-date 2026-11-12` for a reproducible Vietnam calendar date; otherwise the current Vietnam date is used. The original date stays unchanged on reruns.
 
+### Upgrade legacy demo profit reports
+
+Fresh seeds already include the revised BM28 examples. For a database seeded by the earlier version, apply the reviewed BL-065 migrations first. Then point `DATABASE_URL` at your authorized demo database and preview the replacement:
+
+```sh
+npm run db:seed:upgrade-profit -- --dry-run
+```
+
+The preview reads the target and prints the date, three report IDs and a status of `ready` or `unchanged`. If it returns `ready`, apply the replacement:
+
+```sh
+npm run db:seed:upgrade-profit -- --apply
+```
+
+The upgrade verifies the demo marker, original report rows and the supporting expense, check-in and room records before changing the three snapshots in one transaction. It preserves their IDs, periods and versions. Operational rows are untouched. The legacy fixture lacks reliable recognition evidence for A and D, so the upgraded examples remain provisional. The original audit history is retained. A repeat upgrade returns `unchanged`.
+
+Apply the upgrade before serving reports from an older seeded database. The profit-report API uses recorded cost evidence and marks operational revenue lines as missing while the corresponding source integrations lack verified coverage. See the [decision log](docs/decision_log.md#bl-065-period-expenses-and-profit-reporting) and `/api-docs/` for the contract.
+
 All demo accounts use password **`cafeinn@123`**:
 
 | Username | Roles | Status |

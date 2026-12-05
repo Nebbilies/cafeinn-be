@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { z } from "zod";
 
 const maxOffset = 2_147_483_647;
 const pageNumber = z.int().min(1);
@@ -9,13 +9,24 @@ export const paginationParameters = {
 };
 
 function fromQuery(value: unknown) {
-  return typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
+  return typeof value === "string" && /^\d+$/.test(value)
+    ? Number(value)
+    : value;
 }
 
-export const paginationQuery = z.object({
-  page: z.preprocess(fromQuery, paginationParameters.page),
-  pageSize: z.preprocess(fromQuery, paginationParameters.pageSize),
-}).refine((page) => pageOffset(page) <= maxOffset, { path: ['page'], message: 'Page offset is too large.' });
+export function validPageOffset(page: PageRequest) {
+  return pageOffset(page) <= maxOffset;
+}
+
+export const paginationQuery = z
+  .object({
+    page: z.preprocess(fromQuery, paginationParameters.page),
+    pageSize: z.preprocess(fromQuery, paginationParameters.pageSize),
+  })
+  .refine(validPageOffset, {
+    path: ["page"],
+    message: "Page offset is too large.",
+  });
 
 type PageRequest = { page: number; pageSize: number };
 
@@ -23,8 +34,20 @@ export function pageOffset({ page, pageSize }: PageRequest) {
   return (page - 1) * pageSize;
 }
 
-export function pageResult<T>(items: T[], { page, pageSize }: PageRequest, totalItems: number) {
-  return { items, pagination: { page, pageSize, totalItems, totalPages: Math.ceil(totalItems / pageSize) } };
+export function pageResult<T>(
+  items: T[],
+  { page, pageSize }: PageRequest,
+  totalItems: number,
+) {
+  return {
+    items,
+    pagination: {
+      page,
+      pageSize,
+      totalItems,
+      totalPages: Math.ceil(totalItems / pageSize),
+    },
+  };
 }
 
 export function paginatedResponse(item: z.ZodType) {
