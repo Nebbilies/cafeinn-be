@@ -146,9 +146,22 @@ npx prisma migrate dev
 npm run db:generate
 ```
 
+### Preflight existing profit report versions
+
+Before deploying `202612050002_profit_report_versions` to an existing database, connect to the same target as `DATABASE_URL` and run this read-only query in a MySQL client:
+
+```sql
+SELECT from_date, to_date, version, COUNT(*) AS report_count
+FROM profit_reports
+GROUP BY from_date, to_date, version
+HAVING COUNT(*) > 1;
+```
+
+Proceed to `migrate deploy` only if the query returns zero rows. If it returns any rows, stop before applying any migration. Have the migration owner resolve the conflicting versions while preserving report IDs, report lines and audit history, then rerun the check. Keep report writes paused from the check through deployment so a duplicate cannot appear in between. Skip this query for a fresh database where `profit_reports` has yet to be created.
+
 ### Apply reviewed migrations on the shared database
 
-Set `DATABASE_URL` to the intended target, then run:
+Set `DATABASE_URL` to the intended target and complete the [profit report version preflight](#preflight-existing-profit-report-versions) when the BL-065 report migration is pending. Then run:
 
 ```sh
 npx prisma migrate deploy
@@ -159,11 +172,29 @@ Coordinate shared-database application with the migration owner. Do not edit mig
 
 ## Demo data
 
-After applying migrations to an **empty development database**, set `DATABASE_URL` in `.env` and run `npm run db:seed`. This creates 150 orders, menu/rooms/events, payments/refunds, shifts, reports, and 10 employees. A completed seed rerun makes no changes; a populated database without the seed marker is rejected. No reset is performed.
+After applying migrations to an **empty development database**, set `DATABASE_URL` and choose a `DEMO_SEED_PASSWORD` in `.env`, then run `npm run db:seed`. This creates 150 orders, menu/rooms/events, payments/refunds, shifts, reports, and 10 employees. A completed seed rerun needs no password and makes no changes. A populated database without the seed marker is rejected.
 
 Preview without a database connection: `npm run db:seed -- --dry-run`. Add `--reference-date 2026-11-12` for a reproducible Vietnam calendar date; otherwise the current Vietnam date is used. The original date stays unchanged on reruns.
 
-All demo accounts use password **`cafeinn@123`**:
+### Upgrade legacy demo profit reports
+
+Fresh seeds already include the revised BM28 examples. For a database seeded by the earlier version, point `DATABASE_URL` at your authorized demo database. Run the [profit report version preflight](#preflight-existing-profit-report-versions) before applying any pending BL-065 migrations. After the migrations, preview the replacement:
+
+```sh
+npm run db:seed:upgrade-profit -- --dry-run
+```
+
+The preview reads the target and prints the date, three report IDs and a status of `ready` or `unchanged`. If it returns `ready`, apply the replacement:
+
+```sh
+npm run db:seed:upgrade-profit -- --apply
+```
+
+The upgrade verifies the demo marker, original report rows and the supporting expense, check-in and room records before changing the three snapshots in one transaction. It preserves their IDs, periods and versions. Operational rows are untouched. The legacy fixture lacks reliable recognition evidence for A and D, so the upgraded examples remain provisional. The original audit history is retained. A repeat upgrade returns `unchanged`.
+
+Apply the upgrade before serving reports from an older seeded database. The profit-report API uses recorded cost evidence and marks operational revenue lines as missing while the corresponding source integrations lack verified coverage. See the [decision log](docs/decision_log.md#bl-065-period-expenses-and-profit-reporting) and `/api-docs/` for the contract.
+
+New demo accounts use the password configured when the seed first ran:
 
 | Username | Roles | Status |
 | --- | --- | --- |
