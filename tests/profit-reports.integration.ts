@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import test from "node:test";
 import mariadb from "mariadb";
 import { buildDemoData } from "../prisma/seed/demo-data.ts";
-import { populate } from "../prisma/seed/populate.ts";
+import { MissingDemoSeedPassword, populate } from "../prisma/seed/populate.ts";
 import { upgradeDemoProfitReports } from "../prisma/seed/upgrade-profit.ts";
 import { createApp } from "../src/app.ts";
 import { formatDatabaseDate } from "../src/common/utils/calendar-date.ts";
 import { createDatabaseOptions } from "../src/database/connection-options.ts";
 import { disconnectDatabase, getPrisma } from "../src/database/prisma.ts";
-import { hashPassword } from "../src/modules/auth/auth-password.ts";
 import { lockPeriodExpenseRevisions } from "../src/modules/expenses/expenses.public.ts";
 import { expenseOutput } from "../src/modules/expenses/expenses.schema.ts";
 import { MAX_REPORT_EXPENSES } from "../src/modules/profit-reports/constants/profit-reports.constants.ts";
@@ -52,13 +52,17 @@ test(`profit reports use the real MySQL schema with the ${scenario} seed`, async
   assert.equal(await db.profitReport.count(), 0);
 
   const fixture = buildDemoData(referenceDate, scenario);
-  const password = "test-profit-reports-123";
-  const passwordHash = await hashPassword(password);
-  for (const employee of fixture.employee) {
-    if (employee.username === "admin" || employee.username === "admin.sales")
-      employee.passwordHash = passwordHash;
-  }
-  assert.equal(await populate(db, fixture, referenceDate), "created");
+  const password = randomBytes(24).toString("hex");
+  await assert.rejects(
+    populate(db, fixture, referenceDate, undefined),
+    MissingDemoSeedPassword,
+  );
+  assert.equal(await db.employee.count(), 0);
+  assert.equal(await populate(db, fixture, referenceDate, password), "created");
+  assert.equal(
+    await populate(db, fixture, referenceDate, undefined),
+    "unchanged",
+  );
   const base = await serve(createApp(), context);
   async function login(identifier: string) {
     const response = await fetch(base + "/api/v1/auth/login", {

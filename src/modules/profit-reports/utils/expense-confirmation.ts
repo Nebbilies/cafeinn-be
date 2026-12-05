@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { ApiError } from "../../../common/api-error.ts";
 import { MAX_UNSIGNED_INT } from "../../../common/constants/database-limits.constants.ts";
+import type { ReportLineStatus } from "../../../generated/prisma/enums.ts";
 import type { ExpenseDto } from "../../expenses/expenses.schema.ts";
 import { REPORT_EXPENSE_CODES } from "../constants/profit-reports.constants.ts";
 import type {
@@ -62,14 +63,14 @@ export function expenseReportLines(
       expenseDigest: group.digest,
       confirmedById: confirmation ? actorId : null,
     };
+    const confirmedStatus = group.entries.length ? "AVAILABLE" : "NO_ACTIVITY";
+    const dataStatus: ReportLineStatus = confirmation
+      ? confirmedStatus
+      : "MISSING_DATA";
     return {
       id: group.code,
       amount: confirmation ? group.recordedAmount : null,
-      dataStatus: confirmation
-        ? group.entries.length
-          ? ("AVAILABLE" as const)
-          : ("NO_ACTIVITY" as const)
-        : ("MISSING_DATA" as const),
+      dataStatus,
       notes: confirmation?.note ?? "Expense category has yet to be reconciled.",
       evidence,
     };

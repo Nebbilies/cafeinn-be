@@ -172,7 +172,7 @@ Coordinate shared-database application with the migration owner. Do not edit mig
 
 ## Demo data
 
-After applying migrations to an **empty development database**, set `DATABASE_URL` in `.env` and run `npm run db:seed`. This creates 150 orders, menu/rooms/events, payments/refunds, shifts, reports, and 10 employees. A completed seed rerun makes no changes; a populated database without the seed marker is rejected. No reset is performed.
+After applying migrations to an **empty development database**, set `DATABASE_URL` and choose a `DEMO_SEED_PASSWORD` in `.env`, then run `npm run db:seed`. This creates 150 orders, menu/rooms/events, payments/refunds, shifts, reports, and 10 employees. A completed seed rerun needs no password and makes no changes. A populated database without the seed marker is rejected.
 
 Preview without a database connection: `npm run db:seed -- --dry-run`. Add `--reference-date 2026-11-12` for a reproducible Vietnam calendar date; otherwise the current Vietnam date is used. The original date stays unchanged on reruns.
 
@@ -194,7 +194,7 @@ The upgrade verifies the demo marker, original report rows and the supporting ex
 
 Apply the upgrade before serving reports from an older seeded database. The profit-report API uses recorded cost evidence and marks operational revenue lines as missing while the corresponding source integrations lack verified coverage. See the [decision log](docs/decision_log.md#bl-065-period-expenses-and-profit-reporting) and `/api-docs/` for the contract.
 
-All demo accounts use password **`cafeinn@123`**:
+New demo accounts use the password configured when the seed first ran:
 
 | Username | Roles | Status |
 | --- | --- | --- |

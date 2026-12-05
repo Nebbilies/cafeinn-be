@@ -1,6 +1,5 @@
 import type { DemoData } from "./data-types.ts";
-import type { DemoCalendar } from "./demo-calendar.ts";
-import type { DemoMode } from "./demo-calendar.ts";
+import type { DemoCalendar, DemoMode } from "./demo-calendar.ts";
 
 export function addDemoShifts(data: DemoData, calendar: DemoCalendar) {
   const { at, meta } = calendar;
@@ -29,13 +28,14 @@ function appendHistoricalShift(
   half: number,
 ) {
   const id = data.cashierShift.length + 1;
+  const safeDepositAdjustment = id % 13 === 0 ? -100000 : 0;
   data.cashierShift.push({
     id,
     employeeId: half ? 5 : 4,
     previousShiftId: id === 1 ? null : id - 1,
     openedAt: at(day, half ? 15 : 7),
     closedAt: at(day, half ? 23 : 15),
-    openingCashAdjustment: id === 1 ? 500000 : id % 13 === 0 ? -100000 : 0,
+    openingCashAdjustment: id === 1 ? 500000 : safeDepositAdjustment,
     countedCash: 0,
     explanation: null,
     ...meta(at(day, half ? 15 : 7)),
@@ -153,11 +153,13 @@ export function closeDemoShifts(data: DemoData) {
       const discrepancy = shift.id === 20 ? -10000 : 0;
       shift.countedCash =
         previousCash + shift.openingCashAdjustment + movement + discrepancy;
-      shift.explanation = discrepancy
-        ? "Cash count short by VND 10,000; recorded for review."
-        : shift.openingCashAdjustment < 0
+      const depositExplanation =
+        shift.openingCashAdjustment < 0
           ? "Cash removed for safe deposit."
           : null;
+      shift.explanation = discrepancy
+        ? "Cash count short by VND 10,000; recorded for review."
+        : depositExplanation;
       previousCash = shift.countedCash;
       shift.updatedAt = shift.closedAt;
     }

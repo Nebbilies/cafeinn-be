@@ -28,7 +28,6 @@ import { addDemoProfitReports } from "./profit-fixtures.ts";
 
 export const DEMO_VERSION = "1";
 export const DEMO_MARKER = "DEMO_SEED_V1";
-export const DEMO_PASSWORD = "cafeinn@123";
 
 export function buildDemoData(
   referenceDate: string,

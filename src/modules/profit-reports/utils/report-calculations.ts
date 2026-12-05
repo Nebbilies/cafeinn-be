@@ -24,7 +24,10 @@ export function calculateProfit(
   const H = sum(OPERATING_COST_CODES);
   const I = G === null || H === null ? null : G - H;
   const J = I === null || E === null || E === 0 ? null : (I / E) * 100;
-  const outcome =
-    I === null ? null : I > 0 ? "PROFIT" : I < 0 ? "LOSS" : "BREAK_EVEN";
+  let outcome: "PROFIT" | "LOSS" | "BREAK_EVEN" | null = null;
+  if (I !== null) {
+    if (I > 0) outcome = "PROFIT";
+    else outcome = I < 0 ? "LOSS" : "BREAK_EVEN";
+  }
   return { E, G, H, I, J, outcome } as const;
 }

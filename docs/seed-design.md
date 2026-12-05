@@ -82,11 +82,11 @@ This policy targets a freshly migrated demo/development database. Supporting an 
 
 Seed the three existing role names and a documented permission-code map, using the specification's capability groups rather than claiming currently unimplemented endpoints exist. Employee role combinations should support future UI testing.
 
-Passwords must be hashed, never stored as plaintext or printed by the script. Reuse a real authentication hashing helper if one exists by implementation time. The current repository has no authentication service or password format contract; otherwise use Node's built-in scrypt with a documented demo hash format. The user selected the fixed demo password `cafeinn@123`; no seed-password environment input is required. That provides stored demo identities, not a claim that login endpoints are implemented. Do not add a password-library dependency solely for seeding.
+Hash passwords with the application's authentication helper. Do not store plaintext passwords or print them in seed output.
 
 ## Demo employee accounts
 
-The user selected `cafeinn@123` as the shared demo password. Store a separately salted hash for each employee; do not store plaintext passwords in the database. These accounts are planned seed fixtures, not accounts already created on a database.
+Set `DEMO_SEED_PASSWORD` to the shared password when first populating an empty demo database. Store a separately salted hash for each employee. Dry runs and completed seed reruns do not need the variable.
 
 | Username | Roles | State |
 | --- | --- | --- |

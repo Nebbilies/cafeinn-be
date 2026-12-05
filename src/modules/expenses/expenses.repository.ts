@@ -55,14 +55,10 @@ export async function findExpensePage(
   tx: Transaction,
   query: ExpenseListQuery,
 ) {
+  const voidedAt = query.status === "active" ? null : { not: null };
   const where: Prisma.ExpenseEntryWhereInput = {
     category: query.category,
-    voidedAt:
-      query.status === "all"
-        ? undefined
-        : query.status === "active"
-          ? null
-          : { not: null },
+    voidedAt: query.status === "all" ? undefined : voidedAt,
     occurredOn: {
       gte: query.fromDate && toDatabaseDate(query.fromDate),
       lte: query.toDate && toDatabaseDate(query.toDate),

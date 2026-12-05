@@ -111,59 +111,70 @@ function collectRevenue(
   inPeriod: (day: string) => boolean,
   upgrading: boolean,
 ) {
-  const quantities = data.auditLog.filter(
-    (event) =>
-      event.action === "ITEM_PREPARED" &&
-      inPeriod(vietnamDate(event.createdAt)),
-  );
   return {
-    A: quantities.map((event) => {
-      const details = event.details as {
-        quantity: number;
-        unitPrice: number;
-      };
-      return {
-        sourceId: String(event.id),
-        amount: details.quantity * details.unitPrice,
-        occurredOn: vietnamDate(event.createdAt),
-      };
-    }),
-    B: data.eventSurcharge.flatMap((charge) => {
-      const checkIn = data.eventCheckIn.find(
-        (row) => row.id === charge.checkInId,
-      )!;
-      const occurredOn = vietnamDate(checkIn.createdAt);
-      return inPeriod(occurredOn)
-        ? [{ sourceId: String(charge.id), amount: charge.amount, occurredOn }]
-        : [];
-    }),
-    C: data.roomRental.flatMap((rental) =>
-      rental.checkedOutAt &&
-      rental.amount !== null &&
-      inPeriod(vietnamDate(rental.checkedOutAt))
-        ? [
-            {
-              sourceId: String(rental.id),
-              amount: rental.amount,
-              occurredOn: vietnamDate(rental.checkedOutAt),
-            },
-          ]
-        : [],
-    ),
-    D: upgrading
-      ? []
-      : data.refundRequest
-          .filter(
-            (request) =>
-              request.status === "COMPLETED" &&
-              inPeriod(vietnamDate(request.updatedAt)),
-          )
-          .map((request) => ({
-            sourceId: String(request.id),
-            amount: request.amount,
-            occurredOn: vietnamDate(request.updatedAt),
-          })),
+    A: collectPreparedItems(data, inPeriod),
+    B: collectCheckInSurcharges(data, inPeriod),
+    C: collectCheckedOutRoomCharges(data, inPeriod),
+    D: upgrading ? [] : collectCompletedRefunds(data, inPeriod),
   };
+}
+
+function collectPreparedItems(
+  data: DemoData,
+  inPeriod: (day: string) => boolean,
+): Contribution[] {
+  return data.auditLog.flatMap((event) => {
+    if (event.action !== "ITEM_PREPARED") return [];
+    const occurredOn = vietnamDate(event.createdAt);
+    if (!inPeriod(occurredOn)) return [];
+    const { quantity, unitPrice } = event.details as {
+      quantity: number;
+      unitPrice: number;
+    };
+    const amount = quantity * unitPrice;
+    return [{ sourceId: String(event.id), amount, occurredOn }];
+  });
+}
+
+function collectCheckInSurcharges(
+  data: DemoData,
+  inPeriod: (day: string) => boolean,
+): Contribution[] {
+  return data.eventSurcharge.flatMap((charge) => {
+    const checkIn = data.eventCheckIn.find(
+      (row) => row.id === charge.checkInId,
+    )!;
+    const occurredOn = vietnamDate(checkIn.createdAt);
+    return inPeriod(occurredOn)
+      ? [{ sourceId: String(charge.id), amount: charge.amount, occurredOn }]
+      : [];
+  });
+}
+
+function collectCheckedOutRoomCharges(
+  data: DemoData,
+  inPeriod: (day: string) => boolean,
+): Contribution[] {
+  return data.roomRental.flatMap((rental) => {
+    if (!rental.checkedOutAt || rental.amount === null) return [];
+    const occurredOn = vietnamDate(rental.checkedOutAt);
+    return inPeriod(occurredOn)
+      ? [{ sourceId: String(rental.id), amount: rental.amount, occurredOn }]
+      : [];
+  });
+}
+
+function collectCompletedRefunds(
+  data: DemoData,
+  inPeriod: (day: string) => boolean,
+): Contribution[] {
+  return data.refundRequest.flatMap((request) => {
+    if (request.status !== "COMPLETED") return [];
+    const occurredOn = vietnamDate(request.updatedAt);
+    return inPeriod(occurredOn)
+      ? [{ sourceId: String(request.id), amount: request.amount, occurredOn }]
+      : [];
+  });
 }
 
 function demoReport(

@@ -124,13 +124,13 @@ export function addDemoMenu(data: DemoData, { at, meta }: DemoCalendar) {
     });
     items.forEach((name, index) => {
       const id = category * 5 + index + 1;
+      const menuStatus = id === 30 ? "DISCONTINUED" : "AVAILABLE";
       data.menuItem.push({
         id,
         categoryId: category + 1,
         name,
         unitPrice: 25000 + (id % 8) * 5000,
-        status:
-          id === 29 ? "OUT_OF_STOCK" : id === 30 ? "DISCONTINUED" : "AVAILABLE",
+        status: id === 29 ? "OUT_OF_STOCK" : menuStatus,
         deletedAt: id === 30 ? at(-1) : null,
         ...meta(),
       });

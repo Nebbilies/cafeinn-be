@@ -49,12 +49,12 @@ export function reportCsv(report: ProfitReportDto) {
       null,
     ]);
   }
+  const marginValueStatus =
+    report.totals.J === null ? "UNDEFINED" : "AVAILABLE";
   const marginStatus =
     report.totals.E === null || report.totals.I === null
       ? "MISSING_DATA"
-      : report.totals.J === null
-        ? "UNDEFINED"
-        : "AVAILABLE";
+      : marginValueStatus;
   rows.push([...identity, "J", null, report.totals.J, marginStatus, null]);
   rows.push([...identity, "SCOPE", null, null, null, report.scope]);
   return (

@@ -55,7 +55,7 @@ Use a deterministic generator and one reference date. Default to the current Vie
 
 Derive totals from the graph. Successful collections, completed refunds, pending refund reservations, cash balances, source fees, and reports cannot be unrelated random amounts. Keep no more than one open service order per current table/rental and one open shift. Place open orders in the current demo context rather than leaving them spread across historical closed shifts.
 
-The password format is not yet an application authentication contract. Reuse an authentication helper if one has appeared since planning; otherwise use built-in scrypt with a documented algorithm/salt/digest format and random salts. Use the user-selected fixed demo password `cafeinn@123`, hashed separately for each employee, and the 10 usernames/role combinations in the seed design. Do not require a separate `SEED_PASSWORD` variable. Do not log it or claim existing login APIs can consume that format. In dry-run mode, use clearly non-persistable placeholder hash values and never create live credentials.
+Read `DEMO_SEED_PASSWORD` when creating the 10 demo employee accounts. Use the application's authentication helper to hash it separately for each account and keep it out of logs. Dry runs use non-persistable placeholder hashes, and completed seed reruns leave existing accounts intact.
 
 ## Step 3: validate the generated dataset
 

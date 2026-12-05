@@ -18,9 +18,9 @@ const seedMarker = z.object({
 });
 
 const byId = <T extends { id: number }>(rows: T[]) =>
-  rows.sort((a, b) => a.id - b.id);
+  rows.toSorted((a, b) => a.id - b.id);
 const lineKey = <T extends { reportId: number; id: string }>(rows: T[]) =>
-  rows.sort((a, b) => a.reportId - b.reportId || a.id.localeCompare(b.id));
+  rows.toSorted((a, b) => a.reportId - b.reportId || a.id.localeCompare(b.id));
 
 async function requireOriginalSources(tx: Transaction, fixture: DemoData) {
   const from = fixture.profitReport[2].fromDate;
