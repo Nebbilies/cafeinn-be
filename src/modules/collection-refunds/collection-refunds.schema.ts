@@ -61,6 +61,12 @@ export const collectionReportOutput = paginatedResponse(collectionRowOutput).ext
   issues: z.array(z.enum(['MOVEMENT_EVIDENCE_MISSING', 'ORDER_SETTLEMENT_EVIDENCE_MISSING'])),
   summary: totals,
   buckets: z.array(totals.extend({ period: z.string() })),
+  bestSellingItems: z.strictObject({
+    status: z.enum(['COMPLETE', 'MISSING_DATA', 'FILTERED_OUT']),
+    items: z.array(z.strictObject({
+      menuItemId: z.int(), name: z.string(), quantity: z.int(), salesValue: vnd,
+    })),
+  }),
 });
 
 export type CollectionFilters = z.output<z.ZodObject<typeof collectionFilters>>;

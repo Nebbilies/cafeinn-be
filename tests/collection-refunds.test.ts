@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createApp } from '../src/app.ts';
 import { movementSummary } from '../src/modules/collection-refunds/collection-refunds.calculations.ts';
+import { itemContributions, rankItems } from '../src/modules/collection-refunds/collection-refunds.items.ts';
 import type { Movement } from '../src/modules/collection-refunds/collection-refunds.repository.ts';
 import { collectionReportQuery } from '../src/modules/collection-refunds/collection-refunds.schema.ts';
 import { serve } from './support/http-fixture.ts';
@@ -50,6 +51,27 @@ test('BM27 keeps large amounts exact and separates incomplete evidence from part
   assert.equal(report.summary.averagePayment, '9007199254740993.00');
   assert.equal(report.summary.unclassifiedOrderCount, 1);
   assert.equal(report.summary.partiallyCollectedOrderCount, 0);
+});
+
+test('BM27 keeps original item sales and books a later return in the return period', () => {
+  const items = [{ id: 72, orderId: 31, quantity: 3, unitPrice: 20_000, menuItem: { id: 5, name: 'Coffee' } }];
+  const paid = itemContributions([{
+    action: 'PAYMENT_CONFIRMED', orderId: null,
+    detailsJson: JSON.stringify({ fullyPaidOrderIds: [31], paidItems: [{ orderItemId: 72, quantity: 3 }] }),
+  }]);
+  const returned = itemContributions([{
+    action: 'REFUND_COMPLETED', orderId: 31,
+    detailsJson: JSON.stringify({ returnedItems: [{ orderItemId: 72, quantity: 1 }] }),
+  }]);
+  assert.deepEqual(rankItems(paid.contributions, items).rows, [
+    { menuItemId: 5, name: 'Coffee', quantity: 3, salesValue: '60000' },
+  ]);
+  assert.deepEqual(rankItems(returned.contributions, items).rows, [
+    { menuItemId: 5, name: 'Coffee', quantity: -1, salesValue: '-20000' },
+  ]);
+  assert.equal(rankItems([...paid.contributions, ...paid.contributions], items).missing, true);
+  assert.equal(rankItems(returned.contributions, [{ ...items[0], orderId: 99 }]).missing, true);
+  assert.equal(itemContributions([{ action: 'REFUND_COMPLETED', orderId: 31, detailsJson: '{}' }]).missing, true);
 });
 
 test('BM27 validates its HTTP contract before storage access and exposes OpenAPI', async (context) => {

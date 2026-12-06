@@ -115,3 +115,27 @@ export async function hasMissingMovements(tx: Transaction, filters: CollectionFi
     SELECT 1 AS missing FROM scoped WHERE valid_source = 0 OR occurred_at IS NULL LIMIT 1`);
   return rows.length > 0;
 }
+
+export function findItemMovementEvidence(tx: Transaction, filters: CollectionFilters) {
+  return tx.$queryRaw<{ action: string; orderId: number | null; detailsJson: string | null }[]>(Prisma.sql`
+    ${movementScope(filters)}
+    SELECT e.action, r.order_id AS orderId, CAST(e.details AS CHAR) AS detailsJson
+    FROM event_keys k
+    JOIN audit_logs e ON e.id = k.event_id
+    LEFT JOIN refunds r ON e.action = 'REFUND_COMPLETED' AND r.movement_id = CAST(k.ref AS UNSIGNED)
+    WHERE k.event_count = 1 AND e.created_at >= ${new Date(filters.from)} AND e.created_at < ${new Date(filters.to)}
+      AND EXISTS (
+        SELECT 1 FROM scoped m WHERE m.valid_source = 1 AND m.occurred_at = e.created_at
+        AND ((e.action = 'PAYMENT_CONFIRMED' AND m.kind = 'COLLECTION' AND CAST(m.transaction_id AS CHAR) = k.ref)
+          OR (e.action = 'REFUND_COMPLETED' AND m.kind = 'REFUND' AND m.source = 'ORDER_ITEMS' AND CAST(m.movement_id AS CHAR) = k.ref))
+      )
+    LIMIT ${reportMaxRows + 1}`);
+}
+
+export async function findReportItems(tx: Transaction, itemIds: number[]) {
+  if (itemIds.length === 0) return [];
+  return tx.orderItem.findMany({
+    where: { id: { in: itemIds } },
+    select: { id: true, orderId: true, quantity: true, unitPrice: true, menuItem: { select: { id: true, name: true } } },
+  });
+}

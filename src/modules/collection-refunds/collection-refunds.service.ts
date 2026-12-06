@@ -4,6 +4,7 @@ import { pageResult } from '../../common/pagination.ts';
 import { transaction } from '../../database/transaction.ts';
 import { authorize } from '../auth/auth.service.ts';
 import { movementSummary } from './collection-refunds.calculations.ts';
+import { bestSellingItems } from './collection-refunds.items.ts';
 import { findCollectionMovements, findMovementPage, hasMissingMovements, type Movement } from './collection-refunds.repository.ts';
 import { reportMaxRows, type CollectionQuery } from './collection-refunds.schema.ts';
 
@@ -26,6 +27,7 @@ export async function collectionReport(token: string, query: CollectionQuery) {
       generatedAt: new Date().toISOString(),
       filters,
       ...movementSummary(movements, filters, missing),
+      bestSellingItems: await bestSellingItems(tx, filters, missing),
       ...pageResult(items.map(movementDto), { page, pageSize }, movements.length),
     };
   }, 'RepeatableRead');
