@@ -1,5 +1,6 @@
 import { Router } from 'express';
-import { read } from './collection-refunds.controller.ts';
+import { download, read } from './collection-refunds.controller.ts';
 
 export const collectionRefundRoutes = Router();
 collectionRefundRoutes.get('/', read);
+collectionRefundRoutes.get('/export', download);

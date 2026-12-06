@@ -23,25 +23,51 @@ const descriptions = {
   pageSize: 'Reconciliation rows per page.',
 };
 
+function parameters(shape: Partial<Record<keyof typeof descriptions, z.ZodType>>) {
+  return Object.entries(shape).map(([name, schema]) => ({
+    in: 'query', name,
+    description: descriptions[name as keyof typeof descriptions],
+    required: name === 'from' || name === 'to',
+    schema: z.toJSONSchema(schema, { target: 'openapi-3.0', io: 'input' }),
+  }));
+}
+
+const operation = { tags: ['Collection and refund reports'], security: [{ staffCookie: [] }] };
+const errors = {
+  400: jsonResponse('INVALID_INPUT'),
+  401: jsonResponse('SESSION_REQUIRED'),
+  403: jsonResponse('FORBIDDEN'),
+  422: jsonResponse(`COLLECTION_REPORT_TOO_LARGE: limit of ${reportMaxRows} movements.`),
+};
+
 export const collectionRefundPaths = {
   '/api/v1/collection-refund-reports': {
     get: {
-      tags: ['Collection and refund reports'],
-      security: [{ staffCookie: [] }],
+      ...operation,
       summary: 'Read BM27 collection and refund reconciliation and totals',
       description: 'Requires reports.read. Amounts use decimal strings in VND. Missing evidence produces a partial report with issues.',
-      parameters: Object.entries({ ...collectionFilters, ...paginationParameters }).map(([name, schema]) => ({
-        in: 'query', name,
-        description: descriptions[name as keyof typeof descriptions],
-        required: name === 'from' || name === 'to',
-        schema: z.toJSONSchema(schema, { target: 'openapi-3.0', io: 'input' }),
-      })),
+      parameters: parameters({ ...collectionFilters, ...paginationParameters }),
       responses: {
         200: jsonResponse('Filtered reconciliation and report totals.', collectionReportOutput),
-        400: jsonResponse('INVALID_INPUT'),
-        401: jsonResponse('SESSION_REQUIRED'),
-        403: jsonResponse('FORBIDDEN'),
-        422: jsonResponse(`COLLECTION_REPORT_TOO_LARGE: limit of ${reportMaxRows} movements.`),
+        ...errors,
+      },
+    },
+  },
+  '/api/v1/collection-refund-reports/export': {
+    get: {
+      ...operation,
+      summary: 'Export BM27 movements and record the export',
+      description: 'Requires reports.read. The CSV has a REPORT evidence row followed by matching MOVEMENT rows.',
+      parameters: parameters(collectionFilters),
+      responses: {
+        200: {
+          description: 'CSV reconciliation attachment.',
+          headers: { 'Content-Disposition': {
+            schema: { type: 'string' }, example: 'attachment; filename="collection-refund-report.csv"',
+          } },
+          content: { 'text/csv': { schema: { type: 'string' } } },
+        },
+        ...errors,
       },
     },
   },

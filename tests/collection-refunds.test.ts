@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createApp } from '../src/app.ts';
+import { disconnectDatabase, getPrisma } from '../src/database/prisma.ts';
+import type { Prisma } from '../src/generated/prisma/client.ts';
 import { movementSummary } from '../src/modules/collection-refunds/collection-refunds.calculations.ts';
 import { itemContributions, rankItems } from '../src/modules/collection-refunds/collection-refunds.items.ts';
 import type { Movement } from '../src/modules/collection-refunds/collection-refunds.repository.ts';
@@ -91,4 +93,80 @@ test('BM27 validates its HTTP contract before storage access and exposes OpenAPI
   const { paths } = await (await fetch(base + '/api-docs.json')).json();
   assert.deepEqual(paths[route].get.security, [{ staffCookie: [] }]);
   assert.equal(paths[route].get.responses['200'].content['application/json'].schema.properties.summary.properties.net.type, 'string');
+  assert.ok(paths[route + '/export'].get.responses['200'].content['text/csv']);
+});
+
+test('BM27 exports matching movements with evidence status and one audit event', async (context) => {
+  const client = getPrisma('mysql://user:password@localhost:3306/unused');
+  context.after(disconnectDatabase);
+  const now = new Date();
+  const session = {
+    employeeId: 1, updatedAt: now, expiresAt: new Date(now.getTime() + 60_000),
+    employee: {
+      id: 1, fullName: 'Admin', status: 'ACTIVE', deletedAt: null,
+      employeeRoles: [{ role: { name: 'ADMIN', rolePermissions: [{ permission: { code: 'reports.read' } }] } }],
+    },
+  };
+  const refund = { ...sale, kind: 'REFUND', orderId: 55, amount: '15000' } as const;
+  const query = context.mock.fn(async (sql: Prisma.Sql | TemplateStringsArray) => {
+    if (!('sql' in sql)) return []; // Staff row lock uses a tagged template.
+    if (sql.sql.includes('1 AS missing')) return [{ missing: 1 }];
+    return [refund];
+  });
+  let failAudit = false;
+  const createAudit = context.mock.fn(async (_args: Prisma.AuditLogCreateArgs) => {
+    if (failAudit) throw new Error('Audit unavailable');
+    return null;
+  });
+  const tx = {
+    $queryRaw: query,
+    authSession: { findUnique: async () => session, update: async () => session },
+    auditLog: { create: createAudit },
+  };
+  let transactionError: unknown;
+  const transaction = context.mock.fn(async (
+    work: (transactionClient: typeof tx) => Promise<unknown>,
+    _options: { isolationLevel: string },
+  ) => {
+    try {
+      return await work(tx);
+    } catch (error) {
+      transactionError = error;
+      throw error;
+    }
+  });
+  Object.defineProperty(client, '$transaction', { value: transaction, configurable: true });
+  const base = await serve(createApp(), context);
+  const url = base + '/api/v1/collection-refund-reports/export?from=2026-12-05T00:00:00Z&to=2026-12-07T00:00:00Z&method=CASH&orderId=55';
+  const headers = { cookie: 'cafeinn_session=' + 'a'.repeat(64) };
+
+  const response = await fetch(url, { headers });
+  assert.equal(response.status, 200, String(transactionError));
+  assert.match(response.headers.get('content-disposition') ?? '', /collection-refund-report\.csv/);
+  const csv = await response.text();
+  assert.match(csv, /"REPORT","MISSING_DATA","MOVEMENT_EVIDENCE_MISSING"/);
+  assert.match(csv, /"REFUND",1,1,55,/);
+  assert.match(csv, /,0,15000,-15000\r\n$/);
+  const [sql] = query.mock.calls[1].arguments;
+  assert.ok('sql' in sql);
+  assert.ok(sql.sql.includes('k.first_effective_at <'));
+  assert.ok(sql.values.includes('CASH'));
+  assert.ok(sql.values.includes(55));
+  assert.deepEqual(transaction.mock.calls[1].arguments[1], { isolationLevel: 'RepeatableRead', timeout: 15000 });
+  assert.equal(createAudit.mock.callCount(), 1);
+  assert.deepEqual(createAudit.mock.calls[0].arguments[0].data, {
+    action: 'REPORT_EXPORTED', employeeId: 1, entityType: 'CollectionRefundReport',
+    details: {
+      format: 'csv', rowCount: 1, dataStatus: 'MISSING_DATA', issues: ['MOVEMENT_EVIDENCE_MISSING'],
+      filters: { from: '2026-12-05T00:00:00Z', to: '2026-12-07T00:00:00Z', groupBy: 'day', method: 'CASH', orderId: '55' },
+    },
+  });
+
+  assert.equal((await fetch(url, { headers, method: 'HEAD' })).status, 200);
+  assert.equal(createAudit.mock.callCount(), 1);
+  failAudit = true;
+  const failure = await fetch(url, { headers });
+  assert.equal(failure.status, 500);
+  assert.equal(String(transactionError), 'Error: Audit unavailable');
+  assert.equal(failure.headers.get('content-disposition'), null);
 });

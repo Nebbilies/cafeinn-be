@@ -26,3 +26,9 @@ On refund completion, record the resulting `transactionId`. An F&B refund record
 ```
 
 AD06 reports known movements and exposes `MISSING_DATA` when monetary evidence is missing or conflicting. Unclassified orders have a separate count so they are visible in the total before their settlement history is confirmed. The best-selling item section carries its own evidence status. It shows up to ten items by net quantity, with ties ordered by menu item ID. Negative quantities can appear in a period that has returns for an earlier sale. See the [accepted decisions](decision_log.md#bl-064-collection-and-refund-reporting-and-operational-audit-history).
+
+## HTTP report and export
+
+The protected `/api/v1/collection-refund-reports` API accepts an inclusive `from` and exclusive `to` timestamp. The scope supports up to 366 days and 10,000 matched movements. Dates use the Vietnam business calendar for grouping. Amounts use exact decimal VND strings. The average uses two decimal places with rounding to nearest and ties rounded up. The JSON report groups and paginates matching movements and shows the data evidence status.
+
+`/api/v1/collection-refund-reports/export` uses the same filters and sends all matching reconciliation movements. Its first data row identifies the report status and issue codes even if the scope contains no known movement. It then lists collection and refund rows with separate amounts. AD09 `/api/v1/audit-logs/export` uses the audit list filters and columns and caps CSV downloads at 10,000 rows. A successful generation records `REPORT_EXPORTED` for the authenticated user before the response is sent. `HEAD` requests do not record an export.

@@ -26,6 +26,8 @@ function validPeriod({ from, to }: { from: string; to: string }) {
 
 export const collectionReportQuery = paginationQuery.safeExtend(collectionFilters).strict()
   .refine(validPeriod, { path: ['to'], message: 'Use a positive period of at most 366 days.' });
+export const collectionExportQuery = z.strictObject(collectionFilters)
+  .refine(validPeriod, { path: ['to'], message: 'Use a positive period of at most 366 days.' });
 
 const vnd = z.string().regex(/^-?\d+$/);
 const count = z.int().nonnegative();

@@ -32,7 +32,7 @@ function movementScope(filters: CollectionFilters) {
   return Prisma.sql`
     WITH event_keys AS (
       SELECT action, JSON_UNQUOTE(JSON_EXTRACT(entity_key, '$.id')) AS ref,
-             COUNT(*) AS event_count, MIN(id) AS event_id
+             COUNT(*) AS event_count, MIN(id) AS event_id, MIN(created_at) AS first_effective_at
       FROM audit_logs
       WHERE (action = 'PAYMENT_CONFIRMED' AND entity_type = 'PaymentTransaction')
          OR (action = 'REFUND_COMPLETED' AND entity_type = 'RefundRequest')
@@ -55,11 +55,12 @@ function movementScope(filters: CollectionFilters) {
              IF(s.original_order_id IS NULL OR totals.amount IS NULL OR totals.amount <> t.amount, 0, 1) AS valid_source,
              JSON_EXTRACT(e.details, '$.fullyPaidOrderIds') AS settled_orders
       FROM payment_transactions t
-      LEFT JOIN event_keys k ON k.action = 'PAYMENT_CONFIRMED' AND k.ref = CAST(t.id AS CHAR) AND k.event_count = 1
-      LEFT JOIN audit_logs e ON e.id = k.event_id
+      LEFT JOIN event_keys k ON k.action = 'PAYMENT_CONFIRMED' AND k.ref = CAST(t.id AS CHAR)
+      LEFT JOIN audit_logs e ON e.id = k.event_id AND k.event_count = 1
       LEFT JOIN allocation_sources s ON s.transaction_id = t.id
       LEFT JOIN allocation_totals totals ON totals.transaction_id = t.id
-      WHERE t.kind = 'COLLECTION' AND t.status = 'SUCCEEDED' AND t.created_at < ${end}
+      WHERE t.kind = 'COLLECTION' AND t.status = 'SUCCEEDED'
+        AND (t.created_at < ${end} OR k.first_effective_at < ${end})
     ), refunds AS (
       SELECT 'REFUND' AS kind, r.id AS movement_id, t.id AS transaction_id,
              s.original_order_id AS order_id, e.created_at AS occurred_at, s.source_kind AS source,
@@ -72,10 +73,10 @@ function movementScope(filters: CollectionFilters) {
       LEFT JOIN payment_transactions t ON t.id = r.refund_transaction_id
       LEFT JOIN allocation_sources s ON s.allocation_id = r.allocation_id
       LEFT JOIN payment_transactions collected ON collected.id = s.transaction_id
-      LEFT JOIN event_keys k ON k.action = 'REFUND_COMPLETED' AND k.ref = CAST(r.id AS CHAR) AND k.event_count = 1
-      LEFT JOIN audit_logs e ON e.id = k.event_id
+      LEFT JOIN event_keys k ON k.action = 'REFUND_COMPLETED' AND k.ref = CAST(r.id AS CHAR)
+      LEFT JOIN audit_logs e ON e.id = k.event_id AND k.event_count = 1
         AND JSON_UNQUOTE(JSON_EXTRACT(e.details, '$.transactionId')) = CAST(t.id AS CHAR)
-      WHERE r.status = 'COMPLETED' AND r.created_at < ${end}
+      WHERE r.status = 'COMPLETED' AND (r.created_at < ${end} OR k.first_effective_at < ${end})
     ), settlement AS (
       SELECT order_id,
         MIN(CASE WHEN valid_source = 1 AND JSON_CONTAINS(settled_orders, CAST(order_id AS JSON)) = 1
