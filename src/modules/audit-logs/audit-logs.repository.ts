@@ -1,7 +1,7 @@
 import { pageOffset } from '../../common/pagination.ts';
 import type { Transaction } from '../../database/transaction.ts';
 import type { Prisma } from '../../generated/prisma/client.ts';
-import type { AuditFilters, AuditList } from './audit-logs.schema.ts';
+import { maxAuditExportRows, type AuditFilters, type AuditList } from './audit-logs.schema.ts';
 
 const auditSelection = {
   id: true,
@@ -54,4 +54,13 @@ export async function findAuditPage(tx: Transaction, query: AuditList) {
 
 export function findAuditLog(tx: Transaction, id: bigint) {
   return tx.auditLog.findUnique({ where: { id }, select: { ...auditSelection, details: true } });
+}
+
+export function findAuditExportRows(tx: Transaction, filters: AuditFilters) {
+  return tx.auditLog.findMany({
+    select: auditSelection,
+    where: auditWhere(filters),
+    orderBy: auditOrder(filters.sort),
+    take: maxAuditExportRows + 1,
+  });
 }

@@ -4,6 +4,7 @@ import { createApp } from '../src/app.ts';
 import { disconnectDatabase, getPrisma } from '../src/database/prisma.ts';
 import type { Prisma } from '../src/generated/prisma/client.ts';
 import { auditDetail } from '../src/modules/audit-logs/audit-logs.presenter.ts';
+import { maxAuditExportRows } from '../src/modules/audit-logs/audit-logs.schema.ts';
 import { serve } from './support/http-fixture.ts';
 
 test('audit HTTP reads require a session, validate queries and prevent caching', async (context) => {
@@ -56,7 +57,7 @@ test('audit details preserve exact IDs and return only approved fields', () => {
   });
 });
 
-test('audit list uses the same predicates for page and count and requires audit.read', async (context) => {
+test('audit reads and exports honor the same filters and export writes only its own event', async (context) => {
   const client = getPrisma('mysql://user:password@localhost:3306/unused');
   context.after(disconnectDatabase);
   const now = new Date();
@@ -70,12 +71,29 @@ test('audit list uses the same predicates for page and count and requires audit.
       employeeRoles: [{ role: { name: 'ADMIN', rolePermissions: permissions } }],
     },
   };
-  const page = context.mock.fn(async (_args: Prisma.AuditLogFindManyArgs) => []);
+  const exportRow = {
+    id: 9007199254740993n,
+    createdAt: new Date('2026-12-06T12:00:00Z'),
+    action: 'PAYMENT_CONFIRMED',
+    employee: { id: 1, fullName: '=1+1' },
+    entityType: 'PaymentTransaction',
+    entityKey: { id: 35, secret: 'hidden' },
+  };
+  let exportRows = [exportRow];
+  let failAudit = false;
+  const page = context.mock.fn(async (args: Prisma.AuditLogFindManyArgs) => {
+    if (args.take === maxAuditExportRows + 1) return exportRows;
+    return [];
+  });
   const count = context.mock.fn(async (_args: Prisma.AuditLogCountArgs) => 2);
+  const createAudit = context.mock.fn(async (_args: Prisma.AuditLogCreateArgs) => {
+    if (failAudit) throw new Error('Audit unavailable');
+    return exportRow;
+  });
   const tx = {
     $queryRaw: async () => [],
     authSession: { findUnique: async () => session, update: async () => session },
-    auditLog: { findMany: page, count },
+    auditLog: { findMany: page, count, create: createAudit },
   };
   const transaction = context.mock.fn(async (
     work: (transactionClient: typeof tx) => Promise<unknown>,
@@ -97,8 +115,40 @@ test('audit list uses the same predicates for page and count and requires audit.
   assert.equal(pageArgs.where?.employeeId, 1);
   assert.deepEqual(pageArgs.where, count.mock.calls[0].arguments[0].where);
 
+  const exportUrl = base + '/export?action=PAYMENT_CONFIRMED&employeeId=1&sort=oldest';
+  const download = await fetch(exportUrl, { headers });
+  assert.equal(download.status, 200);
+  assert.equal(download.headers.get('content-type'), 'text/csv; charset=utf-8');
+  const csv = await download.text();
+  assert.ok(csv.includes('"9007199254740993"'));
+  assert.ok(csv.includes('"\'=1+1"'));
+  assert.ok(!csv.includes('hidden'));
+  assert.deepEqual(page.mock.calls[1].arguments[0].where, pageArgs.where);
+  assert.deepEqual(createAudit.mock.calls[0].arguments[0].data, {
+    action: 'REPORT_EXPORTED', employeeId: 1, entityType: 'AuditLogExport',
+    details: { format: 'csv', rowCount: 1, filters: { action: 'PAYMENT_CONFIRMED', employeeId: '1', sort: 'oldest' } },
+  });
+
+  const head = await fetch(exportUrl, { method: 'HEAD', headers });
+  assert.equal(head.status, 200);
+  assert.equal(createAudit.mock.callCount(), 1);
+
+  exportRows = Array.from({ length: maxAuditExportRows + 1 }, () => exportRow);
+  const oversized = await fetch(exportUrl, { headers });
+  assert.equal(oversized.status, 422);
+  assert.equal(createAudit.mock.callCount(), 1);
+
+  exportRows = [exportRow];
+  failAudit = true;
+  const failing = await fetch(exportUrl, { headers });
+  assert.equal(failing.status, 500);
+  assert.equal(failing.headers.get('content-disposition'), null);
+
   permissions.length = 0;
-  const denied = await fetch(base, { headers });
-  assert.equal(denied.status, 403);
-  assert.equal(page.mock.callCount(), 1);
+  const readCount = page.mock.callCount();
+  for (const url of [base, exportUrl]) {
+    const denied = await fetch(url, { headers });
+    assert.equal(denied.status, 403);
+  }
+  assert.equal(page.mock.callCount(), readCount);
 });

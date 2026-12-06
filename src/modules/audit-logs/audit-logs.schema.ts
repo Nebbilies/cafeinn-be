@@ -27,6 +27,9 @@ export function orderedAuditInstants({ from, to }: { from?: string; to?: string 
 
 export const auditListQuery = paginationQuery.safeExtend(auditFilters).strict()
   .refine(orderedAuditInstants, { path: ['to'], message: 'End must be after start.' });
+export const auditExportQuery = z.strictObject(auditFilters)
+  .refine(orderedAuditInstants, { path: ['to'], message: 'End must be after start.' });
+export const maxAuditExportRows = 10_000;
 
 const auditState = z.object({
   status: z.string().regex(/^[A-Z][A-Z_]{0,29}$/).optional(),

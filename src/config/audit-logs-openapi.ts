@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { AUDIT_READ_PERMISSION } from '../common/constants/permissions.constants.ts';
 import { paginatedResponse, paginationParameters } from '../common/pagination.ts';
-import { auditDetailOutput, auditFilters, auditId, auditOutput } from '../modules/audit-logs/audit-logs.schema.ts';
+import { auditDetailOutput, auditFilters, auditId, auditOutput, maxAuditExportRows } from '../modules/audit-logs/audit-logs.schema.ts';
 
 const errorOutput = z.strictObject({ error: z.strictObject({ code: z.string(), message: z.string() }) });
 const operation = { tags: ['Audit logs'], security: [{ staffCookie: [] }] };
@@ -47,6 +47,23 @@ export const auditLogPaths = {
       summary: 'List operational audit records',
       parameters: queryParameters({ ...auditFilters, ...paginationParameters }),
       responses: { 200: jsonResponse('Filtered audit page.', paginatedResponse(auditOutput)), ...errors },
+    },
+  },
+  '/api/v1/audit-logs/export': {
+    get: {
+      ...operation,
+      summary: 'Export filtered audit records',
+      description: `Export up to ${maxAuditExportRows} records and append an audit entry.`,
+      parameters: queryParameters(auditFilters),
+      responses: {
+        200: {
+          description: 'CSV attachment with the allowed audit list fields.',
+          headers: { 'Content-Disposition': { schema: { type: 'string' }, example: 'attachment; filename="audit-logs.csv"' } },
+          content: { 'text/csv': { schema: { type: 'string' } } },
+        },
+        ...errors,
+        422: jsonResponse('AUDIT_EXPORT_TOO_LARGE'),
+      },
     },
   },
   '/api/v1/audit-logs/{id}': {
