@@ -1,0 +1,23 @@
+# Decision Log
+
+## BL-064 Collection and Refund Reporting and Operational Audit History
+
+Accepted on 2026-12-06. BL-064 reads collection, refund and item-adjustment facts from their source workflows. Those workflows own cancellation, approval, refund execution and reconciliation. BL-065 remains responsible for BM28 profit reporting.
+
+### AD06 paid orders, averages and filters
+
+Count each order with at least one successful collection matching the report filters once. Show the total distinct order count and its two components, fully collected orders and partially collected orders. The two components add up to the total. Divide all matching successful collection amounts, including partial collections, by the total distinct order count. Return zero for the average when the count is zero.
+
+Apply the method and shift filters to each actual collection or refund transaction. When filtering by event, include only the selected event's surcharges and their corresponding refunds.
+
+### Best-selling items
+
+Recognize sold quantities in the period when the order becomes fully paid. Use evidence at the item level for valid returns and cancellations. A return in a later period reduces the return period's item quantities and sales values. Show the ranking only when method, source, shift and event filters are unset.
+
+### Exports and audit history
+
+Support exports from both AD06 and AD09 and record an audit entry for each export. Report and audit views are read-only. Exports append their audit entries while leaving the source transactions and existing audit history intact.
+
+### Database scope
+
+Prefer the existing database schema. Ask the user before changing tables, columns, indexes, views, constraints or migrations.
