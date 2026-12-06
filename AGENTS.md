@@ -14,13 +14,13 @@ The repository must work when cloned independently. The parent directory is the 
 - Write repositories around actual business operations. Add an interface only when a seam is needed for testing or substitution. Do not introduce a generic CRUD layer merely to wrap Prisma.
 - Other modules call the module's public functionality rather than its internal repositories. `src/common/` holds clearly shared code; `src/config/` and `src/database/` hold their respective configuration.
 - Reuse `sendMail({ to, subject, text })` from `src/modules/notifications/mail.service.ts` for email delivery. The calling feature owns message content, send timing, and failure handling.
-- Use `kebab-case` for files and directories, with consistent role suffixes: `.routes.ts`, `.controller.ts`, `.schema.ts`, `.service.ts`, `.repository.ts`, and `.test.ts`. Use `camelCase` for functions and `PascalCase` for types.
+- Use `kebab-case` for files and directories. Layer files use role suffixes where the layer exists: `.routes.ts`, `.controller.ts`, `.schema.ts`, `.service.ts`, `.repository.ts`; tests use `.test.ts`. Simple modules may keep handlers in their routes file. Use `camelCase` for functions and `PascalCase` for types.
 - Create layers and files when they have an actual responsibility. Liveness does not need service/repository layers without business logic or database queries.
 
 ## HTTP and data
 
 - Preserve the agreed frontend/backend contract: endpoints, DTOs, error codes, and semantics. Flag breaking changes in advance and update the contract definition with the implementation.
-- When adding, changing, or removing an API endpoint, update its Swagger/OpenAPI documentation in `src/config/openapi.ts` in the same change. Document parameters, request bodies, response schemas, status codes, and authentication requirements as applicable. Keep examples consistent with the implemented contract; verify the specification at `/api-docs.json` and Swagger UI at `/api-docs/`.
+- When adding, changing, or removing an API endpoint, update its Swagger/OpenAPI definition in the matching `src/config/*-openapi.ts` file; `src/config/openapi.ts` only composes those path objects and defines health. Document parameters, request bodies, response schemas, status codes, and authentication requirements as applicable. Keep examples consistent with the implemented contract; verify the specification at `/api-docs.json` and Swagger UI at `/api-docs/`.
 - Validate untrusted input at the boundary using the selected schema library. Distinguish validation, authentication, and authorization; frontend checks do not replace backend authorization.
 - Paginated list endpoints reuse `src/common/pagination.ts`. Accept one-based `page` and `pageSize` with defaults of 1 and 10 and a maximum page size of 50. Return `{ items, pagination: { page, pageSize, totalItems, totalPages } }`. Apply endpoint-specific search, filters, and allowlisted sort in the data store before paging. Count with the same filters and use a unique tie-breaker for stable sorting. A page past the end returns empty items and the actual filtered totals.
 - Use appropriate HTTP statuses and stable error codes. Production errors must not expose stack traces, SQL, or connection details. Logs must not contain passwords, connection URLs, cookies, or tokens.
@@ -30,8 +30,9 @@ The repository must work when cloned independently. The parent directory is the 
 
 ## Shared database and environment
 
-- MySQL is a shared database managed by the team. Docker or a local database is not a scaffold requirement.
-- Provide placeholder values in `.env.example`; `DATABASE_URL` is the canonical connection configuration. Do not maintain a duplicate host/user/password configuration alongside it.
+- MySQL is a shared MySQL HeatWave instance. Docker or a local database is not a scaffold requirement. The laptop reaches it through a self-managed OpenVPN server, not a Tailscale subnet router, because multiple subnet routers would conflict with the school VPN.
+- On a database connection failure, ask the user about OpenVPN before investigating workarounds or changing configuration. Common cause: OpenVPN is not connected. Rare causes: Oracle maintenance, or the OpenVPN server failed after restarting `a1`. Confirm `openvpn-server@cafeinn` is the active unit; systemd may start the default OpenVPN unit instead even though the CafeInn unit is enabled.
+- Provide placeholder values in `.env.example`; `DATABASE_URL` is the only runtime and Prisma connection setting. The `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, and `DB_PASSWORD` entries in `.env.example` are inert reference components for composing that URL; do not read them at runtime.
 - Keep real `.env` files out of Git. URL-encode credentials when necessary; configure TLS according to the provider and retain certificate verification.
 - Access or modify the shared database only when authorized by the task. Do not use introspection, `db push`, migration, reset, or seeding to verify the scaffold.
 - Do not invent business models merely to generate a client. Use compatible stable CLI/client/adapter versions and verify generation without database access against the actual version.
