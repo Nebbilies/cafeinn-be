@@ -2,6 +2,7 @@ import { staffPaths } from './staff-openapi.ts';
 import { artistPaths } from './artists-openapi.ts';
 import { programPaths } from './programs-openapi.ts';
 import { auditLogPaths } from './audit-logs-openapi.ts';
+import { collectionRefundPaths } from './collection-refunds-openapi.ts';
 
 export const openApiDocument = {
   openapi: '3.0.3',
@@ -15,6 +16,7 @@ export const openApiDocument = {
     { name: 'Health', description: 'Service liveness.' },
     { name: 'Artists', description: 'Event artist contacts.' },
     { name: 'Audit logs', description: 'Operational audit history.' },
+    { name: 'Collection and refund reports', description: 'BM27 cash movements and reconciliation.' },
   ],
   components: {securitySchemes:{staffCookie:{type:'apiKey',in:'cookie',name:'cafeinn_session'}}},
   paths: {
@@ -22,6 +24,7 @@ export const openApiDocument = {
     ...artistPaths,
     ...programPaths,
     ...auditLogPaths,
+    ...collectionRefundPaths,
     '/api/v1/health': {
       get: {
         tags: ['Health'],

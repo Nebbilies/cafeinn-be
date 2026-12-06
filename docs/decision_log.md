@@ -22,6 +22,10 @@ Support exports from both AD06 and AD09 and record an audit entry for each expor
 
 Prefer the existing database schema. Ask the user before changing tables, columns, indexes, views, constraints or migrations.
 
+### AD06 source events
+
+Use audit events as the source contract for collection and refund occurrence times, full settlement and item movements. A source must record the event and its successful business transition together. Reports surface incomplete evidence so absent or conflicting records do not silently appear as zero activity or confirmed partial settlement.
+
 ## BL-065 Period Expenses and Profit Reporting
 
 Accepted on 2026-12-05. Expense and profit report APIs and the demo upgrade are implemented. The BL-065 migrations are applied to the local `cafeinn_dev` schema and verified on isolated MySQL schemas. Operational revenue source coverage remains pending.
