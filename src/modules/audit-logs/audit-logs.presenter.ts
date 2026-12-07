@@ -1,7 +1,10 @@
 import { z } from 'zod';
 import type { Prisma } from '../../generated/prisma/client.ts';
 import type { AuditRow } from './audit-logs.repository.ts';
-import { auditEntityId, auditOutput, auditSafeDetails } from './audit-logs.schema.ts';
+import {
+  auditArtistDetails, auditCashierDetails, auditCheckInDetails, auditEntityId, auditFailureDetails,
+  auditOutput, auditProgramDetails, auditRoomExtendedDetails, auditRoomMovedDetails, auditSafeDetails,
+} from './audit-logs.schema.ts';
 
 const referenceId = z.union([z.int().positive(), auditEntityId]);
 const auditKey = z.object({ id: referenceId.optional(), program_id: referenceId.optional() });
@@ -20,7 +23,21 @@ export function auditSummary(row: AuditRow): z.output<typeof auditOutput> {
 }
 
 export function auditDetail(row: AuditRow & { details: Prisma.JsonValue }) {
-  const parsed = auditSafeDetails.safeParse(row.details);
-  const details = parsed.success && Object.keys(parsed.data).length ? parsed.data : null;
-  return { ...auditSummary(row), details };
+  const summary = auditSummary(row);
+  const parsed = detailSchema(row).safeParse(row.details);
+  if (parsed.success && Object.keys(parsed.data).length > 0) return { ...summary, details: parsed.data };
+  return { ...summary, details: null };
+}
+
+function detailSchema({ action, entityType }: AuditRow) {
+  if (action === 'ROOM_EXTENDED') return auditRoomExtendedDetails;
+  if (action === 'ROOM_MOVED') return auditRoomMovedDetails;
+  if (action === 'SHIFT_OPENED' || action === 'SHIFT_CLOSED') return auditCashierDetails;
+  if (action === 'CHECKIN_RECORDED') return auditCheckInDetails;
+  if (action === 'PAYMENT_MISMATCH' || action === 'REFUND_REJECTED') return auditFailureDetails;
+  if (action === 'RECORD_CREATED' || action === 'RECORD_UPDATED' || action === 'RECORD_DELETED') {
+    if (entityType === 'programs') return auditProgramDetails;
+    if (entityType === 'artist') return auditArtistDetails;
+  }
+  return auditSafeDetails;
 }

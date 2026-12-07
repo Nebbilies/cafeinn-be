@@ -32,8 +32,36 @@ test('audit HTTP reads require a session, validate queries and prevent caching',
   const { paths } = await (await fetch(server + '/api-docs.json')).json();
   const detail = paths['/api/v1/audit-logs/{id}'].get;
   assert.deepEqual(detail.security, [{ staffCookie: [] }]);
-  assert.equal(detail.responses['200'].content['application/json'].schema.properties.id.type, 'string');
+  const detailSchema = detail.responses['200'].content['application/json'].schema.properties;
+  assert.equal(detailSchema.id.type, 'string');
+  assert.equal(detailSchema.details.properties.oldExpectedCheckout.type, 'string');
+  assert.equal(detailSchema.details.properties.newRentalId.type, 'integer');
+  assert.deepEqual(detailSchema.related.required, ['orderIds', 'transactionIds', 'shiftIds']);
   assert.equal(paths['/api/v1/audit-logs'].get.responses['200'].content['application/json'].schema.additionalProperties, false);
+});
+
+test('room audit details expose only the fields approved for each action', () => {
+  const row = {
+    id: 453n,
+    createdAt: new Date('2026-12-06T12:00:00Z'),
+    employee: null,
+    entityType: 'RoomRental',
+    entityKey: { id: 7 },
+  };
+  const extension = {
+    oldExpectedCheckout: '2026-12-06T12:00:00.000Z',
+    newExpectedCheckout: '2026-12-06T13:00:00.000Z',
+  };
+  const move = { oldRentalId: 6, newRentalId: 7, orderId: 111 };
+  const details = { ...extension, ...move, email: 'hidden@example.test', token: 'hidden' };
+  assert.deepEqual(auditDetail({ ...row, action: 'ROOM_EXTENDED', details }).details, extension);
+  assert.deepEqual(auditDetail({ ...row, action: 'ROOM_MOVED', details }).details, move);
+  assert.equal(auditDetail({ ...row, action: 'RECORD_UPDATED', details }).details, null);
+
+  const catalogueMove = { from_rental_id: 6, to_rental_id: 7, from_room_id: 2, to_room_id: 3, order_id: 111 };
+  const catalogueExtension = { previous_expected_checkout_at: extension.oldExpectedCheckout, expected_checkout_at: extension.newExpectedCheckout };
+  assert.deepEqual(auditDetail({ ...row, action: 'ROOM_MOVED', details: catalogueMove }).details, catalogueMove);
+  assert.deepEqual(auditDetail({ ...row, action: 'ROOM_EXTENDED', details: catalogueExtension }).details, catalogueExtension);
 });
 
 test('audit details preserve exact IDs and return only approved fields', () => {

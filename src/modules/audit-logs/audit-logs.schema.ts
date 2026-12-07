@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { MAX_SIGNED_BIGINT_DECIMAL } from '../../common/constants/database-limits.constants.ts';
+import { MAX_SIGNED_BIGINT_DECIMAL, MAX_SIGNED_INT } from '../../common/constants/database-limits.constants.ts';
 import { paginationQuery } from '../../common/pagination.ts';
 import { instant } from '../../common/schemas/instant.schema.ts';
 import { positiveIntId } from '../../common/schemas/positive-int-id.schema.ts';
@@ -46,6 +46,67 @@ export const auditSafeDetails = z.object({
   rowCount: z.int().nonnegative().optional(),
 });
 
+const roomExtensionFields = {
+  oldExpectedCheckout: instant.optional(),
+  newExpectedCheckout: instant.optional(),
+  previous_expected_checkout_at: instant.optional(),
+  expected_checkout_at: instant.optional(),
+};
+
+const relatedId = z.int().positive().max(MAX_SIGNED_INT);
+const roomReference = relatedId.optional();
+const roomMoveFields = {
+  oldRentalId: roomReference,
+  newRentalId: roomReference,
+  orderId: roomReference,
+  from_rental_id: roomReference,
+  to_rental_id: roomReference,
+  from_room_id: roomReference,
+  to_room_id: roomReference,
+  order_id: roomReference,
+};
+
+export const auditRoomExtendedDetails = auditSafeDetails.extend(roomExtensionFields);
+export const auditRoomMovedDetails = auditSafeDetails.extend(roomMoveFields);
+
+const specialEventState = z.object({
+  capacityLimit: z.int().positive().optional(),
+  surchargePerPerson: z.int().nonnegative().optional(),
+  registrationDeadline: instant.optional(),
+  cancellationDeadline: instant.optional(),
+  holdMinutes: z.int().positive().optional(),
+  holdUntil: instant.optional(),
+});
+const programFields = {
+  name: z.string().max(150).optional(),
+  kind: z.enum(['SPECIAL', 'RECURRING']).optional(),
+  areaId: relatedId.optional(),
+  revision: z.int().positive().optional(),
+  startsAt: instant.optional(),
+  endsAt: instant.optional(),
+  specialEvent: specialEventState.nullable().optional(),
+};
+const artistFields = { stageName: z.string().max(100).optional(), kind: z.enum(['SOLO', 'BAND']).optional() };
+const programState = auditState.extend(programFields);
+const artistState = auditState.extend(artistFields);
+export const auditProgramDetails = auditSafeDetails.extend({ before: programState.optional(), after: programState.optional() });
+export const auditArtistDetails = auditSafeDetails.extend({ before: artistState.optional(), after: artistState.optional() });
+
+const cashierFields = {
+  openingCashAdjustment: z.int().optional(),
+  expectedCash: z.int().optional(),
+  countedCash: z.int().nonnegative().optional(),
+};
+const failureFields = { reasonCode: z.string().regex(/^[A-Z][A-Z0-9_]{0,49}$/).optional() };
+const checkInFields = { guestCount: z.int().nonnegative().optional() };
+export const auditCashierDetails = auditSafeDetails.extend(cashierFields);
+export const auditFailureDetails = auditSafeDetails.extend(failureFields);
+export const auditCheckInDetails = auditSafeDetails.extend(checkInFields);
+
+export const auditRelatedRecords = z.strictObject({
+  orderIds: z.array(relatedId), transactionIds: z.array(relatedId), shiftIds: z.array(relatedId),
+});
+
 export const auditOutput = z.strictObject({
   id: auditId,
   createdAt: z.iso.datetime(),
@@ -54,7 +115,15 @@ export const auditOutput = z.strictObject({
   entityType: z.string().nullable(),
   entityId: auditEntityId.nullable(),
 });
-export const auditDetailOutput = auditOutput.extend({ details: auditSafeDetails.nullable() });
+const detailState = auditState.extend({ ...programFields, ...artistFields, kind: z.enum(['SPECIAL', 'RECURRING', 'SOLO', 'BAND']).optional() });
+export const auditDetailOutput = auditOutput.extend({
+  details: auditSafeDetails.extend({
+    ...roomExtensionFields, ...roomMoveFields, ...cashierFields, ...failureFields, ...checkInFields,
+    before: detailState.optional(), after: detailState.optional(),
+  }).nullable(),
+  related: auditRelatedRecords,
+});
 
 export type AuditFilters = z.output<z.ZodObject<typeof auditFilters>>;
 export type AuditList = z.output<typeof auditListQuery>;
+export type AuditRelatedRecords = z.output<typeof auditRelatedRecords>;
