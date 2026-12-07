@@ -16,7 +16,12 @@ export const operationalMetricPaths = {
       tags: ['Operational metrics'],
       security: [{ staffCookie: [] }],
       summary: 'Read preparation, attendance, room, artist and cashier metrics',
-      description: 'Requires reports.read. Rates are fractions. Detected gaps in source evidence return MISSING_DATA with issue codes. The response includes metrics supported by the available evidence.',
+      description: [
+        'Requires reports.read. Rates are fractions. Detected evidence gaps return MISSING_DATA with issue codes.',
+        'Event and artist rows include attributable collections and refunds by transaction time for published special events.',
+        'Events outside the requested start-date range contribute revenue to event and assigned artist rows with zero counts and attendance for those events.',
+        'Room utilization includes rooms whose lifetimes overlap the report period and uses the 07:00–23:00 Vietnam opening window.',
+      ].join(' '),
       parameters: Object.entries(metricParameters).map(([name, schema]) => ({
         in: 'query', name, required: true,
         description: `Inclusive ISO timestamp with UTC offset. Period length is at most ${MAX_METRIC_DAYS} days.`,

@@ -347,7 +347,8 @@ test('BL-064 reporting and audit contracts on isolated MySQL', async (context) =
     }
 
     const room = await db.studyRoom.create({ data: {
-      code: 'RUTIL', name: 'Utilization room', capacity: 4, hourlyRate: 40_000, minimumDurationMinutes: 30, status: 'ACTIVE', createdAt: prior,
+      code: 'RUTIL', name: 'Utilization room', capacity: 4, hourlyRate: 40_000, minimumDurationMinutes: 30,
+      status: 'MAINTENANCE', createdAt: prior, deletedAt: new Date('2026-12-06T00:30:00Z'),
     } });
     const checkedOutAt = new Date('2026-12-05T00:45:00Z');
     for (const time of ['2026-12-05T00:00:00Z', '2026-12-05T00:15:00Z']) {
@@ -374,7 +375,7 @@ test('BL-064 reporting and audit contracts on isolated MySQL', async (context) =
     assert.deepEqual(metrics.artists, [{ name: 'Test artist', events: 1, attendance: 3, revenue: 80_000 }]);
     assert.deepEqual(metrics.roomUtilization.filter(({ room }: { room: string }) => room === 'Utilization room').slice(0, 2), [
       { room: 'Utilization room', slot: '07:00-07:30', utilizationRate: 0.5 },
-      { room: 'Utilization room', slot: '07:30-08:00', utilizationRate: 0.25 },
+      { room: 'Utilization room', slot: '07:30-08:00', utilizationRate: 0.5 },
     ]);
     assert.deepEqual(metrics.shifts, [
       { shiftId: data.firstShift.id, countedCash: 80_000, expectedCash: 100_000, explanation: null },
@@ -385,6 +386,39 @@ test('BL-064 reporting and audit contracts on isolated MySQL', async (context) =
       'PREPARATION_EVENTS_MISSING', 'BOOKING_OUTCOMES_UNRESOLVED', 'SHIFT_CLOSE_EVIDENCE_MISSING',
       'SHIFT_OTHER_CASH_MOVEMENTS_UNAVAILABLE',
     ]);
+  });
+
+  await context.test('event and artist revenue include later collections and refunds without repeating counts', async () => {
+    const from = '2026-12-06T01:00:00Z';
+    const to = '2026-12-06T02:00:00Z';
+    const occurredAt = new Date(from);
+    const shift = await db.cashierShift.create({ data: { employeeId: admin.id, openedAt: occurredAt } });
+    await payment(shift.id, 'BANK_TRANSFER', 4_000, occurredAt, [{ orderId: data.order.id, amount: 4_000 }], {
+      time: occurredAt, details: { fullyPaidOrderIds: [] },
+    });
+
+    const allocation = await db.paymentAllocation.findFirstOrThrow({ where: {
+      eventSurcharge: { orderId: data.order.id },
+    } });
+    const refundTx = await db.paymentTransaction.create({ data: {
+      kind: 'REFUND', status: 'SUCCEEDED', method: 'BANK_TRANSFER', amount: 5_000, createdAt: occurredAt, receivedInShiftId: shift.id,
+    } });
+    const refund = await db.refundRequest.create({ data: {
+      allocationId: allocation.id, amount: 5_000, reason: 'Later surcharge refund', status: 'COMPLETED',
+      refundTransactionId: refundTx.id, createdAt: occurredAt,
+    } });
+    await db.auditLog.create({ data: {
+      action: 'REFUND_COMPLETED', entityType: 'RefundRequest', entityKey: { id: refund.id }, createdAt: occurredAt,
+      details: { transactionId: refundTx.id },
+    } });
+
+    const response = await request('/reports/operational-metrics' + reportQuery({ from, to }));
+    assert.equal(response.status, 200);
+    const metrics = await response.json();
+    assert.deepEqual(metrics.events, [{ name: 'Reporting test event', bookings: 0, arrivals: 0, noShowRate: 0, revenue: -1_000 }]);
+    assert.deepEqual(metrics.artists, [{ name: 'Test artist', events: 0, attendance: 0, revenue: -1_000 }]);
+    assert.deepEqual(metrics.roomUtilization, []);
+    assert.equal(metrics.dataStatus, 'COMPLETE');
   });
 
   await context.test('missing and duplicate settlement events do not inflate money or become confirmed partials', async () => {

@@ -25,10 +25,13 @@ export async function findPreparationStats(tx: Transaction, { start, end }: Metr
   return stats;
 }
 
-export function findMetricPrograms(tx: Transaction, { start, end }: MetricPeriod) {
+export function findMetricPrograms(tx: Transaction, { start, end }: MetricPeriod, movementEventIds: number[]) {
   return tx.program.findMany({
-    where: { kind: 'SPECIAL', status: 'PUBLISHED', startsAt: { gte: start, lt: end }, specialEvent: { isNot: null } },
-    select: { id: true, name: true, endsAt: true },
+    where: {
+      kind: 'SPECIAL', status: 'PUBLISHED', specialEvent: { isNot: null },
+      OR: [{ startsAt: { gte: start, lt: end } }, { id: { in: movementEventIds } }],
+    },
+    select: { id: true, name: true, startsAt: true, endsAt: true },
     orderBy: [{ startsAt: 'asc' }, { id: 'asc' }],
     take: MAX_METRIC_ROWS + 1,
   });
@@ -43,6 +46,7 @@ export function findBookingOutcomes(tx: Transaction, eventIds: number[], end: Da
 }
 
 export function findEventArrivals(tx: Transaction, eventIds: number[], end: Date) {
+  if (eventIds.length === 0) return [];
   return tx.$queryRaw<{ eventId: number; arrivals: string }[]>(Prisma.sql`
     SELECT a.special_event_id AS eventId, CAST(SUM(c.guest_count) AS CHAR) AS arrivals
     FROM event_check_ins c JOIN event_attendances a ON a.id = c.attendance_id
@@ -76,7 +80,7 @@ export function findEventArtists(tx: Transaction, eventIds: number[]) {
 
 export function findMetricRooms(tx: Transaction, { start, end }: MetricPeriod) {
   return tx.studyRoom.findMany({
-    where: { status: 'ACTIVE', createdAt: { lt: end }, OR: [{ deletedAt: null }, { deletedAt: { gt: start } }] },
+    where: { createdAt: { lt: end }, OR: [{ deletedAt: null }, { deletedAt: { gt: start } }] },
     select: { id: true, name: true, createdAt: true, deletedAt: true },
     orderBy: [{ name: 'asc' }, { id: 'asc' }],
     take: MAX_METRIC_ROWS + 1,
