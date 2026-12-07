@@ -2,12 +2,13 @@ import { ApiError } from '../../common/api-error.ts';
 import { audit } from '../../common/audit/audit.ts';
 import { AUDIT_READ_PERMISSION } from '../../common/constants/permissions.constants.ts';
 import { pageResult } from '../../common/pagination.ts';
-import { serializeCsv } from '../../common/utils/csv.ts';
 import { transaction } from '../../database/transaction.ts';
 import { authorize } from '../auth/auth.service.ts';
 import { auditDetail, auditSummary } from './audit-logs.presenter.ts';
 import { findAuditExportRows, findAuditLog, findAuditPage } from './audit-logs.repository.ts';
-import { maxAuditExportRows, type AuditFilters, type AuditList } from './audit-logs.schema.ts';
+import type { AuditFilters, AuditList } from './audit-logs.schema.ts';
+import { MAX_AUDIT_EXPORT_ROWS } from './constants/audit-logs.constants.ts';
+import { auditLogsCsv } from './utils/audit-logs-csv.ts';
 
 export async function listAuditLogs(token: string, query: AuditList) {
   // Complete the employee authorization and session update before taking the read snapshot.
@@ -25,22 +26,12 @@ export function readAuditLog(token: string, id: bigint) {
   });
 }
 
-const exportColumns = ['id', 'created_at', 'employee_id', 'employee_name', 'action', 'entity_type', 'entity_id'];
-
 export function exportAuditLogs(token: string, filters: AuditFilters, recordExport: boolean) {
   return transaction(async (tx) => {
     const actor = await authorize(tx, token, AUDIT_READ_PERMISSION);
     const rows = await findAuditExportRows(tx, filters);
-    if (rows.length > maxAuditExportRows) throw new ApiError(422, 'AUDIT_EXPORT_TOO_LARGE');
-    const csv = serializeCsv(exportColumns, rows.map(auditSummary).map((row) => [
-      row.id,
-      row.createdAt,
-      row.actor?.id ?? null,
-      row.actor?.fullName ?? null,
-      row.action,
-      row.entityType,
-      row.entityId,
-    ]));
+    if (rows.length > MAX_AUDIT_EXPORT_ROWS) throw new ApiError(422, 'AUDIT_EXPORT_TOO_LARGE');
+    const csv = auditLogsCsv(rows);
     // The export's event belongs to later reads and is committed before sending the file.
     if (recordExport) {
       await audit(tx, {

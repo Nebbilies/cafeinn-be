@@ -1,33 +1,37 @@
 import { z } from 'zod';
 import { paginationQuery, paginatedResponse } from '../../common/pagination.ts';
 import { instant } from '../../common/schemas/instant.schema.ts';
+import { positiveIntId } from '../../common/schemas/positive-int-id.schema.ts';
 import { PaymentMethod } from '../../generated/prisma/enums.ts';
-
-export const reportSources = ['ORDER_ITEMS', 'EVENT_SURCHARGE', 'ROOM_RENTAL'] as const;
-export const reportMaxRows = 10_000;
-const maxPeriodMs = 366 * 24 * 60 * 60 * 1_000;
-const queryId = z.string().regex(/^[1-9]\d{0,9}$/).refine((id) => Number(id) <= 2_147_483_647);
+import {
+  DEFAULT_REPORT_GROUPING,
+  MAX_REPORT_DAYS,
+  MAX_REPORT_PERIOD_MS,
+  REPORT_GROUPINGS,
+  REPORT_SOURCES,
+} from './constants/collection-refunds.constants.ts';
 
 export const collectionFilters = {
   from: instant,
   to: instant,
-  groupBy: z.enum(['day', 'month', 'year']).default('day'),
+  groupBy: z.enum(REPORT_GROUPINGS).default(DEFAULT_REPORT_GROUPING),
   method: z.enum(PaymentMethod).optional(),
-  source: z.enum(reportSources).optional(),
-  eventId: queryId.optional(),
-  shiftId: queryId.optional(),
-  orderId: queryId.optional(),
+  source: z.enum(REPORT_SOURCES).optional(),
+  eventId: positiveIntId.optional(),
+  shiftId: positiveIntId.optional(),
+  orderId: positiveIntId.optional(),
 };
 
 function validPeriod({ from, to }: { from: string; to: string }) {
   const duration = Date.parse(to) - Date.parse(from);
-  return duration > 0 && duration <= maxPeriodMs;
+  return duration > 0 && duration <= MAX_REPORT_PERIOD_MS;
 }
 
+const periodError = { path: ['to'], message: `Use a positive period of at most ${MAX_REPORT_DAYS} days.` };
 export const collectionReportQuery = paginationQuery.safeExtend(collectionFilters).strict()
-  .refine(validPeriod, { path: ['to'], message: 'Use a positive period of at most 366 days.' });
+  .refine(validPeriod, periodError);
 export const collectionExportQuery = z.strictObject(collectionFilters)
-  .refine(validPeriod, { path: ['to'], message: 'Use a positive period of at most 366 days.' });
+  .refine(validPeriod, periodError);
 
 const vnd = z.string().regex(/^-?\d+$/);
 const count = z.int().nonnegative();
@@ -38,7 +42,7 @@ const totals = moneyTotals.extend({
   partiallyCollectedOrderCount: count,
   unclassifiedOrderCount: count,
   averagePayment: z.string().regex(/^\d+\.\d{2}$/),
-  sources: z.array(moneyTotals.extend({ source: z.enum(reportSources) })),
+  sources: z.array(moneyTotals.extend({ source: z.enum(REPORT_SOURCES) })),
 });
 
 export const collectionRowOutput = z.strictObject({
@@ -47,7 +51,7 @@ export const collectionRowOutput = z.strictObject({
   transactionId: z.int(),
   orderId: z.int(),
   occurredAt: z.iso.datetime(),
-  source: z.enum(reportSources),
+  source: z.enum(REPORT_SOURCES),
   method: z.enum(PaymentMethod),
   shiftId: z.int(),
   amount: vnd,

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { paginationParameters } from '../common/pagination.ts';
-import { collectionFilters, collectionReportOutput, reportMaxRows } from '../modules/collection-refunds/collection-refunds.schema.ts';
+import { collectionFilters, collectionReportOutput } from '../modules/collection-refunds/collection-refunds.schema.ts';
+import { MAX_REPORT_DAYS, MAX_REPORT_ROWS } from '../modules/collection-refunds/constants/collection-refunds.constants.ts';
 
 const apiError = z.strictObject({ error: z.strictObject({ code: z.string(), message: z.string() }) });
 
@@ -12,7 +13,7 @@ function jsonResponse(description: string, schema: z.ZodType = apiError) {
 
 const descriptions = {
   from: 'Inclusive ISO timestamp with UTC offset.',
-  to: 'Exclusive ISO timestamp with UTC offset. Period length is at most 366 days.',
+  to: `Exclusive ISO timestamp with UTC offset. Period length is at most ${MAX_REPORT_DAYS} days.`,
   groupBy: 'Bucket size in Asia/Ho_Chi_Minh.',
   method: 'Actual collection or refund method.',
   source: 'Attribution from the original payment allocation.',
@@ -37,7 +38,7 @@ const errors = {
   400: jsonResponse('INVALID_INPUT'),
   401: jsonResponse('SESSION_REQUIRED'),
   403: jsonResponse('FORBIDDEN'),
-  422: jsonResponse(`COLLECTION_REPORT_TOO_LARGE: limit of ${reportMaxRows} movements.`),
+  422: jsonResponse(`COLLECTION_REPORT_TOO_LARGE: limit of ${MAX_REPORT_ROWS} movements.`),
 };
 
 export const collectionRefundPaths = {

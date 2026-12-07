@@ -1,7 +1,8 @@
 import { pageOffset } from '../../common/pagination.ts';
 import type { Transaction } from '../../database/transaction.ts';
 import type { Prisma } from '../../generated/prisma/client.ts';
-import { maxAuditExportRows, type AuditFilters, type AuditList } from './audit-logs.schema.ts';
+import type { AuditFilters, AuditList } from './audit-logs.schema.ts';
+import { MAX_AUDIT_EXPORT_ROWS } from './constants/audit-logs.constants.ts';
 
 const auditSelection = {
   id: true,
@@ -61,6 +62,6 @@ export function findAuditExportRows(tx: Transaction, filters: AuditFilters) {
     select: auditSelection,
     where: auditWhere(filters),
     orderBy: auditOrder(filters.sort),
-    take: maxAuditExportRows + 1,
+    take: MAX_AUDIT_EXPORT_ROWS + 1,
   });
 }

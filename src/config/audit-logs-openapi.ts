@@ -1,7 +1,9 @@
 import { z } from 'zod';
+import { MAX_SIGNED_BIGINT_DECIMAL } from '../common/constants/database-limits.constants.ts';
 import { AUDIT_READ_PERMISSION } from '../common/constants/permissions.constants.ts';
 import { paginatedResponse, paginationParameters } from '../common/pagination.ts';
-import { auditDetailOutput, auditFilters, auditId, auditOutput, maxAuditExportRows } from '../modules/audit-logs/audit-logs.schema.ts';
+import { auditDetailOutput, auditFilters, auditId, auditOutput } from '../modules/audit-logs/audit-logs.schema.ts';
+import { MAX_AUDIT_EXPORT_ROWS } from '../modules/audit-logs/constants/audit-logs.constants.ts';
 
 const errorOutput = z.strictObject({ error: z.strictObject({ code: z.string(), message: z.string() }) });
 const operation = { tags: ['Audit logs'], security: [{ staffCookie: [] }] };
@@ -53,7 +55,7 @@ export const auditLogPaths = {
     get: {
       ...operation,
       summary: 'Export filtered audit records',
-      description: `Export up to ${maxAuditExportRows} records and append an audit entry.`,
+      description: `Export up to ${MAX_AUDIT_EXPORT_ROWS} records and append an audit entry.`,
       parameters: queryParameters(auditFilters),
       responses: {
         200: {
@@ -72,7 +74,7 @@ export const auditLogPaths = {
       summary: 'Read an audit record and its approved details',
       parameters: [{
         in: 'path', name: 'id', required: true,
-        description: 'Positive decimal audit ID, at most 9223372036854775807.',
+        description: `Positive decimal audit ID, at most ${MAX_SIGNED_BIGINT_DECIMAL}.`,
         schema: z.toJSONSchema(auditId, { target: 'openapi-3.0', io: 'input' }),
       }],
       responses: { 200: jsonResponse('Audit detail.', auditDetailOutput), ...errors, 404: jsonResponse('AUDIT_LOG_NOT_FOUND') },

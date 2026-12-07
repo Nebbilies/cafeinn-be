@@ -1,13 +1,16 @@
 import { z } from 'zod';
+import { MAX_UNSIGNED_SMALLINT } from '../../common/constants/database-limits.constants.ts';
 import type { Transaction } from '../../database/transaction.ts';
 import { findItemMovementEvidence, findReportItems } from './collection-refunds.repository.ts';
-import { reportMaxRows, type CollectionFilters } from './collection-refunds.schema.ts';
+import type { CollectionFilters } from './collection-refunds.schema.ts';
+import { MAX_RANKED_ITEMS, MAX_REPORT_ROWS } from './constants/collection-refunds.constants.ts';
+import { itemSalesValue } from './utils/collection-refunds-money.ts';
 
-const itemFact = z.object({ orderItemId: z.int().positive(), quantity: z.int().min(1).max(65_535) });
-const itemFacts = z.array(itemFact).max(reportMaxRows).refine(
+const itemFact = z.object({ orderItemId: z.int().positive(), quantity: z.int().min(1).max(MAX_UNSIGNED_SMALLINT) });
+const itemFacts = z.array(itemFact).max(MAX_REPORT_ROWS).refine(
   (rows) => new Set(rows.map((row) => row.orderItemId)).size === rows.length,
 );
-const settlementHeader = z.object({ fullyPaidOrderIds: z.array(z.int().positive()).max(reportMaxRows) });
+const settlementHeader = z.object({ fullyPaidOrderIds: z.array(z.int().positive()).max(MAX_REPORT_ROWS) });
 const saleEvidence = settlementHeader.extend({ paidItems: itemFacts });
 const refundEvidence = z.object({ returnedItems: itemFacts });
 
@@ -38,7 +41,7 @@ export function itemContributions(events: readonly ItemEvent[]) {
         missing = true;
         continue;
       }
-      if (contributions.length + sale.data.paidItems.length > reportMaxRows) return { contributions: [], missing: true };
+      if (contributions.length + sale.data.paidItems.length > MAX_REPORT_ROWS) return { contributions: [], missing: true };
       const orderIds = new Set(sale.data.fullyPaidOrderIds);
       for (const item of sale.data.paidItems) {
         contributions.push({ ...item, orderIds, returned: false });
@@ -49,7 +52,7 @@ export function itemContributions(events: readonly ItemEvent[]) {
         missing = true;
         continue;
       }
-      if (contributions.length + refund.data.returnedItems.length > reportMaxRows) return { contributions: [], missing: true };
+      if (contributions.length + refund.data.returnedItems.length > MAX_REPORT_ROWS) return { contributions: [], missing: true };
       const orderIds = new Set([event.orderId]);
       for (const item of refund.data.returnedItems) {
         contributions.push({ ...item, orderIds, returned: true });
@@ -78,14 +81,14 @@ export function rankItems(contributions: readonly Contribution[], items: readonl
       menuItemId: item.menuItem.id, name: item.menuItem.name, quantity: 0, salesValue: 0n,
     };
     entry.quantity += quantity;
-    entry.salesValue += BigInt(quantity) * BigInt(item.unitPrice);
+    entry.salesValue += itemSalesValue(quantity, item.unitPrice);
     byMenuItem.set(entry.menuItemId, entry);
   }
   return {
     missing,
     rows: [...byMenuItem.values()]
       .toSorted((a, b) => b.quantity - a.quantity || a.menuItemId - b.menuItemId)
-      .slice(0, 10)
+      .slice(0, MAX_RANKED_ITEMS)
       .map((item) => ({ ...item, salesValue: String(item.salesValue) })),
   };
 }
@@ -95,10 +98,10 @@ export async function bestSellingItems(tx: Transaction, filters: CollectionFilte
     return { status: 'FILTERED_OUT' as RankingStatus, items: [] };
   }
   const evidence = await findItemMovementEvidence(tx, filters);
-  if (evidence.length > reportMaxRows) return { status: 'MISSING_DATA' as RankingStatus, items: [] };
+  if (evidence.length > MAX_REPORT_ROWS) return { status: 'MISSING_DATA' as RankingStatus, items: [] };
   const { contributions, missing } = itemContributions(evidence);
   const ids = [...new Set(contributions.map((item) => item.orderItemId))];
-  if (ids.length > reportMaxRows) return { status: 'MISSING_DATA' as RankingStatus, items: [] };
+  if (ids.length > MAX_REPORT_ROWS) return { status: 'MISSING_DATA' as RankingStatus, items: [] };
   const ranked = rankItems(contributions, await findReportItems(tx, ids), filters.orderId);
   const status: RankingStatus = missing || ranked.missing || movementEvidenceMissing ? 'MISSING_DATA' : 'COMPLETE';
   return { status, items: ranked.rows };

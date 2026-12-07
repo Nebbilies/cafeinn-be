@@ -1,24 +1,24 @@
 import { z } from 'zod';
+import { MAX_SIGNED_BIGINT_DECIMAL } from '../../common/constants/database-limits.constants.ts';
 import { paginationQuery } from '../../common/pagination.ts';
 import { instant } from '../../common/schemas/instant.schema.ts';
+import { positiveIntId } from '../../common/schemas/positive-int-id.schema.ts';
 import { AuditAction } from '../../generated/prisma/enums.ts';
+import { AUDIT_SORT_ORDERS, DEFAULT_AUDIT_SORT } from './constants/audit-logs.constants.ts';
 
-const maxAuditId = '9223372036854775807';
 export const auditId = z.string().regex(/^[1-9]\d{0,18}$/)
-  .refine((value) => value.length < maxAuditId.length || value <= maxAuditId);
-const employeeId = z.string().regex(/^[1-9]\d{0,9}$/)
-  .refine((value) => Number(value) <= 2_147_483_647);
+  .refine((value) => value.length < MAX_SIGNED_BIGINT_DECIMAL.length || value <= MAX_SIGNED_BIGINT_DECIMAL);
 export const auditEntityId = z.string().regex(/^[1-9]\d{0,15}$/)
   .refine((value) => Number.isSafeInteger(Number(value)));
 
 export const auditFilters = {
   from: instant.optional(),
   to: instant.optional(),
-  employeeId: employeeId.optional(),
+  employeeId: positiveIntId.optional(),
   action: z.enum(AuditAction).optional(),
   entityType: z.string().trim().regex(/^[a-zA-Z][a-zA-Z0-9_-]{0,29}$/).optional(),
   entityId: auditEntityId.optional(),
-  sort: z.enum(['newest', 'oldest']).default('newest'),
+  sort: z.enum(AUDIT_SORT_ORDERS).default(DEFAULT_AUDIT_SORT),
 };
 
 export function orderedAuditInstants({ from, to }: { from?: string; to?: string }) {
@@ -29,7 +29,6 @@ export const auditListQuery = paginationQuery.safeExtend(auditFilters).strict()
   .refine(orderedAuditInstants, { path: ['to'], message: 'End must be after start.' });
 export const auditExportQuery = z.strictObject(auditFilters)
   .refine(orderedAuditInstants, { path: ['to'], message: 'End must be after start.' });
-export const maxAuditExportRows = 10_000;
 
 const auditState = z.object({
   status: z.string().regex(/^[A-Z][A-Z_]{0,29}$/).optional(),

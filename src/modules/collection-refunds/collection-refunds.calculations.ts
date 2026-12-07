@@ -1,6 +1,8 @@
 import { VIETNAM_OFFSET_MS } from '../../common/constants/time.constants.ts';
 import type { Movement } from './collection-refunds.repository.ts';
-import { reportSources, type CollectionFilters } from './collection-refunds.schema.ts';
+import type { CollectionFilters } from './collection-refunds.schema.ts';
+import { REPORT_SOURCES } from './constants/collection-refunds.constants.ts';
+import { averageVnd, movementAmounts, vndTotals } from './utils/collection-refunds-money.ts';
 
 const periodLength = { day: 10, month: 7, year: 4 } as const;
 
@@ -8,32 +10,19 @@ function localPeriod(date: Date, groupBy: CollectionFilters['groupBy']) {
   return new Date(date.getTime() + VIETNAM_OFFSET_MS).toISOString().slice(0, periodLength[groupBy]);
 }
 
-function averageVnd(total: bigint, count: number) {
-  if (count === 0) return '0.00';
-  const divisor = BigInt(count);
-  const hundredths = (total * 100n + divisor / 2n) / divisor;
-  return `${hundredths / 100n}.${String(hundredths % 100n).padStart(2, '0')}`;
-}
-
-function totals(collected: bigint, refunded: bigint) {
-  return { collected: String(collected), refunded: String(refunded), net: String(collected - refunded) };
-}
-
 function summarize(rows: readonly Movement[], cutoff: Date) {
-  const bySource = new Map(reportSources.map((source) => [source, { collected: 0n, refunded: 0n }]));
+  const bySource = new Map(REPORT_SOURCES.map((source) => [source, { collected: 0n, refunded: 0n }]));
   const orders = new Map<number, 'FULL' | 'PARTIAL' | 'UNKNOWN'>();
   let collected = 0n;
   let refunded = 0n;
   for (const row of rows) {
-    const value = BigInt(row.amount);
+    const amounts = movementAmounts(row.kind, row.amount);
     const source = bySource.get(row.source)!;
-    if (row.kind === 'REFUND') {
-      refunded += value;
-      source.refunded += value;
-      continue;
-    }
-    collected += value;
-    source.collected += value;
+    collected += amounts.collected;
+    refunded += amounts.refunded;
+    source.collected += amounts.collected;
+    source.refunded += amounts.refunded;
+    if (row.kind === 'REFUND') continue;
     if (row.settledAt && row.settledAt < cutoff) orders.set(row.orderId, 'FULL');
     else if (row.unknownSince && row.unknownSince < cutoff) orders.set(row.orderId, 'UNKNOWN');
     else orders.set(row.orderId, 'PARTIAL');
@@ -41,15 +30,15 @@ function summarize(rows: readonly Movement[], cutoff: Date) {
   const counts = { FULL: 0, PARTIAL: 0, UNKNOWN: 0 };
   for (const status of orders.values()) counts[status]++;
   return {
-    ...totals(collected, refunded),
+    ...vndTotals(collected, refunded),
     orderCount: orders.size,
     fullyCollectedOrderCount: counts.FULL,
     partiallyCollectedOrderCount: counts.PARTIAL,
     unclassifiedOrderCount: counts.UNKNOWN,
     averagePayment: averageVnd(collected, orders.size),
-    sources: reportSources.map((source) => {
+    sources: REPORT_SOURCES.map((source) => {
       const amounts = bySource.get(source)!;
-      return { source, ...totals(amounts.collected, amounts.refunded) };
+      return { source, ...vndTotals(amounts.collected, amounts.refunded) };
     }),
   };
 }

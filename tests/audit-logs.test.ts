@@ -4,7 +4,7 @@ import { createApp } from '../src/app.ts';
 import { disconnectDatabase, getPrisma } from '../src/database/prisma.ts';
 import type { Prisma } from '../src/generated/prisma/client.ts';
 import { auditDetail } from '../src/modules/audit-logs/audit-logs.presenter.ts';
-import { maxAuditExportRows } from '../src/modules/audit-logs/audit-logs.schema.ts';
+import { MAX_AUDIT_EXPORT_ROWS } from '../src/modules/audit-logs/constants/audit-logs.constants.ts';
 import { serve } from './support/http-fixture.ts';
 
 test('audit HTTP reads require a session, validate queries and prevent caching', async (context) => {
@@ -82,7 +82,7 @@ test('audit reads and exports honor the same filters and export writes only its 
   let exportRows = [exportRow];
   let failAudit = false;
   const page = context.mock.fn(async (args: Prisma.AuditLogFindManyArgs) => {
-    if (args.take === maxAuditExportRows + 1) return exportRows;
+    if (args.take === MAX_AUDIT_EXPORT_ROWS + 1) return exportRows;
     return [];
   });
   const count = context.mock.fn(async (_args: Prisma.AuditLogCountArgs) => 2);
@@ -133,7 +133,7 @@ test('audit reads and exports honor the same filters and export writes only its 
   assert.equal(head.status, 200);
   assert.equal(createAudit.mock.callCount(), 1);
 
-  exportRows = Array.from({ length: maxAuditExportRows + 1 }, () => exportRow);
+  exportRows = Array.from({ length: MAX_AUDIT_EXPORT_ROWS + 1 }, () => exportRow);
   const oversized = await fetch(exportUrl, { headers });
   assert.equal(oversized.status, 422);
   assert.equal(createAudit.mock.callCount(), 1);

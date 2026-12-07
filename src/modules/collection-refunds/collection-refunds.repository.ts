@@ -2,7 +2,8 @@ import { pageOffset } from '../../common/pagination.ts';
 import type { Transaction } from '../../database/transaction.ts';
 import { Prisma } from '../../generated/prisma/client.ts';
 import type { PaymentMethod } from '../../generated/prisma/enums.ts';
-import { reportMaxRows, type CollectionFilters, type CollectionQuery, type reportSources } from './collection-refunds.schema.ts';
+import type { CollectionFilters, CollectionQuery } from './collection-refunds.schema.ts';
+import { MAX_REPORT_ROWS, type REPORT_SOURCES } from './constants/collection-refunds.constants.ts';
 
 export type Movement = {
   kind: 'COLLECTION' | 'REFUND';
@@ -10,7 +11,7 @@ export type Movement = {
   transactionId: number;
   orderId: number;
   occurredAt: Date;
-  source: typeof reportSources[number];
+  source: typeof REPORT_SOURCES[number];
   method: PaymentMethod;
   shiftId: number;
   amount: string;
@@ -103,7 +104,7 @@ function movementsSql(filters: CollectionFilters) {
 }
 
 export function findCollectionMovements(tx: Transaction, filters: CollectionFilters) {
-  return tx.$queryRaw<Movement[]>(Prisma.sql`${movementsSql(filters)} LIMIT ${reportMaxRows + 1}`);
+  return tx.$queryRaw<Movement[]>(Prisma.sql`${movementsSql(filters)} LIMIT ${MAX_REPORT_ROWS + 1}`);
 }
 
 export function findMovementPage(tx: Transaction, query: CollectionQuery) {
@@ -130,7 +131,7 @@ export function findItemMovementEvidence(tx: Transaction, filters: CollectionFil
         AND ((e.action = 'PAYMENT_CONFIRMED' AND m.kind = 'COLLECTION' AND CAST(m.transaction_id AS CHAR) = k.ref)
           OR (e.action = 'REFUND_COMPLETED' AND m.kind = 'REFUND' AND m.source = 'ORDER_ITEMS' AND CAST(m.movement_id AS CHAR) = k.ref))
       )
-    LIMIT ${reportMaxRows + 1}`);
+    LIMIT ${MAX_REPORT_ROWS + 1}`);
 }
 
 export async function findReportItems(tx: Transaction, itemIds: number[]) {

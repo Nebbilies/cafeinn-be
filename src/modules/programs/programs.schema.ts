@@ -43,7 +43,6 @@ import { ID_STRING_PATTERN } from "./constants/program-validation.constants.ts";
 
 export const programId = z.coerce.number().int().positive().max(MAX_PROGRAM_ID);
 const bodyId = z.int().positive().max(MAX_AREA_ID);
-export { instant };
 export const calendarDate = z.iso
   .date()
   .refine(
