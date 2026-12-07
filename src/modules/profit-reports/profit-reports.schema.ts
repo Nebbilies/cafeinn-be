@@ -1,9 +1,7 @@
 import { z } from "zod";
 import { paginationQuery, validPageOffset } from "../../common/pagination.ts";
-import {
-  calendarDate,
-  orderedDates,
-} from "../../common/schemas/calendar-date.schema.ts";
+import { calendarDate } from "../../common/schemas/calendar-date.schema.ts";
+import { orderedDates } from "../../common/utils/calendar-date.ts";
 import {
   DataCompleteness,
   ProfitReportStatus,

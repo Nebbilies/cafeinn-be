@@ -26,9 +26,6 @@ import {
 import { addDemoOrders } from "./demo-sales.ts";
 import { addDemoProfitReports } from "./profit-fixtures.ts";
 
-export const DEMO_VERSION = "1";
-export const DEMO_MARKER = "DEMO_SEED_V1";
-
 export function buildDemoData(
   referenceDate: string,
   mode: DemoMode = "current",

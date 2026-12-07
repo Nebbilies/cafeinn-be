@@ -1,11 +1,12 @@
 import type { DemoData } from './data-types.ts';
+import { DEMO_ORDER_COUNT } from './demo-seed.constants.ts';
 
 function requireValid(condition: boolean, message: string): asserts condition {
   if (!condition) throw new Error(`Invalid demo data: ${message}`);
 }
 
 export function validateDemoData(data: DemoData) {
-  requireValid(data.order.length === 150, 'expected 150 orders');
+  requireValid(data.order.length === DEMO_ORDER_COUNT, `expected ${DEMO_ORDER_COUNT} orders`);
   requireValid(data.order.filter(row => row.status === 'PAID').length === 130, 'expected 130 paid orders');
   requireValid(data.order.filter(row => row.status === 'OPEN').length === 15, 'expected 15 open orders');
   for (const [name, rows] of Object.entries(data)) {

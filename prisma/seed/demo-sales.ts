@@ -1,6 +1,7 @@
 import type { DemoData } from "./data-types.ts";
 import type { DemoCalendar, DemoMode } from "./demo-calendar.ts";
 import { addDemoRoomUsage } from "./demo-rooms.ts";
+import { DEMO_ORDER_COUNT } from "./demo-seed.constants.ts";
 
 type OrderTiming = ReturnType<typeof orderTiming>;
 type DemoOrder = DemoData["order"][number];
@@ -11,7 +12,7 @@ export function addDemoOrders(
   programDays: number[],
   mode: DemoMode,
 ) {
-  for (let id = 1; id <= 150; id++) {
+  for (let id = 1; id <= DEMO_ORDER_COUNT; id++) {
     const timing = orderTiming(id, programDays, calendar);
     const order = appendDemoOrder(data, calendar, timing, mode);
     data.auditLog.push({

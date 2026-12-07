@@ -1,11 +1,16 @@
 import { z } from "zod";
+import { MAX_SIGNED_INT } from "./constants/database-limits.constants.ts";
+import {
+  DEFAULT_PAGE,
+  DEFAULT_PAGE_SIZE,
+  MAX_PAGE_SIZE,
+} from "./constants/pagination.constants.ts";
 
-const maxOffset = 2_147_483_647;
 const pageNumber = z.int().min(1);
-const pageSize = pageNumber.max(50);
+const pageSize = pageNumber.max(MAX_PAGE_SIZE);
 export const paginationParameters = {
-  page: pageNumber.default(1),
-  pageSize: pageSize.default(10),
+  page: pageNumber.default(DEFAULT_PAGE),
+  pageSize: pageSize.default(DEFAULT_PAGE_SIZE),
 };
 
 function fromQuery(value: unknown) {
@@ -15,7 +20,7 @@ function fromQuery(value: unknown) {
 }
 
 export function validPageOffset(page: PageRequest) {
-  return pageOffset(page) <= maxOffset;
+  return pageOffset(page) <= MAX_SIGNED_INT;
 }
 
 export const paginationQuery = z

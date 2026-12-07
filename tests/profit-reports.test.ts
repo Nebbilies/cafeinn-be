@@ -2,11 +2,8 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import {
-  buildDemoData,
-  DEMO_MARKER,
-  DEMO_VERSION,
-} from "../prisma/seed/demo-data.ts";
+import { buildDemoData } from "../prisma/seed/demo-data.ts";
+import { DEMO_MARKER, DEMO_VERSION } from "../prisma/seed/demo-seed.constants.ts";
 import { assertLegacyProfitSnapshot } from "../prisma/seed/legacy-profit-snapshot.ts";
 import { upgradeDemoProfitReports } from "../prisma/seed/upgrade-profit.ts";
 import { createApp } from "../src/app.ts";

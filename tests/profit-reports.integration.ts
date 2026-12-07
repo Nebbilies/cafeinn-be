@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import test from "node:test";
 import mariadb from "mariadb";
 import { buildDemoData } from "../prisma/seed/demo-data.ts";
-import { MissingDemoSeedPassword, populate } from "../prisma/seed/populate.ts";
+import { DemoSeedPasswordError, populate } from "../prisma/seed/populate.ts";
 import { upgradeDemoProfitReports } from "../prisma/seed/upgrade-profit.ts";
 import { createApp } from "../src/app.ts";
 import { formatDatabaseDate } from "../src/common/utils/calendar-date.ts";
@@ -52,11 +52,14 @@ test(`profit reports use the real MySQL schema with the ${scenario} seed`, async
   assert.equal(await db.profitReport.count(), 0);
 
   const fixture = buildDemoData(referenceDate, scenario);
-  const password = randomBytes(24).toString("hex");
+  const password = randomBytes(128).toString("hex");
   await assert.rejects(
     populate(db, fixture, referenceDate, undefined),
-    MissingDemoSeedPassword,
+    DemoSeedPasswordError,
   );
+  await assert.rejects(populate(db, fixture, referenceDate, password + "a"), {
+    message: "DEMO_SEED_PASSWORD must be at most 256 characters.",
+  });
   assert.equal(await db.employee.count(), 0);
   assert.equal(await populate(db, fixture, referenceDate, password), "created");
   assert.equal(

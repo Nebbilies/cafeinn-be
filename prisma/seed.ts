@@ -1,6 +1,7 @@
 import { parseArgs } from "node:util";
 import { buildDemoData } from "./seed/demo-data.ts";
-import { MissingDemoSeedPassword, populate } from "./seed/populate.ts";
+import { DEMO_ORDER_COUNT } from "./seed/demo-seed.constants.ts";
+import { DemoSeedPasswordError, populate } from "./seed/populate.ts";
 import { validateDemoData } from "./seed/validate-data.ts";
 
 async function main() {
@@ -60,7 +61,7 @@ async function main() {
     );
     console.log(
       result === "created"
-        ? "Demo seed created: 150 orders, 10 employee accounts."
+        ? `Demo seed created: ${DEMO_ORDER_COUNT} orders, 10 employee accounts.`
         : "Demo seed already exists; no data changed.",
     );
   } finally {
@@ -70,7 +71,7 @@ async function main() {
 
 main().catch((error: unknown) => {
   console.error(
-    error instanceof MissingDemoSeedPassword
+    error instanceof DemoSeedPasswordError
       ? error.message
       : "Seed failed. Check arguments, dataset validation, and database availability/schema. Existing data is never reset; an initial population requires an empty migrated database.",
   );

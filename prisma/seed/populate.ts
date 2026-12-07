@@ -1,9 +1,14 @@
 import type { PrismaClient } from "../../src/generated/prisma/client.ts";
 import { hashPassword } from "../../src/modules/auth/auth-password.ts";
+import { MAX_PASSWORD_LENGTH } from "../../src/modules/auth/constants/auth-password.constants.ts";
 import type { DemoData } from "./data-types.ts";
-import { DEMO_MARKER, DEMO_VERSION } from "./demo-data.ts";
+import {
+  DEMO_MARKER,
+  DEMO_ORDER_COUNT,
+  DEMO_VERSION,
+} from "./demo-seed.constants.ts";
 
-export class MissingDemoSeedPassword extends Error {}
+export class DemoSeedPasswordError extends Error {}
 
 export async function populate(
   client: PrismaClient,
@@ -71,8 +76,13 @@ export async function populate(
       if (counts.some((count) => count !== 0))
         throw new Error("Refusing to populate a nonempty database");
       if (!password?.trim()) {
-        throw new MissingDemoSeedPassword(
+        throw new DemoSeedPasswordError(
           "Set DEMO_SEED_PASSWORD before creating demo accounts.",
+        );
+      }
+      if (password.length > MAX_PASSWORD_LENGTH) {
+        throw new DemoSeedPasswordError(
+          `DEMO_SEED_PASSWORD must be at most ${MAX_PASSWORD_LENGTH} characters.`,
         );
       }
       const employees: DemoData["employee"] = [];
@@ -165,7 +175,7 @@ export async function populate(
           value: JSON.stringify({
             version: DEMO_VERSION,
             referenceDate,
-            orders: 150,
+            orders: DEMO_ORDER_COUNT,
           }),
           description:
             "Completed demo seed; do not remove to rerun against populated data.",

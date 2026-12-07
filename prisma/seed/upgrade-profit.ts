@@ -1,20 +1,25 @@
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { VIETNAM_OFFSET } from "../../src/common/constants/time.constants.ts";
 import { calendarDate } from "../../src/common/schemas/calendar-date.schema.ts";
 import { formatDatabaseDate } from "../../src/common/utils/calendar-date.ts";
+import { vietnamDateRange } from "../../src/common/utils/time-interval.ts";
 import type { Transaction } from "../../src/database/transaction.ts";
 import type { PrismaClient } from "../../src/generated/prisma/client.ts";
 import { reportSnapshotAudit } from "../../src/modules/profit-reports/profit-reports.schema.ts";
-import { buildDemoData, DEMO_MARKER, DEMO_VERSION } from "./demo-data.ts";
+import { buildDemoData } from "./demo-data.ts";
 import type { DemoData } from "./data-types.ts";
+import {
+  DEMO_MARKER,
+  DEMO_ORDER_COUNT,
+  DEMO_VERSION,
+} from "./demo-seed.constants.ts";
 import { assertLegacyProfitSnapshot } from "./legacy-profit-snapshot.ts";
 import { validateDemoData } from "./validate-data.ts";
 
 const seedMarker = z.object({
   version: z.literal(DEMO_VERSION),
   referenceDate: calendarDate,
-  orders: z.literal(150),
+  orders: z.literal(DEMO_ORDER_COUNT),
 });
 
 const byId = <T extends { id: number }>(rows: T[]) =>
@@ -25,11 +30,10 @@ const lineKey = <T extends { reportId: number; id: string }>(rows: T[]) =>
 async function requireOriginalSources(tx: Transaction, fixture: DemoData) {
   const from = fixture.profitReport[2].fromDate;
   const to = fixture.profitReport[1].toDate;
-  const start = new Date(
-    `${formatDatabaseDate(from)}T00:00:00${VIETNAM_OFFSET}`,
+  const { start, end } = vietnamDateRange(
+    formatDatabaseDate(from),
+    formatDatabaseDate(to),
   );
-  const end = new Date(`${formatDatabaseDate(to)}T00:00:00${VIETNAM_OFFSET}`);
-  end.setUTCDate(end.getUTCDate() + 1);
   const inPeriod = (date: Date) => date >= start && date < end;
 
   const expenses = await tx.expenseEntry.findMany({

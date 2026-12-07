@@ -1,7 +1,7 @@
 import { ApiError } from "../../common/api-error.ts";
-import { VIETNAM_OFFSET } from "../../common/constants/time.constants.ts";
 import { pageOffset } from "../../common/pagination.ts";
 import { toDatabaseDate } from "../../common/utils/calendar-date.ts";
+import { vietnamDateRange } from "../../common/utils/time-interval.ts";
 import type { Transaction } from "../../database/transaction.ts";
 import type { Prisma } from "../../generated/prisma/client.ts";
 import {
@@ -102,9 +102,7 @@ export async function hasRevenueActivity(
   tx: Transaction,
   { fromDate, toDate }: ReportPeriod,
 ) {
-  const start = new Date(`${fromDate}T00:00:00${VIETNAM_OFFSET}`);
-  const end = new Date(`${toDate}T00:00:00${VIETNAM_OFFSET}`);
-  end.setUTCDate(end.getUTCDate() + 1);
+  const { start, end } = vietnamDateRange(fromDate, toDate);
   const [row] = await tx.$queryRaw<{ active: boolean | number | bigint }[]>`
     SELECT EXISTS (
       SELECT 1 FROM audit_logs a
