@@ -282,6 +282,16 @@ test('BL-064 reporting and audit contracts on isolated MySQL', async (context) =
       orderIds: [data.older.id], transactionIds: [refund.allocation.transactionId, refund.refundTransactionId],
       shiftIds: [data.firstShift.id, data.secondShift.id],
     });
+    assert.ok(refund.refundTransactionId);
+    const transactionEntry = await db.auditLog.create({ data: {
+      action: 'RECORD_UPDATED', entityType: 'PaymentTransaction', entityKey: { id: refund.refundTransactionId },
+    } });
+    const transactionResponse = await request('/audit-logs/' + transactionEntry.id);
+    assert.equal(transactionResponse.status, 200);
+    assert.deepEqual((await transactionResponse.json()).related, {
+      orderIds: [data.older.id], transactionIds: [refund.allocation.transactionId, refund.refundTransactionId],
+      shiftIds: [data.firstShift.id, data.secondShift.id],
+    });
     const orderEntry = await db.auditLog.create({ data: { action: 'ORDER_CREATED', entityType: 'Order', entityKey: { id: data.older.id } } });
     const orderResponse = await request('/audit-logs/' + orderEntry.id);
     assert.equal(orderResponse.status, 200);

@@ -2,7 +2,7 @@ import type { Transaction } from '../../database/transaction.ts';
 
 type TransactionReference = { orderId: number | null; transactionId: number | null; shiftId: number };
 
-export async function findTransactionReferences(tx: Transaction, id: number) {
+export function findTransactionReferences(tx: Transaction, id: number) {
   return tx.$queryRaw<TransactionReference[]>`
     SELECT COALESCE(original.original_order_id, a.original_order_id) AS orderId,
            t.id AS transactionId, t.received_in_shift_id AS shiftId
@@ -10,7 +10,13 @@ export async function findTransactionReferences(tx: Transaction, id: number) {
     LEFT JOIN refund_requests r ON r.refund_transaction_id = t.id
     LEFT JOIN v_payment_allocation_orders original ON original.allocation_id = r.allocation_id
     LEFT JOIN v_payment_allocation_orders a ON a.transaction_id = t.id
-    WHERE t.id = ${id}`;
+    WHERE t.id = ${id}
+    UNION ALL
+    SELECT original.original_order_id, collected.id, collected.received_in_shift_id
+    FROM refund_requests r
+    JOIN v_payment_allocation_orders original ON original.allocation_id = r.allocation_id
+    JOIN payment_transactions collected ON collected.id = original.transaction_id
+    WHERE r.refund_transaction_id = ${id}`;
 }
 
 export function findShiftReferences(tx: Transaction, id: number) {

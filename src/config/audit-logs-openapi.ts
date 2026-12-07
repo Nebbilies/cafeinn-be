@@ -72,7 +72,7 @@ export const auditLogPaths = {
     get: {
       ...operation,
       summary: 'Read an audit record and its approved details',
-      description: 'Returns approved action details and IDs of related orders, transactions and shifts when they can be resolved.',
+      description: 'Returns approved action details and IDs of related orders, transactions and shifts when they can be resolved. Refund transaction references include the original collection and its receiving shift.',
       parameters: [{
         in: 'path', name: 'id', required: true,
         description: `Positive decimal audit ID, at most ${MAX_SIGNED_BIGINT_DECIMAL}.`,
