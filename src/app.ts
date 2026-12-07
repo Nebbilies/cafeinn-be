@@ -14,6 +14,7 @@ import { healthRoutes } from './modules/health/health.routes.ts';
 import { errorHandler } from './common/middleware/error-handler.ts';
 import { localPortalOrigin } from './config/env.ts';
 import { programsRoutes, recurringBatchRoutes } from './modules/programs/programs.routes.ts';
+import { menuRoutes } from './modules/menu/menu.routes.ts';
 
 export function createApp({ corsOrigin = localPortalOrigin, trustedProxyIp }: {corsOrigin?:string;trustedProxyIp?:string} = {}) {
   const app = express();
@@ -53,6 +54,7 @@ export function createApp({ corsOrigin = localPortalOrigin, trustedProxyIp }: {c
       '/api/v1/reports',
       '/api/v1/programs',
       '/api/v1/recurring-batches',
+      '/api/v1/menu',
     ],
     (req, res, next) => {
     res.set('Cache-Control','private, no-store');
@@ -71,6 +73,7 @@ export function createApp({ corsOrigin = localPortalOrigin, trustedProxyIp }: {c
   app.use('/api/v1/reports', operationalMetricsRoutes);
   app.use('/api/v1/programs', programsRoutes);
   app.use('/api/v1/recurring-batches', recurringBatchRoutes);
+  app.use('/api/v1/menu', menuRoutes);
   app.use((_request, response) => {
     response.status(404).json({ error: { code: 'NOT_FOUND', message: 'Resource not found.' } });
   });
