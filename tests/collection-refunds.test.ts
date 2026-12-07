@@ -94,6 +94,11 @@ test('BM27 validates its HTTP contract before storage access and exposes OpenAPI
   assert.deepEqual(paths[route].get.security, [{ staffCookie: [] }]);
   assert.equal(paths[route].get.responses['200'].content['application/json'].schema.properties.summary.properties.net.type, 'string');
   assert.ok(paths[route + '/export'].get.responses['200'].content['text/csv']);
+  const metrics = paths['/api/v1/reports/operational-metrics'].get;
+  assert.deepEqual(metrics.security, [{ staffCookie: [] }]);
+  const metricFields = metrics.responses['200'].content['application/json'].schema.properties;
+  assert.equal(metricFields.averagePreparationMinutes.type, 'number');
+  assert.equal(metricFields.roomUtilization.items.properties.utilizationRate.type, 'number');
 });
 
 test('BM27 exports matching movements with evidence status and one audit event', async (context) => {

@@ -240,6 +240,143 @@ test('BL-064 reporting and audit contracts on isolated MySQL', async (context) =
     assert.deepEqual(await snapshot(), before);
   });
 
+  await context.test('audit detail preserves room extension and move evidence from MySQL', async () => {
+    const roomEntries = [
+      {
+        action: 'ROOM_EXTENDED', details: {
+          oldExpectedCheckout: '2026-12-06T12:00:00.000Z', newExpectedCheckout: '2026-12-06T13:00:00.000Z',
+        },
+      },
+      { action: 'ROOM_MOVED', details: { oldRentalId: 6, newRentalId: 7, orderId: 111 } },
+    ] as const;
+    for (const { action, details } of roomEntries) {
+      const entry = await db.auditLog.create({ data: {
+        action, entityType: 'RoomRental', entityKey: { id: 7 }, details: { ...details, phone: 'private' },
+      } });
+      const response = await request('/audit-logs/' + entry.id);
+      assert.equal(response.status, 200);
+      assert.deepEqual((await response.json()).details, details);
+    }
+  });
+
+  await context.test('audit detail returns approved changes and follows refund and order links', async () => {
+    const recorded = await db.auditLog.create({ data: {
+      action: 'RECORD_UPDATED', entityType: 'programs', entityKey: { id: data.program.id }, details: {
+        before: { startsAt: first.toISOString(), revision: 1, email: 'private@example.test' },
+        after: { startsAt: second.toISOString(), revision: 2, token: 'private' },
+      },
+    } });
+    const change = await request('/audit-logs/' + recorded.id);
+    assert.equal(change.status, 200);
+    assert.deepEqual((await change.json()).details, {
+      before: { startsAt: first.toISOString(), revision: 1 }, after: { startsAt: second.toISOString(), revision: 2 },
+    });
+
+    const refund = await db.refundRequest.findUniqueOrThrow({ where: { id: data.refund.id }, select: {
+      refundTransactionId: true, allocation: { select: { transactionId: true } },
+    } });
+    const entry = await db.auditLog.findFirstOrThrow({ where: { action: 'REFUND_COMPLETED', entityType: 'RefundRequest' } });
+    const response = await request('/audit-logs/' + entry.id);
+    assert.equal(response.status, 200);
+    assert.deepEqual((await response.json()).related, {
+      orderIds: [data.older.id], transactionIds: [refund.allocation.transactionId, refund.refundTransactionId],
+      shiftIds: [data.firstShift.id, data.secondShift.id],
+    });
+    const orderEntry = await db.auditLog.create({ data: { action: 'ORDER_CREATED', entityType: 'Order', entityKey: { id: data.older.id } } });
+    const orderResponse = await request('/audit-logs/' + orderEntry.id);
+    assert.equal(orderResponse.status, 200);
+    assert.deepEqual((await orderResponse.json()).related, {
+      orderIds: [data.older.id], transactionIds: [refund.allocation.transactionId, refund.refundTransactionId],
+      shiftIds: [data.firstShift.id, data.secondShift.id],
+    });
+    const shiftEntry = await db.auditLog.create({ data: {
+      action: 'SHIFT_CLOSED', entityType: 'CashierShift', entityKey: { id: data.firstShift.id },
+      createdAt: periodEnd, details: { countedCash: 80_000, expectedCash: 100_000, explanation: 'private' },
+    } });
+    const shiftResponse = await request('/audit-logs/' + shiftEntry.id);
+    assert.equal(shiftResponse.status, 200);
+    const shift = await shiftResponse.json();
+    assert.deepEqual(shift.details, { countedCash: 80_000, expectedCash: 100_000 });
+    assert.deepEqual(shift.related.shiftIds, [data.firstShift.id]);
+    assert.deepEqual(shift.related.orderIds, [data.order.id, data.older.id]);
+    assert.equal(shift.related.transactionIds.length, 2);
+    assert.ok(shift.related.transactionIds.includes(refund.allocation.transactionId));
+  });
+
+  await context.test('operational metrics match the portal contract without inventing missing evidence', async () => {
+    const endsAt = new Date('2026-12-05T18:00:00Z');
+    const published = await db.scheduleVersion.create({ data: { programId: data.program.id, version: 1, status: 'PUBLISHED' } });
+    await db.program.update({ where: { id: data.program.id }, data: {
+      status: 'PUBLISHED', startsAt: first, endsAt, publishedScheduleVersionId: published.id,
+    } });
+    const artist = await db.artist.create({ data: { stageName: 'Test artist', email: 'test-artist@example.test', kind: 'SOLO', status: 'ACTIVE' } });
+    for (const startsAt of [first, second]) {
+      await db.scheduleSlot.create({ data: {
+        scheduleVersionId: published.id, startsAt, endsAt, kind: 'PERFORMANCE', stage: 'Main',
+        artistAssignments: { create: { artistId: artist.id, status: 'PARTICIPATING' } },
+      } });
+    }
+    await db.eventCheckIn.updateMany({ where: { attendance: { specialEventId: data.program.id } }, data: { createdAt: first } });
+    for (const status of ['ARRIVED', 'NO_SHOW', 'HELD', 'CANCELLED'] as const) {
+      const booking: Prisma.EventBookingUncheckedCreateInput = {
+        specialEventId: data.program.id, status, contactName: `Test ${status}`, phone: '00000',
+        channel: 'STAFF_ASSISTED', guestCount: 2, holdUntil: first, createdAt: prior,
+      };
+      if (status === 'ARRIVED') booking.eventAttendance = { create: {
+        specialEventId: data.program.id, eventCheckIns: { create: { guestCount: 2, createdAt: second } },
+      } };
+      await db.eventBooking.create({ data: booking });
+    }
+
+    const submitted = new Date('2026-12-05T14:00:00Z');
+    const preparation = { orderId: data.order.id, menuItemId: data.menuItem.id, quantity: 2, preparedQuantity: 2, unitPrice: 20_000, createdAt: submitted, updatedAt: second };
+    const prepared = await db.orderItem.create({ data: preparation });
+    await db.orderItem.create({ data: preparation });
+    for (const time of ['2026-12-05T14:10:00Z', '2026-12-05T14:20:00Z']) {
+      await db.auditLog.create({ data: { action: 'ITEM_PREPARED', entityType: 'OrderItem', entityKey: { id: prepared.id }, createdAt: new Date(time) } });
+    }
+
+    const room = await db.studyRoom.create({ data: {
+      code: 'RUTIL', name: 'Utilization room', capacity: 4, hourlyRate: 40_000, minimumDurationMinutes: 30, status: 'ACTIVE', createdAt: prior,
+    } });
+    const checkedOutAt = new Date('2026-12-05T00:45:00Z');
+    for (const time of ['2026-12-05T00:00:00Z', '2026-12-05T00:15:00Z']) {
+      await db.roomRental.create({ data: {
+        roomId: room.id, contactName: 'Utilization guest', phone: '00000', guestCount: 1,
+        checkedInAt: new Date(time), checkedOutAt, expectedCheckoutAt: checkedOutAt,
+        hourlyRate: 40_000, minimumDurationMinutes: 30, roundingMinutes: 15,
+      } });
+    }
+    await db.cashierShift.update({ where: { id: data.secondShift.id }, data: { closedAt: endsAt, countedCash: 80_000 } });
+    await db.auditLog.create({ data: {
+      action: 'SHIFT_CLOSED', entityType: 'CashierShift', entityKey: { id: data.secondShift.id }, createdAt: endsAt,
+      details: { expectedCash: 90_000 },
+    } });
+    await db.cashierShift.create({ data: { employeeId: admin.id, openedAt: second, closedAt: endsAt } });
+
+    const path = '/reports/operational-metrics' + reportQuery({ to: '2026-12-06T23:59:59.999+07:00' });
+    assert.equal((await request(path, 'GET', deniedCookie)).status, 403);
+    const response = await request(path);
+    assert.equal(response.status, 200);
+    const metrics = await response.json();
+    assert.equal(metrics.averagePreparationMinutes, 20);
+    assert.deepEqual(metrics.events, [{ name: 'Reporting test event', bookings: 3, arrivals: 3, noShowRate: 0.5, revenue: 80_000 }]);
+    assert.deepEqual(metrics.artists, [{ name: 'Test artist', events: 1, attendance: 3, revenue: 80_000 }]);
+    assert.deepEqual(metrics.roomUtilization.filter(({ room }: { room: string }) => room === 'Utilization room').slice(0, 2), [
+      { room: 'Utilization room', slot: '07:00-07:30', utilizationRate: 0.5 },
+      { room: 'Utilization room', slot: '07:30-08:00', utilizationRate: 0.25 },
+    ]);
+    assert.deepEqual(metrics.shifts, [
+      { shiftId: data.firstShift.id, countedCash: 80_000, expectedCash: 100_000, explanation: null },
+      { shiftId: data.secondShift.id, countedCash: 80_000, expectedCash: 90_000, explanation: null },
+    ]);
+    assert.equal(metrics.dataStatus, 'MISSING_DATA');
+    assert.deepEqual(metrics.issues, [
+      'PREPARATION_EVENTS_MISSING', 'BOOKING_OUTCOMES_UNRESOLVED', 'SHIFT_CLOSE_EVIDENCE_MISSING',
+      'SHIFT_OTHER_CASH_MOVEMENTS_UNAVAILABLE',
+    ]);
+  });
+
   await context.test('missing and duplicate settlement events do not inflate money or become confirmed partials', async () => {
     const day = { from: '2026-12-08T00:00:00Z', to: '2026-12-09T00:00:00Z' };
     const time = new Date(day.from);
