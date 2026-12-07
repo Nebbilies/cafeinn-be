@@ -1,3 +1,4 @@
+import { MAX_SIGNED_INT } from '../../common/constants/database-limits.constants.ts';
 import { pageOffset } from '../../common/pagination.ts';
 import type { Transaction } from '../../database/transaction.ts';
 import { Prisma } from '../../generated/prisma/client.ts';
@@ -18,6 +19,11 @@ export type Movement = {
   settledAt: Date | null;
   unknownSince: Date | null;
 };
+
+const settledOrderIdsSchema = JSON.stringify({
+  type: 'array',
+  items: { type: 'integer', minimum: 1, maximum: MAX_SIGNED_INT },
+});
 
 function movementScope(filters: CollectionFilters) {
   const end = new Date(filters.to);
@@ -53,7 +59,7 @@ function movementScope(filters: CollectionFilters) {
       SELECT 'COLLECTION' AS kind, s.allocation_id AS movement_id, t.id AS transaction_id,
              s.original_order_id AS order_id, e.created_at AS occurred_at, s.source_kind AS source,
              t.method, t.received_in_shift_id AS shift_id, s.amount, s.event_id,
-             t.created_at AS recorded_at,
+             t.created_at AS recorded_at, k.first_effective_at,
              IF(s.original_order_id IS NULL OR totals.amount IS NULL OR totals.amount <> t.amount, 0, 1) AS valid_source,
              JSON_EXTRACT(e.details, '$.fullyPaidOrderIds') AS settled_orders
       FROM payment_transactions t
@@ -67,7 +73,7 @@ function movementScope(filters: CollectionFilters) {
       SELECT 'REFUND' AS kind, r.id AS movement_id, t.id AS transaction_id,
              s.original_order_id AS order_id, e.created_at AS occurred_at, s.source_kind AS source,
              t.method, t.received_in_shift_id AS shift_id, r.amount, s.event_id,
-             r.created_at AS recorded_at,
+             r.created_at AS recorded_at, k.first_effective_at,
              IF(s.original_order_id IS NOT NULL AND t.kind = 'REFUND' AND t.status = 'SUCCEEDED'
                 AND t.amount = r.amount AND collected.kind = 'COLLECTION' AND collected.status = 'SUCCEEDED', 1, 0) AS valid_source,
              NULL AS settled_orders
@@ -79,13 +85,18 @@ function movementScope(filters: CollectionFilters) {
       LEFT JOIN audit_logs e ON e.id = k.event_id AND k.event_count = 1
         AND JSON_UNQUOTE(JSON_EXTRACT(e.details, '$.transactionId')) = CAST(t.id AS CHAR)
       WHERE r.status = 'COMPLETED' AND (r.created_at < ${end} OR k.first_effective_at < ${end})
+    ), settlement_evidence AS (
+      SELECT order_id, occurred_at, first_effective_at, recorded_at, valid_source, settled_orders,
+             COALESCE(JSON_SCHEMA_VALID(${settledOrderIdsSchema}, settled_orders), 0) AS valid_settled_orders
+      FROM collections WHERE order_id IS NOT NULL
     ), settlement AS (
       SELECT order_id,
-        MIN(CASE WHEN valid_source = 1 AND JSON_CONTAINS(settled_orders, CAST(order_id AS JSON)) = 1
+        MIN(CASE WHEN valid_source = 1 AND valid_settled_orders = 1
+                   AND JSON_CONTAINS(settled_orders, CAST(order_id AS JSON)) = 1
                  THEN occurred_at END) AS settled_at,
-        MIN(CASE WHEN occurred_at IS NULL OR valid_source = 0 OR COALESCE(JSON_TYPE(settled_orders), '') <> 'ARRAY'
-                 THEN COALESCE(occurred_at, recorded_at) END) AS unknown_since
-      FROM collections WHERE order_id IS NOT NULL GROUP BY order_id
+        MIN(CASE WHEN occurred_at IS NULL OR valid_source = 0 OR valid_settled_orders = 0
+                 THEN COALESCE(occurred_at, first_effective_at, recorded_at) END) AS unknown_since
+      FROM settlement_evidence GROUP BY order_id
     ), scoped AS (
       SELECT m.* FROM (SELECT * FROM collections UNION ALL SELECT * FROM refunds) m
       WHERE (m.occurred_at IS NULL OR (m.occurred_at >= ${new Date(filters.from)} AND m.occurred_at < ${end}))

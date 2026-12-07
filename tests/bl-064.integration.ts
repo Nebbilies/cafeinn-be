@@ -312,4 +312,63 @@ test('BL-064 reporting and audit contracts on isolated MySQL', async (context) =
     }, { isolationLevel: 'RepeatableRead' });
     assert.equal((await findMovementPage(db, filters)).length, 1);
   });
+
+  await context.test('uses the earliest conflicting event when settlement was recorded after the cutoff', async () => {
+    const order = await db.order.create({ data: {
+      createdInShiftId: data.secondShift.id, serviceType: 'TAKEAWAY', status: 'OPEN', totalAmount: 2_000,
+    } });
+    const day = { from: '2026-12-12T00:00:00Z', to: '2026-12-13T00:00:00Z', orderId: String(order.id) };
+    const [firstEffect, secondEffect, recordedAt] = [
+      '2026-12-12T01:00:00Z', '2026-12-12T02:00:00Z', '2026-12-13T04:00:00Z',
+    ].map((value) => new Date(value));
+    await payment(data.secondShift.id, 'CASH', 500, secondEffect, [{ orderId: order.id, amount: 500 }], {
+      time: secondEffect, details: { fullyPaidOrderIds: [] },
+    });
+    const disputed = await payment(data.secondShift.id, 'CASH', 1_500, recordedAt, [{ orderId: order.id, amount: 1_500 }], {
+      time: secondEffect, details: { fullyPaidOrderIds: [order.id] },
+    });
+    await db.auditLog.create({ data: {
+      action: 'PAYMENT_CONFIRMED', entityType: 'PaymentTransaction', entityKey: { id: disputed.id },
+      createdAt: firstEffect, details: { fullyPaidOrderIds: [] },
+    } });
+
+    const rows = await findCollectionMovements(db, collectionReportQuery.parse(day));
+    assert.equal(rows.length, 1);
+    assert.deepEqual(rows[0].unknownSince, firstEffect);
+    const response = await request(reportPath + reportQuery(day));
+    assert.equal(response.status, 200);
+    const { summary } = await response.json();
+    assert.equal(summary.collected, '500');
+    assert.equal(summary.unclassifiedOrderCount, 1);
+    assert.equal(summary.partiallyCollectedOrderCount, 0);
+  });
+
+  await context.test('requires every settlement array element to be a numeric order ID', async () => {
+    const day = { from: '2026-12-14T00:00:00Z', to: '2026-12-15T00:00:00Z' };
+    const time = new Date(day.from);
+    const payloads = [
+      (id: number) => [String(id)],
+      (id: number) => [id, 'invalid'],
+      (id: number) => [id],
+      () => [],
+    ];
+    for (const ids of payloads) {
+      const order = await db.order.create({ data: {
+        createdInShiftId: data.secondShift.id, serviceType: 'TAKEAWAY', status: 'OPEN', totalAmount: 2_000,
+      } });
+      await payment(data.secondShift.id, 'CASH', 1_000, time, [{ orderId: order.id, amount: 1_000 }], {
+        time, details: { fullyPaidOrderIds: ids(order.id), paidItems: [] },
+      });
+    }
+    const response = await request(reportPath + reportQuery(day));
+    assert.equal(response.status, 200);
+    const { summary, issues } = await response.json();
+    assert.equal(summary.orderCount, 4);
+    assert.equal(summary.collected, '4000');
+    assert.equal(summary.averagePayment, '1000.00');
+    assert.equal(summary.unclassifiedOrderCount, 2);
+    assert.equal(summary.fullyCollectedOrderCount, 1);
+    assert.equal(summary.partiallyCollectedOrderCount, 1);
+    assert.ok(issues.includes('ORDER_SETTLEMENT_EVIDENCE_MISSING'));
+  });
 });
