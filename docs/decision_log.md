@@ -6,7 +6,7 @@ Accepted on 2026-12-06. BL-064 reads collection, refund and item-adjustment fact
 
 ### AD06 paid orders, averages and filters
 
-Count each order with at least one successful collection matching the report filters once. Show the total distinct order count and its two components, fully collected orders and partially collected orders. The two components add up to the total. Divide all matching successful collection amounts, including partial collections, by the total distinct order count. Return zero for the average when the count is zero.
+Count each order with at least one confirmed successful collection matching the report filters once. The total distinct order count includes fully collected orders, partially collected orders, and orders with insufficient settlement evidence (`unclassifiedOrderCount`). These three counts add up to the total. Divide the sum of all confirmed successful collections matching the filters by that total, including collections for unclassified orders. Return zero for the average when the total is zero.
 
 Apply the method and shift filters to each actual collection or refund transaction. When filtering by event, include only the selected event's surcharges and their corresponding refunds.
 
