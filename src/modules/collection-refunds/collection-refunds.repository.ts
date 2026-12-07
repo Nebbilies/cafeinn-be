@@ -25,12 +25,13 @@ const settledOrderIdsSchema = JSON.stringify({
   items: { type: 'integer', minimum: 1, maximum: MAX_SIGNED_INT },
 });
 
-function movementScope(filters: CollectionFilters) {
+function movementScope(filters: CollectionFilters, shiftIds?: readonly number[]) {
   const end = new Date(filters.to);
   // The allocation view's source codes retain its creation collation. Match the ASCII codes exactly.
   const scope = [
     filters.method && Prisma.sql`m.method = ${filters.method}`,
     filters.shiftId && Prisma.sql`m.shift_id = ${Number(filters.shiftId)}`,
+    shiftIds?.length && Prisma.sql`m.shift_id IN (${Prisma.join(shiftIds)})`,
     filters.orderId && Prisma.sql`(m.order_id = ${Number(filters.orderId)} OR m.order_id IS NULL)`,
     filters.source && Prisma.sql`(CAST(m.source AS BINARY) = CAST(${filters.source} AS BINARY) OR m.source IS NULL)`,
     filters.eventId && Prisma.sql`(m.event_id = ${Number(filters.eventId)} OR m.source IS NULL)`,
@@ -104,10 +105,10 @@ function movementScope(filters: CollectionFilters) {
     )`;
 }
 
-function movementsSql(filters: CollectionFilters) {
-  return Prisma.sql`${movementScope(filters)}
+function movementsSql(filters: CollectionFilters, shiftIds?: readonly number[]) {
+  return Prisma.sql`${movementScope(filters, shiftIds)}
     SELECT m.kind, m.movement_id AS id, m.transaction_id AS transactionId,
-           m.order_id AS orderId, m.occurred_at AS occurredAt, m.source,
+           m.order_id AS orderId, m.occurred_at AS occurredAt, m.source, m.event_id AS eventId,
            m.method, m.shift_id AS shiftId, CAST(m.amount AS CHAR) AS amount,
            s.settled_at AS settledAt, s.unknown_since AS unknownSince
     FROM scoped m LEFT JOIN settlement s ON m.kind = 'COLLECTION' AND s.order_id = m.order_id
@@ -115,12 +116,14 @@ function movementsSql(filters: CollectionFilters) {
     ORDER BY m.occurred_at DESC, m.kind ASC, m.movement_id DESC`;
 }
 
-export function findCollectionMovements(tx: Transaction, filters: CollectionFilters) {
-  return tx.$queryRaw<Movement[]>(Prisma.sql`${movementsSql(filters)} LIMIT ${MAX_REPORT_ROWS + 1}`);
+type AttributedMovement = Movement & { eventId: number | null };
+
+export function findCollectionMovements(tx: Transaction, filters: CollectionFilters, shiftIds?: readonly number[]) {
+  return tx.$queryRaw<AttributedMovement[]>(Prisma.sql`${movementsSql(filters, shiftIds)} LIMIT ${MAX_REPORT_ROWS + 1}`);
 }
 
 export function findMovementPage(tx: Transaction, query: CollectionQuery) {
-  return tx.$queryRaw<Movement[]>(Prisma.sql`
+  return tx.$queryRaw<AttributedMovement[]>(Prisma.sql`
     ${movementsSql(query)} LIMIT ${query.pageSize} OFFSET ${pageOffset(query)}`);
 }
 
@@ -128,6 +131,12 @@ export async function hasMissingMovements(tx: Transaction, filters: CollectionFi
   const rows = await tx.$queryRaw<{ missing: number }[]>(Prisma.sql`${movementScope(filters)}
     SELECT 1 AS missing FROM scoped WHERE valid_source = 0 OR occurred_at IS NULL LIMIT 1`);
   return rows.length > 0;
+}
+
+export async function findMissingMovementShifts(tx: Transaction, filters: CollectionFilters, shiftIds: readonly number[]) {
+  const rows = await tx.$queryRaw<{ shiftId: number }[]>(Prisma.sql`${movementScope(filters, shiftIds)}
+    SELECT DISTINCT shift_id AS shiftId FROM scoped WHERE valid_source = 0 OR occurred_at IS NULL`);
+  return new Set(rows.map(({ shiftId }) => shiftId));
 }
 
 export function findItemMovementEvidence(tx: Transaction, filters: CollectionFilters) {

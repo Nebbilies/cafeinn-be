@@ -1,4 +1,3 @@
-import { ApiError } from '../../common/api-error.ts';
 import { audit } from '../../common/audit/audit.ts';
 import { REPORTS_READ_PERMISSION } from '../../common/constants/permissions.constants.ts';
 import { pageResult } from '../../common/pagination.ts';
@@ -7,15 +6,13 @@ import { authorize } from '../auth/auth.service.ts';
 import { movementSummary } from './collection-refunds.calculations.ts';
 import { bestSellingItems } from './collection-refunds.items.ts';
 import { movementDto } from './collection-refunds.presenter.ts';
-import { findCollectionMovements, findMovementPage, hasMissingMovements } from './collection-refunds.repository.ts';
+import { readRecordedMoney } from './collection-refunds.public.ts';
+import { findMovementPage } from './collection-refunds.repository.ts';
 import type { CollectionFilters, CollectionQuery } from './collection-refunds.schema.ts';
-import { MAX_REPORT_ROWS } from './constants/collection-refunds.constants.ts';
 import { collectionCsv } from './utils/collection-refunds-csv.ts';
 
 async function reportEvidence(tx: Transaction, filters: CollectionFilters) {
-  const movements = await findCollectionMovements(tx, filters);
-  if (movements.length > MAX_REPORT_ROWS) throw new ApiError(422, 'COLLECTION_REPORT_TOO_LARGE');
-  const missing = await hasMissingMovements(tx, filters);
+  const { movements, missing } = await readRecordedMoney(tx, filters);
   return { movements, missing, calculated: movementSummary(movements, filters, missing) };
 }
 
