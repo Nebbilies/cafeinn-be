@@ -21,11 +21,12 @@ export type Movement = {
 
 function movementScope(filters: CollectionFilters) {
   const end = new Date(filters.to);
+  // The allocation view's source codes retain its creation collation. Match the ASCII codes exactly.
   const scope = [
     filters.method && Prisma.sql`m.method = ${filters.method}`,
     filters.shiftId && Prisma.sql`m.shift_id = ${Number(filters.shiftId)}`,
     filters.orderId && Prisma.sql`(m.order_id = ${Number(filters.orderId)} OR m.order_id IS NULL)`,
-    filters.source && Prisma.sql`(m.source = ${filters.source} OR m.source IS NULL)`,
+    filters.source && Prisma.sql`(CAST(m.source AS BINARY) = CAST(${filters.source} AS BINARY) OR m.source IS NULL)`,
     filters.eventId && Prisma.sql`(m.event_id = ${Number(filters.eventId)} OR m.source IS NULL)`,
   ].filter((predicate): predicate is Prisma.Sql => Boolean(predicate));
   const filtered = scope.length ? Prisma.sql`AND ${Prisma.join(scope, ' AND ')}` : Prisma.empty;
@@ -129,7 +130,8 @@ export function findItemMovementEvidence(tx: Transaction, filters: CollectionFil
       AND EXISTS (
         SELECT 1 FROM scoped m WHERE m.valid_source = 1 AND m.occurred_at = e.created_at
         AND ((e.action = 'PAYMENT_CONFIRMED' AND m.kind = 'COLLECTION' AND CAST(m.transaction_id AS CHAR) = k.ref)
-          OR (e.action = 'REFUND_COMPLETED' AND m.kind = 'REFUND' AND m.source = 'ORDER_ITEMS' AND CAST(m.movement_id AS CHAR) = k.ref))
+          OR (e.action = 'REFUND_COMPLETED' AND m.kind = 'REFUND'
+            AND CAST(m.source AS BINARY) = _binary'ORDER_ITEMS' AND CAST(m.movement_id AS CHAR) = k.ref))
       )
     LIMIT ${MAX_REPORT_ROWS + 1}`);
 }

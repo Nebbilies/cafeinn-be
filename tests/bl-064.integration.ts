@@ -1,0 +1,315 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createApp } from '../src/app.ts';
+import { disconnectDatabase, getPrisma } from '../src/database/prisma.ts';
+import type { Prisma } from '../src/generated/prisma/client.ts';
+import { findAuditPage } from '../src/modules/audit-logs/audit-logs.repository.ts';
+import { auditListQuery } from '../src/modules/audit-logs/audit-logs.schema.ts';
+import { hashPassword } from '../src/modules/auth/auth-password.ts';
+import { findCollectionMovements, findItemMovementEvidence, findMovementPage } from '../src/modules/collection-refunds/collection-refunds.repository.ts';
+import { collectionReportQuery } from '../src/modules/collection-refunds/collection-refunds.schema.ts';
+import { serve } from './support/http-fixture.ts';
+
+function testDatabaseUrl() {
+  const configured = process.env.BL064_TEST_DATABASE_URL;
+  try {
+    if (!configured) throw new Error();
+    const url = new URL(configured);
+    if (url.protocol !== 'mysql:' || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)
+      || !/^\/cafeinn_bl064_test_[a-z0-9_]+$/.test(url.pathname) || url.search || url.hash) throw new Error();
+    return configured;
+  } catch {
+    throw new Error('BL064_TEST_DATABASE_URL must select an isolated migrated local BL-064 test database.');
+  }
+}
+
+const db = getPrisma(testDatabaseUrl());
+const period = { from: '2026-12-04T17:00:00Z', to: '2026-12-06T17:00:00Z' };
+const first = new Date('2026-12-05T16:59:59.999Z');
+const second = new Date('2026-12-05T17:00:00Z');
+const prior = new Date('2026-12-04T15:00:00Z');
+const periodEnd = new Date(period.to);
+const lateRecorded = new Date('2026-12-07T10:00:00Z');
+const password = 'test-Bl064-Password';
+
+async function addEmployee(username: string, roleId: number, passwordHash: string) {
+  return db.employee.create({ data: {
+    username, email: `${username}@example.test`, fullName: username, passwordHash, status: 'ACTIVE',
+    employeeRoles: { create: { roleId } },
+  } });
+}
+
+async function payment(
+  shiftId: number, method: 'CASH' | 'BANK_TRANSFER', amount: number, createdAt: Date,
+  allocations: Prisma.PaymentAllocationUncheckedCreateWithoutTransactionInput[],
+  outcome?: { time: Date; details: Prisma.InputJsonObject },
+) {
+  return db.$transaction(async (tx) => {
+    const transaction = await tx.paymentTransaction.create({ data: {
+      kind: 'COLLECTION', status: 'SUCCEEDED', method, amount, createdAt, receivedInShiftId: shiftId,
+      cashTendered: method === 'CASH' ? amount : null, paymentAllocations: { create: allocations },
+    }, include: { paymentAllocations: true } });
+    if (outcome) await tx.auditLog.create({ data: {
+      action: 'PAYMENT_CONFIRMED', entityType: 'PaymentTransaction', entityKey: { id: transaction.id },
+      createdAt: outcome.time, details: outcome.details,
+    } });
+    return transaction;
+  });
+}
+
+async function fixtures(employeeId: number) {
+  const firstShift = await db.cashierShift.create({ data: {
+    employeeId, openedAt: prior, closedAt: first, countedCash: 80_000,
+  } });
+  const secondShift = await db.cashierShift.create({ data: { employeeId, openedAt: second, previousShiftId: firstShift.id } });
+  const area = await db.serviceArea.create({ data: { name: 'Reporting test stage', kind: 'ACOUSTIC', status: 'ACTIVE' } });
+  const createdInShiftId = firstShift.id;
+  const order = await db.order.create({ data: { createdInShiftId, serviceType: 'TAKEAWAY', status: 'PAID', totalAmount: 120_000 } });
+  const partial = await db.order.create({ data: { createdInShiftId, serviceType: 'TAKEAWAY', status: 'OPEN', totalAmount: 20_000 } });
+  const older = await db.order.create({ data: { createdInShiftId, serviceType: 'TAKEAWAY', status: 'PAID', totalAmount: 20_000 } });
+  const menuItem = await db.menuItem.create({ data: {
+    name: 'Test coffee', unitPrice: 20_000, status: 'AVAILABLE', category: { create: { name: 'Test drinks' } },
+  } });
+  const item = await db.orderItem.create({ data: { orderId: order.id, menuItemId: menuItem.id, quantity: 3, unitPrice: 20_000 } });
+  const oldItem = await db.orderItem.create({ data: { orderId: older.id, menuItemId: menuItem.id, quantity: 1, unitPrice: 20_000 } });
+  const program = await db.program.create({ data: {
+    areaId: area.id, name: 'Reporting test event', kind: 'SPECIAL', startsAt: prior, endsAt: periodEnd, status: 'DRAFT',
+    specialEvent: { create: { capacityLimit: 10, surchargePerPerson: 20_000, registrationDeadline: prior, cancellationDeadline: prior, holdMinutes: 30 } },
+  } });
+  const attendance = await db.eventAttendance.create({ data: { specialEventId: program.id, contactName: 'Test guest', phone: '00000' } });
+  const checkIn = await db.eventCheckIn.create({ data: { attendanceId: attendance.id, guestCount: 1 } });
+  const surcharge = await db.eventSurcharge.create({ data: { checkInId: checkIn.id, orderId: order.id, unitPrice: 20_000, amount: 20_000 } });
+  const room = await db.studyRoom.create({ data: { code: 'R1', name: 'Test room', capacity: 4, hourlyRate: 40_000, minimumDurationMinutes: 60, status: 'ACTIVE' } });
+  const rental = await db.roomRental.create({ data: {
+    roomId: room.id, roomChargeOrderId: order.id, contactName: 'Test guest', phone: '00000', guestCount: 1,
+    checkedInAt: prior, expectedCheckoutAt: second, checkedOutAt: second,
+    hourlyRate: 40_000, minimumDurationMinutes: 60, roundingMinutes: 15, amount: 40_000,
+  } });
+  const olderPayment = await payment(firstShift.id, 'CASH', 20_000, prior, [{ orderId: older.id, amount: 20_000 }], {
+    time: prior, details: { fullyPaidOrderIds: [older.id], paidItems: [{ orderItemId: oldItem.id, quantity: 1 }] },
+  });
+  await payment(firstShift.id, 'CASH', 80_000, first, [
+    { orderId: order.id, amount: 60_000 }, { eventSurchargeId: surcharge.id, amount: 20_000 },
+  ], { time: first, details: { fullyPaidOrderIds: [] } });
+  await payment(secondShift.id, 'BANK_TRANSFER', 40_000, lateRecorded, [{ roomRentalId: rental.id, amount: 40_000 }], {
+    time: second, details: { fullyPaidOrderIds: [order.id], paidItems: [{ orderItemId: item.id, quantity: 3 }] },
+  });
+  await payment(secondShift.id, 'CASH', 10_000, second, [{ orderId: partial.id, amount: 10_000 }], {
+    time: second, details: { fullyPaidOrderIds: [] },
+  });
+  await db.paymentTransaction.create({ data: {
+    kind: 'COLLECTION', status: 'PENDING', method: 'BANK_TRANSFER', amount: 10_000, createdAt: second, receivedInShiftId: secondShift.id,
+  } });
+  const refundTx = await db.paymentTransaction.create({ data: {
+    kind: 'REFUND', status: 'SUCCEEDED', method: 'BANK_TRANSFER', amount: 15_000, createdAt: second,
+    receivedInShiftId: secondShift.id, paymentAllocations: { create: { orderId: older.id, amount: 15_000 } },
+  } });
+  const allocationId = olderPayment.paymentAllocations[0].id;
+  const refund = await db.refundRequest.create({ data: {
+    allocationId, amount: 15_000, status: 'COMPLETED', refundTransactionId: refundTx.id, createdAt: second, reason: 'Test return',
+  } });
+  await db.refundRequest.create({ data: { allocationId, amount: 5_000, status: 'APPROVED', createdAt: second, reason: 'Test pending refund' } });
+  await db.auditLog.create({ data: {
+    action: 'REFUND_COMPLETED', entityType: 'RefundRequest', entityKey: { id: refund.id }, createdAt: second,
+    details: { transactionId: refundTx.id, returnedItems: [{ orderItemId: oldItem.id, quantity: 1 }] },
+  } });
+  return { firstShift, secondShift, order, partial, older, menuItem, program, refund };
+}
+
+test('BL-064 reporting and audit contracts on isolated MySQL', async (context) => {
+  context.after(disconnectDatabase);
+  assert.equal(await db.employee.count(), 0, 'Use a newly migrated empty database.');
+  assert.equal(await db.paymentTransaction.count(), 0);
+  const adminRole = await db.role.create({ data: {
+    name: 'ADMIN', rolePermissions: { create: ['reports.read', 'audit.read'].map((code) => ({ permission: { create: { code } } })) },
+  } });
+  const staffRole = await db.role.create({ data: { name: 'EVENT_STAFF' } });
+  const passwordHash = await hashPassword(password);
+  const admin = await addEmployee('test-admin', adminRole.id, passwordHash);
+  await addEmployee('test-staff', staffRole.id, passwordHash);
+  const data = await fixtures(admin.id);
+  const server = await serve(createApp(), context);
+
+  async function login(identifier: string) {
+    const response = await fetch(`${server}/api/v1/auth/login`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ identifier, password }),
+    });
+    assert.equal(response.status, 200);
+    return response.headers.get('set-cookie')!.split(';')[0];
+  }
+
+  const cookie = await login('test-admin');
+  const deniedCookie = await login('test-staff');
+  const reportPath = '/collection-refund-reports';
+  const request = (path: string, method = 'GET', session = cookie) => fetch(`${server}/api/v1${path}`, { method, headers: { cookie: session } });
+  const reportQuery = (overrides: Record<string, string> = {}) => '?' + new URLSearchParams({ ...period, ...overrides });
+
+  await context.test('executes movement and item evidence SQL against the migrated allocation view', async () => {
+    const filters = collectionReportQuery.parse(period);
+    const rows = await findCollectionMovements(db, filters);
+    assert.equal(rows.length, 5);
+    assert.equal((await findItemMovementEvidence(db, filters)).length, 4);
+  });
+
+  await context.test('reconciles sources, full and partial orders, Vietnam buckets, filters and empty pages', async () => {
+    const response = await request(reportPath + reportQuery({ pageSize: '2' }));
+    assert.equal(response.status, 200);
+    const report = await response.json();
+    assert.deepEqual(report.summary, {
+      collected: '130000', refunded: '15000', net: '115000', orderCount: 2,
+      fullyCollectedOrderCount: 1, partiallyCollectedOrderCount: 1, unclassifiedOrderCount: 0, averagePayment: '65000.00',
+      sources: [
+        { source: 'ORDER_ITEMS', collected: '70000', refunded: '15000', net: '55000' },
+        { source: 'EVENT_SURCHARGE', collected: '20000', refunded: '0', net: '20000' },
+        { source: 'ROOM_RENTAL', collected: '40000', refunded: '0', net: '40000' },
+      ],
+    });
+    assert.equal(report.dataStatus, 'COMPLETE');
+    assert.deepEqual(report.buckets.map(({ period, orderCount, fullyCollectedOrderCount }: typeof report.summary) =>
+      [period, orderCount, fullyCollectedOrderCount]), [['2026-12-05', 1, 0], ['2026-12-06', 2, 1]]);
+    assert.deepEqual(report.pagination, { page: 1, pageSize: 2, totalItems: 5, totalPages: 3 });
+    assert.equal(report.items.length, 2);
+    assert.deepEqual(report.bestSellingItems, {
+      status: 'COMPLETE', items: [{ menuItemId: data.menuItem.id, name: 'Test coffee', quantity: 2, salesValue: '40000' }],
+    });
+
+    const transfer = await (await request(reportPath + reportQuery({ method: 'BANK_TRANSFER', shiftId: String(data.secondShift.id) }))).json();
+    assert.equal(transfer.summary.collected, '40000');
+    assert.equal(transfer.summary.refunded, '15000');
+    assert.equal(transfer.summary.fullyCollectedOrderCount, 1);
+    assert.equal(transfer.items.find(({ kind }: { kind: string }) => kind === 'REFUND').orderId, data.older.id);
+    const event = await (await request(reportPath + reportQuery({ eventId: String(data.program.id) }))).json();
+    assert.equal(event.summary.collected, '20000');
+    assert.equal(event.summary.orderCount, 1);
+    assert.equal(event.bestSellingItems.status, 'FILTERED_OUT');
+    const sourceResponse = await request(reportPath + reportQuery({ source: 'ORDER_ITEMS' }));
+    assert.equal(sourceResponse.status, 200);
+    const source = await sourceResponse.json();
+    assert.equal(source.summary.collected, '70000');
+    assert.equal(source.summary.refunded, '15000');
+    assert.deepEqual([...new Set(source.items.map(({ source }: { source: string }) => source))], ['ORDER_ITEMS']);
+    const earlier = await (await request(reportPath + reportQuery({ to: second.toISOString() }))).json();
+    assert.equal(earlier.summary.partiallyCollectedOrderCount, 1);
+    assert.equal(earlier.summary.refunded, '0');
+    const beyond = await (await request(reportPath + reportQuery({ page: '5', pageSize: '2' }))).json();
+    assert.deepEqual(beyond.items, []);
+    assert.equal(beyond.pagination.totalItems, 5);
+  });
+
+  await context.test('permissions, audit redaction, export logging and source preservation', async () => {
+    const entry = await db.auditLog.create({ data: {
+      employeeId: admin.id, action: 'RECORD_UPDATED', entityType: 'employee', entityKey: { id: admin.id },
+      createdAt: second, details: { after: { status: 'ACTIVE', email: 'private@example.test' }, token: 'private' },
+    } });
+    const snapshot = async () => Promise.all([
+      db.order.findMany({ orderBy: { id: 'asc' } }), db.paymentTransaction.findMany({ orderBy: { id: 'asc' } }),
+      db.paymentAllocation.findMany({ orderBy: { id: 'asc' } }), db.refundRequest.findMany({ orderBy: { id: 'asc' } }),
+    ]);
+    const before = await snapshot();
+    const countExports = () => db.auditLog.count({ where: { action: 'REPORT_EXPORTED' } });
+    assert.equal(await countExports(), 0);
+    const auditFilter = '?entityType=employee&entityId=' + admin.id;
+    const auditResponse = await request('/audit-logs' + auditFilter);
+    assert.equal(auditResponse.status, 200);
+    assert.deepEqual((await auditResponse.json()).items.map(({ id }: { id: string }) => id), [String(entry.id)]);
+    const detail = await request('/audit-logs/' + entry.id);
+    assert.equal(detail.status, 200);
+    assert.deepEqual((await detail.json()).details, { after: { status: 'ACTIVE' } });
+
+    for (const path of [reportPath + reportQuery(), reportPath + '/export' + reportQuery(), '/audit-logs', '/audit-logs/export']) {
+      assert.equal((await request(path, 'GET', deniedCookie)).status, 403, path);
+    }
+    const auditExport = await request('/audit-logs/export' + auditFilter);
+    assert.equal(auditExport.status, 200);
+    const logs = await auditExport.text();
+    assert.match(logs, /RECORD_UPDATED/);
+    assert.doesNotMatch(logs, /private/);
+    const reportExport = await request(reportPath + '/export' + reportQuery());
+    assert.equal(reportExport.status, 200);
+    assert.match(await reportExport.text(), /,0,15000,-15000\r\n/);
+    assert.equal((await request(reportPath + '/export' + reportQuery(), 'HEAD')).status, 200);
+    assert.equal((await request('/audit-logs/export', 'HEAD')).status, 200);
+    assert.deepEqual(await db.auditLog.findMany({ where: { action: 'REPORT_EXPORTED' }, orderBy: { id: 'asc' }, select: { employeeId: true, entityType: true } }), [
+      { employeeId: admin.id, entityType: 'AuditLogExport' }, { employeeId: admin.id, entityType: 'CollectionRefundReport' },
+    ]);
+    const allLogs = await request('/audit-logs/export');
+    assert.equal(allLogs.status, 200);
+    const exportEntry = await db.auditLog.findFirstOrThrow({ where: { action: 'REPORT_EXPORTED' }, orderBy: { id: 'desc' } });
+    assert.equal((await allLogs.text()).split('\r\n').some((row) => row.startsWith(`"${exportEntry.id}",`)), false);
+    assert.equal(await countExports(), 3);
+    assert.deepEqual(await snapshot(), before);
+  });
+
+  await context.test('missing and duplicate settlement events do not inflate money or become confirmed partials', async () => {
+    const day = { from: '2026-12-08T00:00:00Z', to: '2026-12-09T00:00:00Z' };
+    const time = new Date(day.from);
+    const good = await payment(data.secondShift.id, 'BANK_TRANSFER', 1_000, time, [{ orderId: data.partial.id, amount: 1_000 }], {
+      time, details: {},
+    });
+    const dup = await payment(data.secondShift.id, 'BANK_TRANSFER', 500, time, [{ orderId: data.partial.id, amount: 500 }], {
+      time, details: { fullyPaidOrderIds: [] },
+    });
+    await db.auditLog.create({ data: {
+      action: 'PAYMENT_CONFIRMED', entityType: 'PaymentTransaction', entityKey: { id: dup.id },
+      createdAt: time, details: { fullyPaidOrderIds: [] },
+    } });
+    const response = await request(reportPath + reportQuery(day));
+    assert.equal(response.status, 200);
+    const report = await response.json();
+    assert.equal(report.dataStatus, 'MISSING_DATA');
+    assert.equal(report.summary.collected, '1000');
+    assert.equal(report.summary.unclassifiedOrderCount, 1);
+    assert.equal(report.summary.partiallyCollectedOrderCount, 0);
+    assert.deepEqual(report.items.map(({ transactionId }: { transactionId: number }) => transactionId), [good.id]);
+  });
+
+  await context.test('audit page and filtered count see one snapshot across a committed insert', async () => {
+    const entityType = 'Bl064Snapshot';
+    const data = { action: 'RECORD_CREATED' as const, entityType };
+    const firstRecord = await db.auditLog.create({ data });
+    let inserted = false;
+    const filters = auditListQuery.parse({ entityType });
+    const page = await db.$transaction((tx) => {
+      const reader = new Proxy(tx, {
+        get(target, key, receiver) {
+          if (key !== 'auditLog') return Reflect.get(target, key, receiver);
+          return new Proxy(target.auditLog, {
+            get(delegate, method, delegateReceiver) {
+              if (method !== 'findMany') return Reflect.get(delegate, method, delegateReceiver);
+              return async (args: Prisma.AuditLogFindManyArgs) => {
+                const rows = await delegate.findMany(args);
+                // Outside the interactive transaction, this write commits on another connection.
+                await db.auditLog.create({ data });
+                inserted = true;
+                return rows;
+              };
+            },
+          });
+        },
+      });
+      return findAuditPage(reader, filters);
+    }, { isolationLevel: 'RepeatableRead' });
+    assert.equal(inserted, true);
+    assert.equal(page.count, 1);
+    assert.deepEqual(page.rows.map(({ id }) => id), [firstRecord.id]);
+    assert.equal(await db.auditLog.count({ where: { entityType } }), 2);
+  });
+
+  await context.test('movement summary and page share a snapshot across a committed collection', async () => {
+    const order = await db.order.create({ data: {
+      createdInShiftId: data.secondShift.id, serviceType: 'TAKEAWAY', status: 'OPEN', totalAmount: 2_000,
+    } });
+    const filters = collectionReportQuery.parse({
+      from: '2026-12-10T00:00:00Z', to: '2026-12-11T00:00:00Z', orderId: String(order.id),
+    });
+    const time = new Date(filters.from);
+    await db.$transaction(async (reader) => {
+      assert.deepEqual(await findCollectionMovements(reader, filters), []);
+      await payment(data.secondShift.id, 'CASH', 500, time, [{ orderId: order.id, amount: 500 }], {
+        time, details: { fullyPaidOrderIds: [] },
+      });
+      assert.deepEqual(await findMovementPage(reader, filters), []);
+    }, { isolationLevel: 'RepeatableRead' });
+    assert.equal((await findMovementPage(db, filters)).length, 1);
+  });
+});
