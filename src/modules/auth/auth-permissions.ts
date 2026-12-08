@@ -1,8 +1,9 @@
 import {
+  AUDIT_READ_PERMISSION,
   EVENTS_MANAGE_PERMISSION,
-  EXPENSES_MANAGE_PERMISSION,
-  REPORTS_MANAGE_PERMISSION,
   REPORTS_READ_PERMISSION,
+  REPORTS_MANAGE_PERMISSION,
+  EXPENSES_MANAGE_PERMISSION,
 } from "../../common/constants/permissions.constants.ts";
 
 export const staffGrants = {
@@ -16,7 +17,7 @@ export const staffGrants = {
     "refunds.approve",
     EXPENSES_MANAGE_PERMISSION,
     "policies.manage",
-    "audit.read",
+    AUDIT_READ_PERMISSION,
   ],
   EVENT_STAFF: [EVENTS_MANAGE_PERMISSION],
   SALES_STAFF: ["sales.manage", "menu.status", "refunds.request"],

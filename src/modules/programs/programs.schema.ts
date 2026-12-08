@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { paginationQuery } from "../../common/pagination.ts";
+import { instant } from "../../common/schemas/instant.schema.ts";
 import { validInterval } from "../../common/utils/time-interval.ts";
 import { weekdays } from "../../common/constants/weekdays.constants.ts";
 import {
@@ -8,11 +9,8 @@ import {
   VIETNAM_OFFSET,
 } from "../../common/constants/time.constants.ts";
 import {
-  EXCESS_TIMESTAMP_PRECISION_PATTERN,
   MAX_SUPPORTED_DATE,
-  MAX_SUPPORTED_TIMESTAMP_MS,
   MIN_SUPPORTED_DATE,
-  MIN_SUPPORTED_TIMESTAMP_MS,
 } from "../../common/constants/date-time-limits.constants.ts";
 import {
   MAX_RECURRENCE_DAYS,
@@ -45,18 +43,6 @@ import { ID_STRING_PATTERN } from "./constants/program-validation.constants.ts";
 
 export const programId = z.coerce.number().int().positive().max(MAX_PROGRAM_ID);
 const bodyId = z.int().positive().max(MAX_AREA_ID);
-export const instant = z.iso
-  .datetime({ offset: true })
-  .refine(
-    (value) => !EXCESS_TIMESTAMP_PRECISION_PATTERN.test(value),
-    "Instant supports at most three fractional-second digits.",
-  )
-  .refine((value) => {
-    const time = Date.parse(value);
-    return (
-      time >= MIN_SUPPORTED_TIMESTAMP_MS && time <= MAX_SUPPORTED_TIMESTAMP_MS
-    );
-  }, "Instant is outside the supported MySQL timestamp range.");
 export const calendarDate = z.iso
   .date()
   .refine(
