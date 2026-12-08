@@ -816,4 +816,72 @@ test("program contracts, transactions and concurrent writes on isolated MySQL", 
       assert.ok(page.pagination.totalItems > 0);
     },
   );
+
+  await context.test(
+    "special programs and recurring batches enforce missing and unavailable area rules",
+    async () => {
+      const regularArea = await db.serviceArea.create({
+        data: {
+          name: "Program integration regular",
+          kind: "REGULAR",
+          status: "ACTIVE",
+        },
+      });
+      const inactiveArea = await db.serviceArea.create({
+        data: {
+          name: "Program integration inactive",
+          kind: "ACOUSTIC",
+          status: "INACTIVE",
+        },
+      });
+      const deletedArea = await db.serviceArea.create({
+        data: {
+          name: "Program integration deleted",
+          kind: "ACOUSTIC",
+          status: "ACTIVE",
+          deletedAt: new Date("2026-12-01T00:00:00.000Z"),
+        },
+      });
+      const validProgram = await (
+        await request("/programs", "POST", input("2026-12-28"))
+      ).json();
+
+      for (const [areaId, expectedStatus, expectedCode] of [
+        [999999, 404, "AREA_NOT_FOUND"],
+        [regularArea.id, 422, "AREA_UNAVAILABLE"],
+        [inactiveArea.id, 422, "AREA_UNAVAILABLE"],
+        [deletedArea.id, 422, "AREA_UNAVAILABLE"],
+      ] as const) {
+        const created = await request(
+          "/programs",
+          "POST",
+          input("2026-12-29", { areaId }),
+        );
+        assert.equal(created.status, expectedStatus);
+        assert.equal((await created.json()).error.code, expectedCode);
+
+        const updated = await request("/programs/" + validProgram.id, "PATCH", {
+          revision: validProgram.revision,
+          areaId,
+        });
+        assert.equal(updated.status, expectedStatus);
+        assert.equal((await updated.json()).error.code, expectedCode);
+
+        const previewed = await request(
+          "/recurring-batches/preview",
+          "POST",
+          batch("2026-12-29", { areaId }),
+        );
+        assert.equal(previewed.status, expectedStatus);
+        assert.equal((await previewed.json()).error.code, expectedCode);
+
+        const batched = await request("/recurring-batches", "POST", {
+          input: batch("2026-12-29", { areaId }),
+          selectedDates: ["2026-12-29"],
+        });
+        assert.equal(batched.status, expectedStatus);
+        assert.equal((await batched.json()).error.code, expectedCode);
+      }
+    },
+  );
 });

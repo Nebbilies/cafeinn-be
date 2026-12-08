@@ -11,10 +11,10 @@ import {
   type ProgramInput,
   type ProgramList,
 } from "./programs.schema.ts";
+import { lockAreas } from "../tables/tables.public.ts";
 import {
   findProgram,
   findProgramPage,
-  lockAreas,
   programDto,
   programInclude,
   requireEditable,
