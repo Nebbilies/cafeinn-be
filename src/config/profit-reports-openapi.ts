@@ -15,17 +15,18 @@ import {
   reportListParameters,
   reportOutput,
   reportSummaryOutput,
+  revenueSummaryOutput,
 } from "../modules/profit-reports/profit-reports.schema.ts";
 
 const error = z.strictObject({
   error: z.strictObject({ code: z.string(), message: z.string() }),
 });
 const errors: Record<number, string> = {
-  400: "INVALID_INPUT. Invalid dates, filters, identifier or expense confirmations.",
+  400: "INVALID_INPUT. Invalid dates, filters, identifier or report confirmations.",
   401: "SESSION_REQUIRED.",
   403: "FORBIDDEN or ORIGIN_REJECTED.",
   404: "PROFIT_REPORT_NOT_FOUND.",
-  409: "REPORT_VERSION_CONFLICT, REPORT_VERSION_LIMIT, REPORT_EXPENSES_CHANGED, REPORT_EXPENSE_EVIDENCE_REQUIRED, REPORT_DATA_INCOMPLETE, REPORT_REVENUE_UNVERIFIED or REPORT_SNAPSHOT_UNAVAILABLE.",
+  409: "REPORT_VERSION_CONFLICT, REPORT_VERSION_LIMIT, REPORT_EXPENSES_CHANGED, REPORT_EXPENSE_EVIDENCE_REQUIRED, REPORT_DATA_INCOMPLETE, REPORT_REVENUE_CHANGED, REPORT_REVENUE_UNVERIFIED or REPORT_SNAPSHOT_UNAVAILABLE.",
   422: "REPORT_PERIOD_TOO_LARGE or REPORT_AMOUNT_OUT_OF_RANGE.",
   500: "INTERNAL_ERROR.",
 };
@@ -109,7 +110,7 @@ export const profitReportPaths = {
     post: {
       ...operation(
         "Create a provisional profit report",
-        "Creates a saved version for the inclusive Vietnam date range. Expense confirmations use the digest from expense-summary. Unavailable revenue sources appear as missing data.",
+        "Creates a saved version for the inclusive Vietnam date range. Confirm expenses and A–D with their respective summary digests and a reconciliation note. Unconfirmed or unsupported lines remain missing. A confirmed, empty line is saved as zero with NO_ACTIVITY.",
         {
           permission: REPORTS_MANAGE_PERMISSION,
           status: 201,
@@ -141,17 +142,32 @@ export const profitReportPaths = {
       })),
     },
   },
+  "/api/v1/profit-reports/revenue-summary": {
+    get: {
+      ...operation(
+        "Read period revenue and deduction subtotals",
+        "Returns recorded A–D amounts, evidence issues and confirmation digests for the inclusive Vietnam date range. Confirm a line only after verifying coverage for the entire period. Recorded amounts can be partial when evidence is missing.",
+        { permission: REPORTS_MANAGE_PERMISSION, errors: [422], output: revenueSummaryOutput },
+      ),
+      parameters: ["fromDate", "toDate"].map((name) => ({
+        in: "query",
+        name,
+        required: true,
+        schema: z.toJSONSchema(calendarDate, { target: "openapi-3.0" }),
+      })),
+    },
+  },
   "/api/v1/profit-reports/{id}": {
     get: operation(
       "View a saved report version",
-      "Returns stored lines and the expense evidence captured with the version.",
+      "Returns stored lines and the revenue and expense evidence captured with the version.",
       { permission: REPORTS_READ_PERMISSION, id: true, errors: [404, 409] },
     ),
   },
   "/api/v1/profit-reports/{id}/check": {
     post: operation(
       "Check a completed report",
-      "Requires complete saved data and expense evidence that still matches the reconciled period. A repeated check returns the checked version.",
+      "Requires complete saved data and matching revenue and expense evidence. Generate a new version if source evidence has changed. A repeated check returns the checked version.",
       {
         permission: REPORTS_MANAGE_PERMISSION,
         id: true,

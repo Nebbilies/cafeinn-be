@@ -30,7 +30,7 @@ Use audit events as the source contract for collection and refund occurrence tim
 
 ## BL-065 Period Expenses and Profit Reporting
 
-Accepted on 2026-12-05. Expense and profit report APIs and the demo upgrade are implemented. The BL-065 migrations are applied to the local `cafeinn_dev` schema and verified on isolated MySQL schemas. Operational revenue source coverage remains pending.
+Accepted on 2026-12-05. Expense and profit report APIs and the demo upgrade are implemented. The BL-065 migrations are applied to the local `cafeinn_dev` schema and verified on isolated MySQL schemas. Revenue and deductions are calculated from recorded business events. Incomplete or unconfirmed sources keep the report provisional.
 
 ### Expense recognition date
 
@@ -46,6 +46,14 @@ When a monthly expense statement arrives after its original period has ended, re
 | B, event surcharge revenue   | Recognize the charge when an eligible check-in with a surcharge is recorded.                                                                                                                                           |
 | C, study-room rental revenue | Recognize the finalized charge when checkout is completed.                                                                                                                                                             |
 | D, revenue deductions        | Recognize each eligible reduction on its effective date. Recognize a refund that reduces revenue only upon completion. Count each reduction once and include it in D only if it has yet to be deducted from A, B or C. |
+
+The revenue summary returns recorded subtotals, evidence issues and confirmation digests. An administrator confirms coverage for each line and the exact date range against that digest. Confirmed empty inputs use `NO_ACTIVITY` and zero. A completed review compares the saved A–D and F/H evidence with one current read snapshot. Source changes require a new report version. Existing checked reports retain their saved evidence.
+
+### Source records for UC-052
+
+- A uses `ITEM_PREPARED` on `OrderItem`, with the immutable newly prepared billable `quantity`, frozen `unitPrice` and audit time. Reconcile dated preparation evidence with the item's total prepared quantity. B reads assessed surcharges by their check-in timestamp. C reads finalized room charges by checkout timestamp.
+- D reads independently effective reductions from `RECORD_CREATED` audit rows for `RevenueDeduction`. Use an immutable `entityKey.id` reduction key and `details` containing `effectiveOn` in Vietnam business dates, whole-VND `amount` and `sourceReference`. Record only amounts that have yet to be deducted from A–C.
+- Completed refunds use `REFUND_COMPLETED` on `RefundRequest`, with `details.transactionId`, `details.amount` and `details.revenueImpact`. Use `{ "kind": "DEDUCTION", "key": "<stable reduction key>" }` for a newly effective revenue reduction. Use `{ "kind": "EXCLUDED" }` when the amount was already deducted or did not reduce earned revenue, such as a deposit return before service. A completed refund must match its successful transaction and original collection allocation. Duplicate deduction keys and historical events with incomplete evidence keep the line unconfirmed.
 
 ### Permissions and review
 

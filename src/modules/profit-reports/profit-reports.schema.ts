@@ -18,6 +18,7 @@ import {
 const period = z.strictObject({ fromDate: calendarDate, toDate: calendarDate });
 const note = z.string().trim().min(1).max(MAX_REPORT_NOTES);
 const expenseCode = z.enum(REPORT_EXPENSE_CODES);
+const revenueCode = z.enum(REVENUE_CODES);
 const reportStatus = z.enum(ProfitReportStatus);
 const digest = z.string().regex(SHA256_HEX_PATTERN);
 const confirmation = z.strictObject({ code: expenseCode, digest, note });
@@ -32,6 +33,10 @@ export const createReportSchema = period
       .array(confirmation)
       .max(REPORT_EXPENSE_CODES.length)
       .default([]),
+    revenueConfirmations: z
+      .array(confirmation.extend({ code: revenueCode }))
+      .max(REVENUE_CODES.length)
+      .default([]),
   })
   .refine(orderedDates, { path: ["toDate"] })
   .refine(
@@ -41,6 +46,15 @@ export const createReportSchema = period
     {
       path: ["expenseConfirmations"],
       message: "Confirm each category at most once.",
+    },
+  )
+  .refine(
+    ({ revenueConfirmations }) =>
+      new Set(revenueConfirmations.map(({ code }) => code)).size ===
+      revenueConfirmations.length,
+    {
+      path: ["revenueConfirmations"],
+      message: "Confirm each revenue line at most once.",
     },
   );
 
@@ -68,6 +82,16 @@ export const expenseSummaryOutput = period.extend({
 
 const instant = z.iso.datetime();
 const money = z.int().nullable();
+export const revenueSummaryOutput = period.extend({
+  lines: z.array(z.strictObject({
+    code: revenueCode,
+    recordedAmount: money,
+    entryCount: z.int().nonnegative(),
+    digest,
+    canConfirm: z.boolean(),
+    issues: z.array(z.string()),
+  })),
+});
 export const reportSummaryOutput = period.extend({
   id: z.int(),
   version: z.int(),
@@ -96,6 +120,17 @@ export const expenseLineEvidenceSchema = z.strictObject({
   confirmedById: z.int().nullable(),
   entries: z.array(expenseEvidenceOutput),
 });
+const revenueLineEvidenceSchema = z.strictObject({
+  entries: z.array(z.strictObject({
+    sourceId: z.string(),
+    amount: z.int().nonnegative(),
+    occurredOn: calendarDate,
+    occurredAt: instant.optional(),
+    reference: z.string().optional(),
+  })),
+  revenueDigest: digest.optional(),
+  confirmedById: z.int().positive().nullable().optional(),
+});
 export const reportSnapshotAudit = z.object({
   expenseEvidence: z
     .array(
@@ -108,14 +143,8 @@ export const reportSnapshotAudit = z.object({
   revenueEvidence: z
     .array(
       z.strictObject({
-        code: z.enum(REVENUE_CODES),
-        entries: z.array(
-          z.strictObject({
-            sourceId: z.string(),
-            amount: z.int().nonnegative(),
-            occurredOn: calendarDate,
-          }),
-        ),
+        code: revenueCode,
+        ...revenueLineEvidenceSchema.shape,
       }),
     )
     .length(REVENUE_CODES.length)
@@ -130,6 +159,7 @@ export const reportOutput = reportSummaryOutput.extend({
       dataStatus: z.enum(ReportLineStatus),
       notes: z.string().nullable(),
       expenseEvidence: expenseLineEvidenceSchema.nullable(),
+      revenueEvidence: revenueLineEvidenceSchema.nullable().optional(),
     }),
   ),
   totals: z.strictObject({
@@ -147,4 +177,6 @@ export type ReportPeriod = z.infer<typeof reportPeriodQuery>;
 export type CreateReport = z.infer<typeof createReportSchema>;
 export type ReportList = z.infer<typeof reportListQuery>;
 export type ExpenseLineEvidence = z.infer<typeof expenseLineEvidenceSchema>;
+export type RevenueLineEvidence = z.infer<typeof revenueLineEvidenceSchema>;
+export type ReportSnapshotEvidence = z.infer<typeof reportSnapshotAudit>;
 export type ProfitReportDto = z.infer<typeof reportOutput>;

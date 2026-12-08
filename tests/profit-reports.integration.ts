@@ -15,6 +15,8 @@ import { MAX_REPORT_EXPENSES } from "../src/modules/profit-reports/constants/pro
 import {
   expenseSummaryOutput,
   reportOutput,
+  reportSnapshotAudit,
+  revenueSummaryOutput,
 } from "../src/modules/profit-reports/profit-reports.schema.ts";
 import { serve } from "./support/http-fixture.ts";
 
@@ -89,6 +91,36 @@ test(`profit reports use the real MySQL schema with the ${scenario} seed`, async
       body: body === undefined ? undefined : JSON.stringify(body),
     });
 
+  async function revenueSummary(period: { fromDate: string; toDate: string }) {
+    const query = new URLSearchParams({ fromDate: period.fromDate, toDate: period.toDate });
+    const response = await request("GET", `${path}/revenue-summary?${query}`);
+    const body = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(body));
+    return revenueSummaryOutput.parse(body);
+  }
+
+  async function reconciliation({ fromDate, toDate }: { fromDate: string; toDate: string }) {
+    const query = new URLSearchParams({ fromDate, toDate });
+    const expenses = expenseSummaryOutput.parse(await (
+      await request("GET", `${path}/expense-summary?${query}`)
+    ).json());
+    const revenue = await revenueSummary({ fromDate, toDate });
+    assert.ok(expenses.categories.every(({ canConfirm }) => canConfirm));
+    assert.ok(revenue.lines.every(({ canConfirm }) => canConfirm), JSON.stringify(revenue));
+    return {
+      fromDate, toDate,
+      expenseConfirmations: expenses.categories.map(({ code, digest }) => ({ code, digest, note: "Expense source reconciled" })),
+      revenueConfirmations: revenue.lines.map(({ code, digest }) => ({ code, digest, note: "Revenue source reconciled" })),
+    };
+  }
+
+  async function create(input: Awaited<ReturnType<typeof reconciliation>>) {
+    const response = await request("POST", path, input);
+    const body = await response.json();
+    assert.equal(response.status, 201, JSON.stringify(body));
+    return reportOutput.parse(body);
+  }
+
   if (scenario === "legacy") {
     assert.equal((await request("GET", `${path}/1`)).status, 409);
     const before = await db.profitReport.findMany({ orderBy: { id: "asc" } });
@@ -146,18 +178,70 @@ test(`profit reports use the real MySQL schema with the ${scenario} seed`, async
       2_050_000,
     );
     assert.equal((await request("POST", `${path}/1/check`)).status, 409);
+    const sources = await revenueSummary(upgraded);
+    assert.equal(sources.lines.find(({ code }) => code === "A")?.canConfirm, false);
+    assert.equal(sources.lines.find(({ code }) => code === "D")?.canConfirm, false);
     return;
   }
 
   assert.equal((await upgradeDemoProfitReports(db, false)).state, "unchanged");
-  const initial = reportOutput.parse(
-    await (await request("GET", `${path}/1`)).json(),
-  );
+  const initialResponse = await request("GET", `${path}/1`);
+  assert.equal(initialResponse.status, 200);
+  const initial = reportOutput.parse(await initialResponse.json());
   assert.equal(initial.status, "CHECKED");
   assert.equal(
     initial.lines.find(({ code }) => code === "B")?.amount,
     2_050_000,
   );
+  const creation = await db.auditLog.findFirstOrThrow({
+    where: {
+      action: "REPORT_CREATED",
+      entityType: "ProfitReport",
+      entityKey: { path: "$.id", equals: initial.id },
+    },
+    orderBy: { id: "desc" },
+    select: { details: true },
+  });
+  const { revenueEvidence } = reportSnapshotAudit.parse(creation.details);
+  assert.ok(revenueEvidence);
+  for (const { code, entries } of revenueEvidence) {
+    assert.ok(entries.length > 0);
+    const line = initial.lines.find((entry) => entry.code === code);
+    assert.deepEqual(line?.revenueEvidence?.entries, entries);
+    assert.equal(line?.amount, entries.reduce((total, entry) => total + entry.amount, 0));
+  }
+  const populatedInput = await reconciliation(initial);
+  const populated = await create(populatedInput);
+  assert.equal(populated.status, "PROVISIONAL");
+  assert.deepEqual(populated.totals, initial.totals);
+  for (const code of ["A", "B", "C", "D"]) {
+    const line = populated.lines.find((row) => row.code === code)!;
+    assert.equal(line.dataStatus, "AVAILABLE");
+    assert.equal(line.revenueEvidence?.confirmedById, 1);
+  }
+  const surcharge = fixture.eventSurcharge[0];
+  await db.eventSurcharge.update({ where: { id: surcharge.id }, data: { amount: { increment: 1 } } });
+  const staleReview = await request("POST", `${path}/${populated.id}/check`);
+  assert.equal(staleReview.status, 409);
+  assert.equal((await staleReview.json()).error.code, "REPORT_REVENUE_CHANGED");
+  assert.deepEqual(await (await request("GET", `${path}/${populated.id}`)).json(), populated);
+  const staleCreate = await request("POST", path, populatedInput);
+  assert.equal(staleCreate.status, 409);
+  assert.equal((await staleCreate.json()).error.code, "REPORT_REVENUE_CHANGED");
+  const corrected = await create(await reconciliation(initial));
+  assert.equal(corrected.version, populated.version + 1);
+  const correctedReview = await request("POST", `${path}/${corrected.id}/check`);
+  assert.equal(correctedReview.status, 200);
+  assert.equal(reportOutput.parse(await correctedReview.json()).status, "CHECKED");
+  await db.eventSurcharge.update({ where: { id: surcharge.id }, data: { amount: surcharge.amount } });
+
+  const empty = await create(await reconciliation({
+    fromDate: formatDatabaseDate(fixture.profitReport[2].fromDate),
+    toDate: formatDatabaseDate(fixture.profitReport[2].toDate),
+  }));
+  assert.ok(empty.lines.every(({ amount, dataStatus }) => amount === 0 && dataStatus === "NO_ACTIVITY"));
+  assert.deepEqual(empty.totals, { E: 0, G: 0, H: 0, I: 0, J: null, outcome: "BREAK_EVEN" });
+  const emptyCheck = `${path}/${empty.id}/check`;
   const otherCookie = await login("admin.sales");
   let releaseExpenseReads!: () => void;
   const expenseReadsReady = new Promise<void>((resolve) => {
@@ -200,8 +284,8 @@ test(`profit reports use the real MySQL schema with the ${scenario} seed`, async
   let checkResponses: Response[];
   try {
     checkResponses = await Promise.all([
-      request("POST", `${path}/3/check`),
-      request("POST", `${path}/3/check`, undefined, otherCookie),
+      request("POST", emptyCheck),
+      request("POST", emptyCheck, undefined, otherCookie),
     ]);
   } finally {
     clearTimeout(gateTimeout);
@@ -218,15 +302,15 @@ test(`profit reports use the real MySQL schema with the ${scenario} seed`, async
     assert.equal(body.error.code, "REPORT_EXPENSES_CHANGED");
   }
   assert.equal(
-    (await db.profitReport.findUniqueOrThrow({ where: { id: 3 } })).status,
+    (await db.profitReport.findUniqueOrThrow({ where: { id: empty.id } })).status,
     "PROVISIONAL",
   );
   await db.expenseEntry.delete({ where: { id: lateExpenseId } });
 
   const [checked, concurrent] = await Promise.all(
     [
-      request("POST", `${path}/3/check`),
-      request("POST", `${path}/3/check`, undefined, otherCookie),
+      request("POST", emptyCheck),
+      request("POST", emptyCheck, undefined, otherCookie),
     ].map(async (pending) => {
       const response = await pending;
       const body = await response.json();
@@ -238,14 +322,14 @@ test(`profit reports use the real MySQL schema with the ${scenario} seed`, async
   assert.equal(checked.status, "CHECKED");
   assert.ok(checked.checkedAt);
   assert.deepEqual(
-    await (await request("POST", `${path}/3/check`)).json(),
+    await (await request("POST", emptyCheck)).json(),
     checked,
   );
   assert.equal(
     await db.auditLog.count({
       where: {
         entityType: "ProfitReport",
-        entityKey: { path: "$.id", equals: 3 },
+        entityKey: { path: "$.id", equals: empty.id },
         action: "REPORT_CHECKED",
       },
     }),
@@ -415,4 +499,64 @@ test(`profit reports use the real MySQL schema with the ${scenario} seed`, async
   assert.equal(csv.status, 200);
   assert.match(csv.headers.get("content-type") ?? "", /^text\/csv/);
   assert.match(await csv.text(), /"H4",1000,/);
+
+  const lastInstant = new Date("2026-12-31T16:59:59.999Z");
+  const midnight = new Date("2026-12-31T17:00:00.000Z");
+  const item = await db.orderItem.create({
+    data: {
+      orderId: fixture.order[0].id, menuItemId: fixture.menuItem[0].id,
+      createdAt: lastInstant, updatedAt: midnight, quantity: 2,
+      preparedQuantity: 2, unitPrice: 10_000,
+    },
+  });
+  await db.auditLog.createMany({
+    data: [lastInstant, midnight].map((createdAt) => ({
+      action: "ITEM_PREPARED", entityType: "OrderItem", entityKey: { id: item.id },
+      createdAt, details: { quantity: 1, unitPrice: item.unitPrice },
+    })),
+  });
+
+  const january = { fromDate: "2027-01-01", toDate: "2027-01-01" };
+  const deduction = {
+    action: "RECORD_CREATED" as const,
+    entityType: "RevenueDeduction",
+    entityKey: { id: "effective-jan-2027" },
+    createdAt: new Date("2027-01-03T02:00:00.000Z"),
+    details: { effectiveOn: january.fromDate, amount: 3000, sourceReference: `OrderItem:${item.id}` },
+  };
+  await db.auditLog.create({ data: deduction });
+  const decemberTotals = await revenueSummary(period);
+  const januaryTotals = await revenueSummary(january);
+  assert.equal(decemberTotals.lines.find(({ code }) => code === "A")?.recordedAmount, 10_000);
+  assert.equal(januaryTotals.lines.find(({ code }) => code === "A")?.recordedAmount, 10_000);
+  assert.equal(januaryTotals.lines.find(({ code }) => code === "D")?.recordedAmount, 3000);
+  const januaryInput = await reconciliation(january);
+  const januaryReport = await create(januaryInput);
+  assert.equal(januaryReport.totals.E, 7000);
+
+  await db.auditLog.create({ data: { ...deduction, details: { ...deduction.details, effectiveOn: period.fromDate } } });
+  const duplicate = (await revenueSummary(january)).lines.find(({ code }) => code === "D")!;
+  assert.equal(duplicate.canConfirm, false);
+  assert.match(duplicate.issues.join(" "), /more than once/);
+  const duplicateReview = await request("POST", `${path}/${januaryReport.id}/check`);
+  assert.equal(duplicateReview.status, 409);
+  assert.equal((await duplicateReview.json()).error.code, "REPORT_REVENUE_CHANGED");
+  const unsupported = await request("POST", path, {
+    ...januaryInput,
+    revenueConfirmations: [{ code: "D", digest: duplicate.digest, note: "Attempt to override duplicate evidence" }],
+  });
+  assert.equal(unsupported.status, 409);
+  assert.equal((await unsupported.json()).error.code, "REPORT_REVENUE_UNVERIFIED");
+
+  const refund = fixture.refundRequest.find(({ status }) => status === "COMPLETED")!;
+  const refundEvent = fixture.auditLog.find(({ action, entityKey }) =>
+    action === "REFUND_COMPLETED" && JSON.stringify(entityKey) === JSON.stringify({ id: refund.id }),
+  )!;
+  await db.auditLog.update({
+    where: { id: refundEvent.id },
+    data: { details: { transactionId: refund.refundTransactionId, amount: refund.amount, revenueImpact: { kind: "EXCLUDED" } } },
+  });
+  const afterExclusion = (await revenueSummary(initial)).lines.find(({ code }) => code === "D")!;
+  assert.equal(afterExclusion.canConfirm, true);
+  assert.equal(afterExclusion.recordedAmount, initial.lines.find(({ code }) => code === "D")!.amount! - refund.amount);
 });

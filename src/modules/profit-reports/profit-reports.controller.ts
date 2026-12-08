@@ -12,6 +12,7 @@ import {
   listProfitReports,
   profitReportDetail,
   reportExpenseSummary,
+  reportRevenueSummary,
   reviewProfitReport,
 } from "./profit-reports.service.ts";
 
@@ -31,6 +32,10 @@ export async function expenseSummary(req: Request, res: Response) {
       reportPeriodQuery.parse(req.query),
     ),
   );
+}
+
+export async function revenueSummary(req: Request, res: Response) {
+  res.json(await reportRevenueSummary(requireToken(req), reportPeriodQuery.parse(req.query)));
 }
 
 export async function create(req: Request, res: Response) {

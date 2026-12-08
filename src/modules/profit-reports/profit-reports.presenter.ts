@@ -8,8 +8,8 @@ import {
   REPORT_LINE_CODES,
 } from "./constants/profit-reports.constants.ts";
 import type {
-  ExpenseLineEvidence,
   ProfitReportDto,
+  ReportSnapshotEvidence,
 } from "./profit-reports.schema.ts";
 import { calculateProfit } from "./utils/report-calculations.ts";
 
@@ -32,21 +32,24 @@ export function reportSummary(report: ProfitReport) {
 export function reportDetail(
   report: ProfitReport & { profitReportLines: ProfitReportLine[] },
   createdById: number | null,
-  evidence: readonly {
-    code: ProfitReportLine["id"];
-    evidence: ExpenseLineEvidence;
-  }[],
+  { expenseEvidence, revenueEvidence }: ReportSnapshotEvidence,
 ): ProfitReportDto {
   const lines = REPORT_LINE_CODES.map((code) => {
     const line = report.profitReportLines.find(({ id }) => id === code);
     if (!line) throw new Error("Report line missing from stored snapshot.");
+    const revenue = revenueEvidence?.find((entry) => entry.code === code);
     return {
       code,
       amount: line.amount,
       dataStatus: line.dataStatus,
       notes: line.notes,
       expenseEvidence:
-        evidence.find((entry) => entry.code === code)?.evidence ?? null,
+        expenseEvidence.find((entry) => entry.code === code)?.evidence ?? null,
+      ...(revenue && { revenueEvidence: {
+        entries: revenue.entries,
+        confirmedById: revenue.confirmedById,
+        revenueDigest: revenue.revenueDigest,
+      } }),
     };
   });
   return {

@@ -192,7 +192,7 @@ npm run db:seed:upgrade-profit -- --apply
 
 The upgrade verifies the demo marker, original report rows and the supporting expense, check-in and room records before changing the three snapshots in one transaction. It preserves their IDs, periods and versions. Operational rows are untouched. The legacy fixture lacks reliable recognition evidence for A and D, so the upgraded examples remain provisional. The original audit history is retained. A repeat upgrade returns `unchanged`.
 
-Apply the upgrade before serving reports from an older seeded database. The profit-report API uses recorded cost evidence and marks operational revenue lines as missing while the corresponding source integrations lack verified coverage. See the [decision log](docs/decision_log.md#bl-065-period-expenses-and-profit-reporting) and `/api-docs/` for the contract.
+Apply the upgrade before serving reports from an older seeded database. For a new report, preview the inclusive Vietnam dates with `/api/v1/profit-reports/expense-summary` and `/api/v1/profit-reports/revenue-summary`. Submit `expenseConfirmations` and `revenueConfirmations` with each reconciled line's `code`, `digest` and `note` when creating a version. Confirm an empty line only after establishing coverage for that line and period. Missing source evidence leaves the report provisional. Checking compares the saved evidence with current data, and CSV export uses the selected saved version. See the [decision log](docs/decision_log.md#bl-065-period-expenses-and-profit-reporting) and `/api-docs/` for the contract.
 
 New demo accounts use the password configured when the seed first ran:
 

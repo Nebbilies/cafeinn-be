@@ -20,6 +20,7 @@ test("profit reports protect their HTTP routes and publish JSON and CSV contract
     ["GET", reports],
     ["POST", reports],
     ["GET", reports + "/expense-summary"],
+    ["GET", reports + "/revenue-summary"],
     ["GET", reports + "/1"],
     ["POST", reports + "/1/check"],
     ["GET", reports + "/1/export"],
@@ -45,6 +46,15 @@ test("profit reports protect their HTTP routes and publish JSON and CSV contract
   assert.ok(
     spec.paths[reports].post.responses[201].content["application/json"],
   );
+  assert.ok(spec.paths[reports].post.requestBody.content["application/json"].schema.properties.revenueConfirmations);
+  assert.match(spec.paths[reports + "/revenue-summary"].get.description, /reports\.manage/);
+  const detail = spec.paths[reports + "/{id}"].get.responses[200]
+    .content["application/json"].schema;
+  const revenueEntry = detail.properties.lines.items.properties.revenueEvidence
+    .properties.entries.items;
+  assert.deepEqual(new Set(revenueEntry.required), new Set(["sourceId", "amount", "occurredOn"]));
+  assert.equal(revenueEntry.properties.amount.type, "integer");
+  assert.equal(revenueEntry.properties.occurredOn.format, "date");
   assert.match(
     spec.paths[reports + "/{id}/check"].post.description,
     /reports\.manage/,

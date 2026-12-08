@@ -15,14 +15,13 @@ import {
 import {
   MAX_REPORT_EXPENSES,
   PROFIT_REPORT_AUDIT_ENTITY,
-  REVENUE_CODES,
 } from "./constants/profit-reports.constants.ts";
+import { periodRevenueGroups } from "./profit-revenue.ts";
 import { reportDetail, reportSummary } from "./profit-reports.presenter.ts";
 import {
   checkReport,
   findReportCreation,
   findReportPage,
-  hasRevenueActivity,
   insertReport,
   latestReportVersion,
   requireReport,
@@ -39,6 +38,7 @@ import {
   expenseReportLines,
 } from "./utils/expense-confirmation.ts";
 import { reportCsv } from "./utils/report-csv.ts";
+import { revenueReportLines } from "./utils/revenue-confirmation.ts";
 
 async function periodGroups(tx: Transaction, period: ReportPeriod) {
   const rows = await listPeriodExpenses(
@@ -92,11 +92,27 @@ async function snapshot(tx: Transaction, id: number) {
   const creation = await findReportCreation(tx, id);
   const parsed = reportSnapshotAudit.safeParse(creation?.details);
   if (!parsed.success) throw new ApiError(409, "REPORT_SNAPSHOT_UNAVAILABLE");
-  return reportDetail(
-    report,
-    creation?.employeeId ?? null,
-    parsed.data.expenseEvidence,
-  );
+  return reportDetail(report, creation?.employeeId ?? null, parsed.data);
+}
+
+async function verifyReviewedRevenue(tx: Transaction, report: ProfitReportDto) {
+  const groups = await periodRevenueGroups(tx, report);
+  for (const group of groups) {
+    const line = report.lines.find(({ code }) => code === group.code);
+    if (
+      !line?.revenueEvidence?.confirmedById ||
+      !line.revenueEvidence.revenueDigest
+    )
+      throw new ApiError(409, "REPORT_REVENUE_UNVERIFIED");
+    const status = group.entries.length ? "AVAILABLE" : "NO_ACTIVITY";
+    if (
+      !group.canConfirm ||
+      line.revenueEvidence.revenueDigest !== group.digest ||
+      line.amount !== group.recordedAmount ||
+      line.dataStatus !== status
+    )
+      throw new ApiError(409, "REPORT_REVENUE_CHANGED");
+  }
 }
 
 export async function listProfitReports(token: string, query: ReportList) {
@@ -134,6 +150,26 @@ export function reportExpenseSummary(token: string, period: ReportPeriod) {
   });
 }
 
+export function reportRevenueSummary(token: string, period: ReportPeriod) {
+  return transaction(async (tx) => {
+    await authorize(tx, token, REPORTS_MANAGE_PERMISSION);
+    const groups = await periodRevenueGroups(tx, period);
+    return {
+      ...period,
+      lines: groups.map(
+        ({ code, recordedAmount, entries, digest, canConfirm, issues }) => ({
+          code,
+          recordedAmount,
+          entryCount: entries.length,
+          digest,
+          canConfirm,
+          issues,
+        }),
+      ),
+    };
+  }, "RepeatableRead");
+}
+
 export async function createProfitReport(token: string, input: CreateReport) {
   try {
     return await transaction(async (tx) => {
@@ -154,15 +190,23 @@ export async function createProfitReport(token: string, input: CreateReport) {
         dataStatus,
         notes,
       }));
-      const revenue = REVENUE_CODES.map((id) => ({
-        id,
-        amount: null,
-        dataStatus: "MISSING_DATA" as const,
-        notes: "Operational source coverage has yet to be established.",
+      const revenue = revenueReportLines(
+        await periodRevenueGroups(tx, input),
+        input.revenueConfirmations,
+        actor.id,
+      );
+      const revenueEvidence = revenue.map(({ id, evidence }) => ({
+        code: id,
+        ...evidence,
       }));
       const version = await latestReportVersion(tx, input);
       const report = await insertReport(tx, input, version, input.notes, [
-        ...revenue,
+        ...revenue.map(({ id, amount, dataStatus, notes }) => ({
+          id,
+          amount,
+          dataStatus,
+          notes,
+        })),
         ...costLines,
       ]);
       await audit(tx, {
@@ -170,10 +214,13 @@ export async function createProfitReport(token: string, input: CreateReport) {
         action: "REPORT_CREATED",
         entityType: PROFIT_REPORT_AUDIT_ENTITY,
         entityKey: { id: report.id },
-        details: { expenseEvidence },
+        details: { expenseEvidence, revenueEvidence },
       });
-      return reportDetail(report, actor.id, expenseEvidence);
-    });
+      return reportDetail(report, actor.id, {
+        expenseEvidence,
+        revenueEvidence,
+      });
+    }, "RepeatableRead");
   } catch (error) {
     if (
       error instanceof Prisma.PrismaClientKnownRequestError &&
@@ -196,13 +243,7 @@ export async function reviewProfitReport(token: string, id: number) {
     ) {
       throw new ApiError(409, "REPORT_DATA_INCOMPLETE");
     }
-    const hasUnverifiedRevenue = REVENUE_CODES.some(
-      (code) =>
-        report.lines.find((line) => line.code === code)?.dataStatus !==
-        "NO_ACTIVITY",
-    );
-    if (hasUnverifiedRevenue || (await hasRevenueActivity(tx, report)))
-      throw new ApiError(409, "REPORT_REVENUE_UNVERIFIED");
+    await verifyReviewedRevenue(tx, report);
     await lockReviewedExpenses(tx, report);
     const result = await checkReport(tx, id, actor.id);
     if (result.count === 0) return null;

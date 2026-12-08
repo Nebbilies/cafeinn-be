@@ -1,7 +1,6 @@
 import { ApiError } from "../../common/api-error.ts";
 import { pageOffset } from "../../common/pagination.ts";
 import { toDatabaseDate } from "../../common/utils/calendar-date.ts";
-import { vietnamDateRange } from "../../common/utils/time-interval.ts";
 import type { Transaction } from "../../database/transaction.ts";
 import type { Prisma } from "../../generated/prisma/client.ts";
 import {
@@ -96,25 +95,4 @@ export function checkReport(tx: Transaction, id: number, reviewerId: number) {
     where: { id, status: "PROVISIONAL", dataCompleteness: "COMPLETE" },
     data: { status: "CHECKED", reviewerId, checkedAt: new Date() },
   });
-}
-
-export async function hasRevenueActivity(
-  tx: Transaction,
-  { fromDate, toDate }: ReportPeriod,
-) {
-  const { start, end } = vietnamDateRange(fromDate, toDate);
-  const [row] = await tx.$queryRaw<{ active: boolean | number | bigint }[]>`
-    SELECT EXISTS (
-      SELECT 1 FROM audit_logs a
-      WHERE a.action IN ('ITEM_PREPARED', 'REFUND_COMPLETED') AND a.created_at >= ${start} AND a.created_at < ${end}
-    ) OR EXISTS (
-      SELECT 1 FROM event_check_ins c JOIN event_surcharges s ON s.check_in_id = c.id
-      WHERE c.created_at >= ${start} AND c.created_at < ${end}
-    ) OR EXISTS (
-      SELECT 1 FROM room_rentals r WHERE r.checked_out_at >= ${start} AND r.checked_out_at < ${end} AND r.amount IS NOT NULL
-    ) OR EXISTS (
-      SELECT 1 FROM order_items i
-      WHERE i.prepared_quantity > 0 AND i.created_at >= ${start} AND i.created_at < ${end}
-    ) AS active`;
-  return Boolean(row.active);
 }

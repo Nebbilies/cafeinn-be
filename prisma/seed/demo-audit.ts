@@ -33,12 +33,12 @@ export function addDemoAuditHistory(
   mode: DemoMode,
 ) {
   const audit = demoAuditor(data);
-  auditPayments(data, audit);
+  auditPayments(data, audit, mode);
   auditRoomUsage(data, audit);
   auditReports(data, audit, reports, mode);
 }
 
-function auditPayments(data: DemoData, audit: DemoAudit) {
+function auditPayments(data: DemoData, audit: DemoAudit, mode: DemoMode) {
   data.paymentTransaction.forEach((row) => {
     if (row.status === "SUCCEEDED" && row.kind === "COLLECTION")
       audit(
@@ -66,6 +66,10 @@ function auditPayments(data: DemoData, audit: DemoAudit) {
       audit("REFUND_COMPLETED", "RefundRequest", row.id, row.updatedAt, {
         transactionId: row.refundTransactionId!,
         amount: row.amount,
+        // Current demo refunds reverse completed, billable item sales.
+        ...(mode === "current" && {
+          revenueImpact: { kind: "DEDUCTION", key: `demo-refund-${row.id}` },
+        }),
       });
   });
 }
