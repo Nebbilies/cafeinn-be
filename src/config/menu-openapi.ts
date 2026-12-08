@@ -61,7 +61,7 @@ export const menuPaths = {
   },
   '/api/v1/menu/categories/{id}': {
     get: operation('View category', { pathId, output: category }),
-    patch: operation('Edit category', { pathId, input: patchCategory, output: category, conflict: 'The category name is reserved.' }),
+    patch: operation('Edit category', { pathId, input: patchCategory.meta({ minProperties: 1 }), output: category, conflict: 'The category name is reserved.' }),
     delete: operation('Delete category', { pathId, status: 204, conflict: 'The category has active dishes or order history.' }),
   },
   '/api/v1/menu/items': {
@@ -70,7 +70,7 @@ export const menuPaths = {
   },
   '/api/v1/menu/items/{id}': {
     get: operation('View menu item', { pathId, output: item }),
-    patch: operation('Edit menu item and current sale price', { pathId, input: patchItem, output: item }),
+    patch: operation('Edit menu item and current sale price', { pathId, input: patchItem.meta({ minProperties: 1 }), output: item }),
     delete: operation('Delete menu item', { pathId, status: 204, conflict: 'An order already references the item.' }),
   },
   '/api/v1/menu/items/{id}/status': {

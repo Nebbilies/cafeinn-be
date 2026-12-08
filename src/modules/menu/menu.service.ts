@@ -43,11 +43,9 @@ async function requireItem(tx: Transaction, id: number) {
   return item;
 }
 
-export function listCategories(token: string, query: z.infer<typeof listCategoriesQuery>) {
-  return transaction(async (tx) => {
-    await authorize(tx, token, manage);
-    return findMenuCategories(tx, query);
-  });
+export async function listCategories(token: string, query: z.infer<typeof listCategoriesQuery>) {
+  await transaction((tx) => authorize(tx, token, manage));
+  return transaction((tx) => findMenuCategories(tx, query), 'RepeatableRead');
 }
 
 export function listCategoryOptions(token: string) {
@@ -100,11 +98,9 @@ export function deleteCategory(token: string, id: number) {
   });
 }
 
-export function listItems(token: string, query: z.infer<typeof listItemsQuery>) {
-  return transaction(async (tx) => {
-    await authorize(tx, token, readMenu);
-    return findMenuItems(tx, query);
-  });
+export async function listItems(token: string, query: z.infer<typeof listItemsQuery>) {
+  await transaction((tx) => authorize(tx, token, readMenu));
+  return transaction((tx) => findMenuItems(tx, query), 'RepeatableRead');
 }
 
 export function getItem(token: string, id: number) {
@@ -162,12 +158,12 @@ export function changeItemStatus(token: string, id: number, { status }: z.infer<
   });
 }
 
-export function getItemStatusHistory(token: string, id: number, query: z.infer<typeof listStatusHistoryQuery>) {
+export async function getItemStatusHistory(token: string, id: number, query: z.infer<typeof listStatusHistoryQuery>) {
+  await transaction((tx) => authorize(tx, token, manage));
   return transaction(async (tx) => {
-    await authorize(tx, token, manage);
     await requireItem(tx, id);
     return findStatusHistory(tx, id, query);
-  });
+  }, 'RepeatableRead');
 }
 
 export function deleteItem(token: string, id: number) {
