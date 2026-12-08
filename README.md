@@ -57,10 +57,13 @@ Development executes erasable TypeScript natively through Node. Production execu
 | `npm run typecheck` | Check application, tests, and Prisma configuration without emitting code. |
 | `npm run lint` | Run ESLint. |
 | `npm test` | Run real loopback HTTP tests through Node's test runner. |
+| `npm run test:menu:db` | Verify menu writes, permissions, audit, and order price snapshots on isolated MySQL. |
 | `npm run db:validate` | Validate the local Prisma schema. |
 | `npm run db:generate` | Generate the local client without connecting to the database. |
 
 Generate the Prisma Client before type checking a fresh checkout. Generated code, build outputs, and dependencies are not tracked.
+
+For `test:menu:db`, apply migrations to a fresh loopback MySQL schema named `cafeinn_menu_test_*`, then point `MENU_TEST_DATABASE_URL` to that schema. The test writes its own staff and order fixtures. Each run uses a fresh schema.
 
 ## Environment
 

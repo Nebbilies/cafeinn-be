@@ -35,10 +35,10 @@ export function buildDemoData(referenceDate: string) {
     ['Other', 'Mineral water', 'Soda', 'Hot chocolate', 'Yogurt', 'Seasonal smoothie'],
   ];
   menus.forEach(([name, ...items], category) => {
-    data.menuCategory.push({ id: category + 1, name, deletedAt: null, ...meta() });
+    data.menuCategory.push({ id: category + 1, name, description: null, deletedAt: null, ...meta() });
     items.forEach((name, index) => {
       const id = category * 5 + index + 1;
-      data.menuItem.push({ id, categoryId: category + 1, name, unitPrice: 25000 + (id % 8) * 5000, status: id === 29 ? 'OUT_OF_STOCK' : id === 30 ? 'DISCONTINUED' : 'AVAILABLE', deletedAt: id === 30 ? at(-1) : null, ...meta() });
+      data.menuItem.push({ id, categoryId: category + 1, name, description: null, unitPrice: 25000 + (id % 8) * 5000, status: id === 29 ? 'OUT_OF_STOCK' : id === 30 ? 'DISCONTINUED' : 'AVAILABLE', deletedAt: id === 30 ? at(-1) : null, ...meta() });
     });
   });
   ['Main hall', 'Acoustic stage', 'Garden'].forEach((name, i) => data.serviceArea.push({ id: i + 1, name, kind: i === 1 ? 'ACOUSTIC' : 'REGULAR', status: 'ACTIVE', deletedAt: null, ...meta() }));
