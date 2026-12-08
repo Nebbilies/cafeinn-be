@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createApp } from "../src/app.ts";
+import { instant } from "../src/common/schemas/instant.schema.ts";
 import { serve } from "./support/http-fixture.ts";
 import {
   batchInput,
   completeProgram,
   createBatch,
   createProgram,
-  instant,
   listPrograms,
   patchProgram,
 } from "../src/modules/programs/programs.schema.ts";
