@@ -55,6 +55,92 @@ export function findServiceArea(tx: Transaction, id: number) {
   });
 }
 
+/** Checks uniqueness across both live and soft-deleted rows. */
+export function findServiceAreaByName(tx: Transaction, name: string) {
+  return tx.serviceArea.findUnique({
+    where: { name },
+    select: { id: true },
+  });
+}
+
+export function createServiceAreaRecord(
+  tx: Transaction,
+  data: Prisma.ServiceAreaCreateInput,
+) {
+  return tx.serviceArea.create({
+    data,
+    select: serviceAreaFields,
+  });
+}
+
+/**
+ * Lock live dining tables in the area in ascending ID order.
+ * Call only after holding the employee lock and the service-area lock.
+ */
+export async function lockLiveAreaTables(tx: Transaction, areaId: number) {
+  const tables = await tx.diningTable.findMany({
+    where: { areaId, deletedAt: null },
+    select: { id: true },
+    orderBy: { id: 'asc' },
+  });
+  for (const table of tables) {
+    await tx.$queryRaw`SELECT id FROM dining_tables WHERE id = ${table.id} FOR UPDATE`;
+  }
+}
+
+export function countOccupiedLiveAreaTables(tx: Transaction, areaId: number) {
+  return tx.diningTable.count({
+    where: { areaId, deletedAt: null, occupancy: 'OCCUPIED' },
+  });
+}
+
+export function countLiveAreaTables(tx: Transaction, areaId: number) {
+  return tx.diningTable.count({
+    where: { areaId, deletedAt: null },
+  });
+}
+
+export function countAreaPrograms(tx: Transaction, areaId: number) {
+  return tx.program.count({ where: { areaId } });
+}
+
+export function countActiveAreaPrograms(
+  tx: Transaction,
+  areaId: number,
+  now: Date,
+) {
+  return tx.program.count({
+    where: {
+      areaId,
+      status: { not: 'CANCELLED' },
+      endsAt: { gt: now },
+    },
+  });
+}
+
+export function updateServiceAreaRecord(
+  tx: Transaction,
+  id: number,
+  data: Prisma.ServiceAreaUpdateInput,
+) {
+  return tx.serviceArea.update({
+    where: { id },
+    data,
+    select: serviceAreaFields,
+  });
+}
+
+export function softDeleteServiceAreaRecord(
+  tx: Transaction,
+  id: number,
+  deletedAt: Date,
+) {
+  return tx.serviceArea.update({
+    where: { id },
+    data: { status: 'INACTIVE', deletedAt },
+  });
+}
+
 export async function findServiceAreaPage(
   tx: Transaction,
   query: ServiceAreaListQuery,

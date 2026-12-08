@@ -4,6 +4,7 @@ import { paginationQuery } from '../../common/pagination.ts';
 import { instant } from '../../common/schemas/instant.schema.ts';
 import { positiveIntId } from '../../common/schemas/positive-int-id.schema.ts';
 import { AuditAction } from '../../generated/prisma/enums.ts';
+import { AREA_KINDS } from '../tables/service-areas.constants.ts';
 import { AUDIT_SORT_ORDERS, DEFAULT_AUDIT_SORT } from './constants/audit-logs.constants.ts';
 
 export const auditId = z.string().regex(/^[1-9]\d{0,18}$/)
@@ -87,10 +88,17 @@ const programFields = {
   specialEvent: specialEventState.nullable().optional(),
 };
 const artistFields = { stageName: z.string().max(100).optional(), kind: z.enum(['SOLO', 'BAND']).optional() };
+const serviceAreaFields = {
+  name: z.string().max(100).optional(),
+  kind: z.enum(AREA_KINDS).optional(),
+  deleted_at: instant.nullable().optional(),
+};
 const programState = auditState.extend(programFields);
 const artistState = auditState.extend(artistFields);
+const serviceAreaState = auditState.extend(serviceAreaFields);
 export const auditProgramDetails = auditSafeDetails.extend({ before: programState.optional(), after: programState.optional() });
 export const auditArtistDetails = auditSafeDetails.extend({ before: artistState.optional(), after: artistState.optional() });
+export const auditServiceAreaDetails = auditSafeDetails.extend({ before: serviceAreaState.optional(), after: serviceAreaState.optional() });
 
 const cashierFields = {
   openingCashAdjustment: z.int().optional(),
@@ -115,7 +123,12 @@ export const auditOutput = z.strictObject({
   entityType: z.string().nullable(),
   entityId: auditEntityId.nullable(),
 });
-const detailState = auditState.extend({ ...programFields, ...artistFields, kind: z.enum(['SPECIAL', 'RECURRING', 'SOLO', 'BAND']).optional() });
+const detailState = auditState.extend({
+  ...programFields,
+  ...artistFields,
+  ...serviceAreaFields,
+  kind: z.enum(['SPECIAL', 'RECURRING', 'SOLO', 'BAND', ...AREA_KINDS]).optional(),
+});
 export const auditDetailOutput = auditOutput.extend({
   details: auditSafeDetails.extend({
     ...roomExtensionFields, ...roomMoveFields, ...cashierFields, ...failureFields, ...checkInFields,

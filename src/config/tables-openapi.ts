@@ -4,8 +4,13 @@ import {
   AREA_KINDS,
   AREA_STATUSES,
   MAX_AREA_ID,
+  TABLES_MANAGE_PERMISSION,
 } from '../modules/tables/service-areas.constants.ts';
-import { areaListParameters } from '../modules/tables/service-areas.schema.ts';
+import {
+  areaListParameters,
+  createServiceArea,
+  patchServiceArea,
+} from '../modules/tables/service-areas.schema.ts';
 
 const areaOutput = z.object({
   id: z.int(),
@@ -28,25 +33,36 @@ const areaListQueryDescriptions = {
   sort: 'Sort by ID or name. Equal names are ordered by ascending area ID.',
 };
 
-function content(schema: z.ZodType) {
+function content(schema: z.ZodType, io: 'input' | 'output' = 'output') {
   return {
     'application/json': {
-      schema: z.toJSONSchema(schema, { target: 'openapi-3.0', io: 'input' }),
+      schema: z.toJSONSchema(schema, { target: 'openapi-3.0', io }),
     },
   };
 }
 
-function readOperation(
+function areaOperation(
   summary: string,
-  options: { output?: z.ZodType; errors?: number[] },
+  options: {
+    input?: z.ZodType;
+    output?: z.ZodType;
+    status?: number;
+    id?: boolean;
+    errors?: number[];
+  },
 ) {
   const responses: Record<number, unknown> = {
-    200: { description: summary, ...(options.output && { content: content(options.output) }) },
+    [options.status ?? 200]: {
+      description: summary,
+      ...(options.output && { content: content(options.output, 'output') }),
+    },
   };
   const descriptions: Record<number, string> = {
     400: 'Invalid input or query parameters.',
     401: 'Authentication session required or expired.',
+    403: `Origin rejected or missing ${TABLES_MANAGE_PERMISSION} permission.`,
     404: 'Service area not found.',
+    409: 'Duplicate area name, active dependency conflict, or program reference conflict.',
   };
   for (const code of options.errors ?? []) {
     responses[code] = { description: descriptions[code], content: content(error) };
@@ -56,13 +72,26 @@ function readOperation(
     summary,
     security: [{ staffCookie: [] }],
     responses,
+    ...(options.id && {
+      parameters: [
+        {
+          in: 'path',
+          name: 'id',
+          required: true,
+          schema: { type: 'integer', minimum: 1, maximum: MAX_AREA_ID },
+        },
+      ],
+    }),
+    ...(options.input && {
+      requestBody: { required: true, content: content(options.input, 'input') },
+    }),
   };
 }
 
 export const tablePaths = {
   '/api/v1/areas': {
     get: {
-      ...readOperation('List service areas for any authenticated staff member', {
+      ...areaOperation('List service areas for any authenticated staff member', {
         output: paginatedResponse(areaOutput),
         errors: [400, 401],
       }),
@@ -80,23 +109,45 @@ export const tablePaths = {
         schema: z.toJSONSchema(schema, { target: 'openapi-3.0' }),
       })),
     },
+    post: {
+      ...areaOperation(`Create a service area (${TABLES_MANAGE_PERMISSION})`, {
+        input: createServiceArea,
+        output: areaOutput,
+        status: 201,
+        errors: [400, 401, 403, 409],
+      }),
+      description:
+        'Creates a service area with a globally unique trimmed name, kind, and status (defaults to ACTIVE).',
+    },
   },
   '/api/v1/areas/{id}': {
     get: {
-      ...readOperation('Read one service area with its live table count', {
+      ...areaOperation('Read one service area with its live table count', {
+        id: true,
         output: areaOutput,
         errors: [400, 401, 404],
       }),
       description:
         'Returns a non-deleted service area. Soft-deleted areas are treated as absent.',
-      parameters: [
-        {
-          in: 'path',
-          name: 'id',
-          required: true,
-          schema: { type: 'integer', minimum: 1, maximum: MAX_AREA_ID },
-        },
-      ],
+    },
+    patch: {
+      ...areaOperation(`Update a service area (${TABLES_MANAGE_PERMISSION})`, {
+        id: true,
+        input: patchServiceArea.meta({ minProperties: 1 }),
+        output: areaOutput,
+        errors: [400, 401, 403, 404, 409],
+      }),
+      description:
+        'Renames a service area, changes its kind when no program references it, or updates its status without cascading table status.',
+    },
+    delete: {
+      ...areaOperation(`Soft-delete an unused service area (${TABLES_MANAGE_PERMISSION})`, {
+        id: true,
+        status: 204,
+        errors: [400, 401, 403, 404, 409],
+      }),
+      description:
+        'Marks the area INACTIVE with deletedAt when it has no live tables and no ongoing or future non-cancelled programs. Preserves the name as reserved and provides no restore endpoint.',
     },
   },
 };

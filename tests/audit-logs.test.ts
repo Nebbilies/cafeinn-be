@@ -85,6 +85,66 @@ test('audit details preserve exact IDs and return only approved fields', () => {
   });
 });
 
+test('service-area audit details preserve approved fields and soft-delete timestamps', () => {
+  const baseRow = {
+    id: 501n,
+    createdAt: new Date('2026-12-06T12:00:00Z'),
+    employee: { id: 2, fullName: 'Admin' },
+    entityType: 'service_areas',
+    entityKey: { id: 9 },
+  };
+  assert.deepEqual(
+    auditDetail({
+      ...baseRow,
+      action: 'RECORD_CREATED',
+      details: {
+        after: { name: 'Acoustic Hall', kind: 'ACOUSTIC', status: 'ACTIVE' },
+        token: 'hidden',
+      },
+    }).details,
+    { after: { name: 'Acoustic Hall', kind: 'ACOUSTIC', status: 'ACTIVE' } },
+  );
+  assert.deepEqual(
+    auditDetail({
+      ...baseRow,
+      action: 'RECORD_UPDATED',
+      details: {
+        before: { name: 'Acoustic Hall', kind: 'ACOUSTIC', status: 'ACTIVE' },
+        after: { name: 'Quiet Hall', kind: 'REGULAR', status: 'INACTIVE' },
+      },
+    }).details,
+    {
+      before: { name: 'Acoustic Hall', kind: 'ACOUSTIC', status: 'ACTIVE' },
+      after: { name: 'Quiet Hall', kind: 'REGULAR', status: 'INACTIVE' },
+    },
+  );
+  assert.deepEqual(
+    auditDetail({
+      ...baseRow,
+      action: 'RECORD_SOFT_DELETED',
+      details: {
+        before: { name: 'Quiet Hall', kind: 'REGULAR', status: 'INACTIVE', deleted_at: null },
+        after: {
+          name: 'Quiet Hall',
+          kind: 'REGULAR',
+          status: 'INACTIVE',
+          deleted_at: '2026-12-06T12:30:00.000Z',
+        },
+        secret: 'hidden',
+      },
+    }).details,
+    {
+      before: { name: 'Quiet Hall', kind: 'REGULAR', status: 'INACTIVE', deleted_at: null },
+      after: {
+        name: 'Quiet Hall',
+        kind: 'REGULAR',
+        status: 'INACTIVE',
+        deleted_at: '2026-12-06T12:30:00.000Z',
+      },
+    },
+  );
+});
+
 test('audit reads and exports honor the same filters and export writes only its own event', async (context) => {
   const client = getPrisma('mysql://user:password@localhost:3306/unused');
   context.after(disconnectDatabase);
