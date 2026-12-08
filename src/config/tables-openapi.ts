@@ -14,6 +14,7 @@ import {
 import {
   MAX_TABLE_ID,
   TABLE_OCCUPANCIES,
+  TABLE_READ_PERMISSIONS,
   TABLE_STATUSES,
 } from '../modules/tables/dining-tables.constants.ts';
 import {
@@ -103,6 +104,15 @@ const tableErrorDescriptions: Record<number, string> = {
   404: 'Dining table not found.',
   409: 'Duplicate table code, table is occupied, or table has an open order.',
   422: 'Target service area is deleted or inactive.',
+};
+
+const tableOccupyErrorDescriptions: Record<number, string> = {
+  400: 'Invalid table identifier.',
+  401: 'Authentication session required or expired.',
+  403: `Origin rejected or missing ${TABLE_READ_PERMISSIONS.join(' or ')} permission.`,
+  404: 'Dining table not found.',
+  409: 'Dining table is already occupied (TABLE_OCCUPIED).',
+  422: 'Dining table or its service area is inactive or unavailable (TABLE_UNAVAILABLE or AREA_UNAVAILABLE).',
 };
 
 function tablesOperation(
@@ -303,6 +313,22 @@ export const tablePaths = {
       }),
       description:
         'Marks a VACANT dining table with no OPEN order INACTIVE and soft-deleted, hiding it from normal operations while preserving its reserved code and historical orders. Provides no restore endpoint.',
+    },
+  },
+  '/api/v1/tables/{id}/occupy': {
+    post: {
+      ...tablesOperation(
+        `Occupy a serviceable vacant dining table (${TABLE_READ_PERMISSIONS.join(' or ')})`,
+        tableOccupyErrorDescriptions,
+        MAX_TABLE_ID,
+        {
+          id: true,
+          status: 204,
+          errors: [400, 401, 403, 404, 409, 422],
+        },
+      ),
+      description:
+        'Locks the dining table and marks a serviceable VACANT table OCCUPIED, writing a RECORD_UPDATED audit. Rejects an already OCCUPIED table with 409 TABLE_OCCUPIED regardless of table or area status.',
     },
   },
 };

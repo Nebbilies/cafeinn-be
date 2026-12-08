@@ -21,6 +21,29 @@ export type SelectedDiningTable = Prisma.DiningTableGetPayload<{
   select: typeof diningTableFields;
 }>;
 
+export const diningTableContextFields = {
+  id: true,
+  areaId: true,
+  code: true,
+  seats: true,
+  status: true,
+  occupancy: true,
+  deletedAt: true,
+  area: {
+    select: {
+      id: true,
+      name: true,
+      kind: true,
+      status: true,
+      deletedAt: true,
+    },
+  },
+} as const;
+
+export type DiningTableContext = Prisma.DiningTableGetPayload<{
+  select: typeof diningTableContextFields;
+}>;
+
 /**
  * Flat directory DTO: the area identity is projected to `areaName` and `areaStatus`
  * scalars. It never contains a nested area object, order summary, coordinate, or layout field.
@@ -83,6 +106,13 @@ export function findDiningTableAreaSnapshot(tx: Transaction, id: number) {
   });
 }
 
+export function findDiningTableContext(tx: Transaction, id: number) {
+  return tx.diningTable.findFirst({
+    where: { id, deletedAt: null },
+    select: diningTableContextFields,
+  });
+}
+
 /** Checks uniqueness across both live and soft-deleted rows. */
 export function findDiningTableByCode(tx: Transaction, code: string) {
   return tx.diningTable.findUnique({
@@ -120,6 +150,14 @@ export function updateDiningTableRecord(
     where: { id },
     data,
     select: diningTableFields,
+  });
+}
+
+export function markDiningTableOccupied(tx: Transaction, id: number) {
+  return tx.diningTable.update({
+    where: { id },
+    data: { occupancy: 'OCCUPIED' },
+    select: { id: true, occupancy: true },
   });
 }
 

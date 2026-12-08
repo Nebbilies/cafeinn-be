@@ -13,6 +13,7 @@ import {
   createDiningTable,
   patchDiningTable,
 } from '../src/modules/tables/dining-tables.schema.ts';
+import * as tablesPublic from '../src/modules/tables/tables.public.ts';
 import { serve } from './support/http-fixture.ts';
 
 const cookie = 'cafeinn_session=' + 'a'.repeat(64);
@@ -133,6 +134,7 @@ test('anonymous dining-table requests require a staff session and are never cach
     ['POST', '/api/v1/tables', { areaId: 1, code: 'A1', seats: 4 }],
     ['PATCH', '/api/v1/tables/1', { seats: 6 }],
     ['DELETE', '/api/v1/tables/1', undefined],
+    ['POST', '/api/v1/tables/1/occupy', undefined],
   ] as const) {
     const response = await fetch(base + path, {
       method,
@@ -207,8 +209,13 @@ test('dining-table list rejects invalid pagination, filter, search, and sort par
 test('dining-table item endpoints reject invalid identifiers before storage access', async (context) => {
   const base = await serve(createApp(), context);
   for (const id of ['0', '-1', '1e0', '1.0', '+1', '01', 'abc', '2147483648']) {
-    for (const method of ['GET', 'PATCH', 'DELETE'] as const) {
-      const response = await fetch(base + '/api/v1/tables/' + id, {
+    for (const [method, suffix] of [
+      ['GET', ''],
+      ['PATCH', ''],
+      ['DELETE', ''],
+      ['POST', '/occupy'],
+    ] as const) {
+      const response = await fetch(base + '/api/v1/tables/' + id + suffix, {
         method,
         headers: {
           cookie,
@@ -216,8 +223,8 @@ test('dining-table item endpoints reject invalid identifiers before storage acce
         },
         body: method === 'PATCH' ? JSON.stringify({ seats: 4 }) : undefined,
       });
-      assert.equal(response.status, 400, `${method} ${id}`);
-      assert.equal((await response.json()).error.code, 'INVALID_INPUT', `${method} ${id}`);
+      assert.equal(response.status, 400, `${method} ${id}${suffix}`);
+      assert.equal((await response.json()).error.code, 'INVALID_INPUT', `${method} ${id}${suffix}`);
     }
   }
 });
@@ -473,6 +480,23 @@ test('OpenAPI documents dining-table paths, schemas, parameters, security, and e
   }
   assert.equal(detail.delete.responses[204].content, undefined);
   assert.equal(document.paths['/api/v1/tables/{id}/restore'], undefined);
+  assert.equal(document.paths['/api/v1/tables/{id}/release'], undefined);
+
+  const occupy = document.paths['/api/v1/tables/{id}/occupy']?.post;
+  assert.ok(occupy);
+  assert.deepEqual(occupy.security, [{ staffCookie: [] }]);
+  assert.equal(occupy.requestBody, undefined);
+  assert.equal(occupy.responses[204]?.content, undefined);
+  for (const status of [204, 400, 401, 403, 404, 409, 422]) {
+    assert.ok(occupy.responses[status], `POST occupy ${status}`);
+  }
+  const occupyIdParameter = occupy.parameters.find(
+    (parameter: { in: string; name: string }) =>
+      parameter.in === 'path' && parameter.name === 'id',
+  );
+  assert.equal(occupyIdParameter.schema.minimum, 1);
+  assert.equal(occupyIdParameter.schema.maximum, 2147483647);
+
   for (const operation of [detail.get, detail.patch, detail.delete]) {
     const pathParameter = operation.parameters.find(
       (parameter: { in: string; name: string }) =>
@@ -493,8 +517,157 @@ test('OpenAPI documents dining-table paths, schemas, parameters, security, and e
     detail.get.responses,
     detail.patch.responses,
     detail.delete.responses,
+    occupy.responses,
   ]);
   for (const forbidden of ['coordinate', 'position', 'layout', 'deletedAt', 'deleted_at']) {
     assert.equal(schemas.includes(forbidden), false, forbidden);
   }
+});
+
+test('tables public order-creation seam locks table context, validates serviceability, occupies idempotently without audit, and exposes no release operation', async () => {
+  assert.deepEqual(Object.keys(tablesPublic).sort(), [
+    'assertTableServiceable',
+    'lockAreas',
+    'lockTableContext',
+    'occupyTable',
+    'requireAcousticArea',
+  ]);
+
+  const operations: string[] = [];
+  let row: {
+    id: number;
+    areaId: number;
+    code: string;
+    seats: number;
+    status: 'ACTIVE' | 'INACTIVE';
+    occupancy: 'VACANT' | 'OCCUPIED';
+    deletedAt: Date | null;
+    area: {
+      id: number;
+      name: string;
+      kind: 'REGULAR' | 'ACOUSTIC';
+      status: 'ACTIVE' | 'INACTIVE';
+      deletedAt: Date | null;
+    };
+  } | null = {
+    id: 12,
+    areaId: 3,
+    code: 'A1',
+    seats: 4,
+    status: 'ACTIVE',
+    occupancy: 'VACANT',
+    deletedAt: null,
+    area: {
+      id: 3,
+      name: 'Main Hall',
+      kind: 'REGULAR',
+      status: 'ACTIVE',
+      deletedAt: null,
+    },
+  };
+  let auditCalls = 0;
+
+  const tx = {
+    $queryRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
+      operations.push(`lock:${strings.join('?')}:${values[0]}`);
+      return [];
+    },
+    diningTable: {
+      findFirst: async () => {
+        operations.push('findFirst');
+        return row && row.deletedAt === null ? row : null;
+      },
+      update: async ({ data }: { data: { occupancy: 'OCCUPIED' } }) => {
+        operations.push(`update:${data.occupancy}`);
+        if (row) row = { ...row, occupancy: data.occupancy };
+        return row;
+      },
+    },
+    auditLog: {
+      create: async () => {
+        auditCalls += 1;
+        return {};
+      },
+    },
+  } as unknown as Transaction;
+
+  const context = await tablesPublic.lockTableContext(tx, 12);
+  assert.equal(context.id, 12);
+  assert.equal(context.area.status, 'ACTIVE');
+  assert.equal(context.area.deletedAt, null);
+  assert.deepEqual(operations, [
+    'lock:SELECT id FROM dining_tables WHERE id = ? FOR UPDATE:12',
+    'findFirst',
+  ]);
+
+  tablesPublic.assertTableServiceable(context);
+
+  await tablesPublic.occupyTable(tx, 12);
+  assert.equal(row?.occupancy, 'OCCUPIED');
+  await tablesPublic.occupyTable(tx, 12);
+  assert.equal(row?.occupancy, 'OCCUPIED');
+  assert.equal(auditCalls, 0);
+
+  assert.throws(
+    () =>
+      tablesPublic.assertTableServiceable({
+        ...context,
+        status: 'INACTIVE',
+      }),
+    (error) =>
+      error instanceof ApiError &&
+      error.status === 422 &&
+      error.code === 'TABLE_UNAVAILABLE',
+  );
+  assert.throws(
+    () =>
+      tablesPublic.assertTableServiceable({
+        ...context,
+        area: { ...context.area, status: 'INACTIVE' },
+      }),
+    (error) =>
+      error instanceof ApiError &&
+      error.status === 422 &&
+      error.code === 'AREA_UNAVAILABLE',
+  );
+  assert.throws(
+    () =>
+      tablesPublic.assertTableServiceable({
+        ...context,
+        area: { ...context.area, deletedAt: new Date('2026-12-01T00:00:00.000Z') },
+      }),
+    (error) =>
+      error instanceof ApiError &&
+      error.status === 422 &&
+      error.code === 'AREA_UNAVAILABLE',
+  );
+  assert.throws(
+    () =>
+      tablesPublic.assertTableServiceable({
+        ...context,
+        deletedAt: new Date('2026-12-01T00:00:00.000Z'),
+      }),
+    (error) =>
+      error instanceof ApiError &&
+      error.status === 404 &&
+      error.code === 'TABLE_NOT_FOUND',
+  );
+
+  row = { ...row!, deletedAt: new Date('2026-12-01T00:00:00.000Z') };
+  await assert.rejects(
+    () => tablesPublic.lockTableContext(tx, 12),
+    (error) =>
+      error instanceof ApiError &&
+      error.status === 404 &&
+      error.code === 'TABLE_NOT_FOUND',
+  );
+
+  row = null;
+  await assert.rejects(
+    () => tablesPublic.lockTableContext(tx, 999),
+    (error) =>
+      error instanceof ApiError &&
+      error.status === 404 &&
+      error.code === 'TABLE_NOT_FOUND',
+  );
 });

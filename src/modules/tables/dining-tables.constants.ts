@@ -15,10 +15,11 @@ export const MAX_TABLE_SEATS = 255;
 export const DINING_TABLE_ENTITY_TYPE = 'dining_tables' as const;
 
 /**
- * Table reads are available to table configuration and sales staff.
- * Mutations remain restricted to `tables.manage`.
+ * Table reads and occupancy actions are available to table configuration and sales staff.
+ * Table configuration mutations (create, update, delete) remain restricted to `tables.manage`.
  */
 export const TABLE_READ_PERMISSIONS = ['tables.manage', 'sales.manage'] as const;
+export const TABLE_OCCUPANCY_PERMISSIONS = TABLE_READ_PERMISSIONS;
 
 export type DiningTableStatus = (typeof TABLE_STATUSES)[number];
 export type TableOccupancyValue = (typeof TABLE_OCCUPANCIES)[number];

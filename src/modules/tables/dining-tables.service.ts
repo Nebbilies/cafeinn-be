@@ -10,6 +10,7 @@ import type {
 } from './dining-tables.schema.ts';
 import {
   DINING_TABLE_ENTITY_TYPE,
+  TABLE_OCCUPANCY_PERMISSIONS,
   TABLE_READ_PERMISSIONS,
   type DiningTableStatus,
   type TableOccupancyValue,
@@ -29,6 +30,11 @@ import {
   type SelectedDiningTable,
 } from './dining-tables.repository.ts';
 import { findArea, lockServiceAreas } from './tables.repository.ts';
+import {
+  assertTableServiceable,
+  lockTableContext,
+  occupyTable,
+} from './tables.public.ts';
 
 class StaleTableAreaSnapshotError extends Error {}
 
@@ -243,6 +249,34 @@ export function deleteDiningTable(token: string, id: number) {
           status: 'INACTIVE',
           deleted_at: deletedAt.toISOString(),
         },
+      },
+    });
+  });
+}
+
+/**
+ * Explicit staff occupy transition: checks missing/deleted (`404 TABLE_NOT_FOUND`),
+ * then already occupied (`409 TABLE_OCCUPIED` regardless of table/area status),
+ * then serviceability (`422 TABLE_UNAVAILABLE` / `422 AREA_UNAVAILABLE`), then
+ * sets `OCCUPIED` and writes a `RECORD_UPDATED` audit with occupancy before/after.
+ */
+export function occupyDiningTable(token: string, id: number) {
+  return transaction(async (tx) => {
+    const actor = await authorizeAnyOf(tx, token, TABLE_OCCUPANCY_PERMISSIONS);
+    const context = await lockTableContext(tx, id);
+    if (context.occupancy === 'OCCUPIED') {
+      throw new ApiError(409, 'TABLE_OCCUPIED');
+    }
+    assertTableServiceable(context);
+    await occupyTable(tx, id);
+    await audit(tx, {
+      employeeId: actor.id,
+      action: 'RECORD_UPDATED',
+      entityType: DINING_TABLE_ENTITY_TYPE,
+      entityKey: { id },
+      details: {
+        before: { occupancy: 'VACANT' },
+        after: { occupancy: 'OCCUPIED' },
       },
     });
   });

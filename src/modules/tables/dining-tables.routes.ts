@@ -11,6 +11,7 @@ import {
   deleteDiningTable,
   diningTableDetail,
   listDiningTables,
+  occupyDiningTable,
   updateDiningTable,
 } from './dining-tables.service.ts';
 
@@ -57,6 +58,14 @@ diningTableRoutes.patch('/:id', async (req, res) => {
 
 diningTableRoutes.delete('/:id', async (req, res) => {
   await deleteDiningTable(
+    requireToken(req),
+    diningTableId.parse(req.params.id),
+  );
+  res.status(204).end();
+});
+
+diningTableRoutes.post('/:id/occupy', async (req, res) => {
+  await occupyDiningTable(
     requireToken(req),
     diningTableId.parse(req.params.id),
   );

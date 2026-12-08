@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createApp } from "../src/app.ts";
+import { ApiError } from "../src/common/api-error.ts";
 import { serve } from "./support/http-fixture.ts";
 import { disconnectDatabase, getPrisma } from "../src/database/prisma.ts";
 import type { Transaction } from "../src/database/transaction.ts";
 import { hashPassword } from "../src/modules/auth/auth-password.ts";
 import { auditDetail } from "../src/modules/audit-logs/audit-logs.presenter.ts";
+import {
+  assertTableServiceable,
+  lockTableContext,
+  occupyTable,
+} from "../src/modules/tables/tables.public.ts";
 import { tablesTestDatabaseUrl } from "./support/tables-test-database.ts";
 
 // Explicit runner only; never executed by the ordinary offline *.test.ts suite.
@@ -2330,6 +2336,508 @@ test("service-area directory reads on isolated MySQL", async (context) => {
         `area:${thirdArea.id}`,
         `table:${moverB.id}`,
       ]);
+    },
+  );
+
+  await context.test(
+    "table occupy enforces permissions, lock order, strict error precedence, audits, and concurrent conflicts",
+    async () => {
+      const activeArea = await json(
+        await mutate("", "POST", { name: "Occupy Active Area", kind: "REGULAR" }),
+        201,
+      );
+      const inactiveArea = await json(
+        await mutate("", "POST", {
+          name: "Occupy Inactive Area",
+          kind: "REGULAR",
+          status: "INACTIVE",
+        }),
+        201,
+      );
+      const deletedArea = await db.serviceArea.create({
+        data: {
+          name: "Occupy Deleted Area",
+          kind: "REGULAR",
+          status: "INACTIVE",
+          deletedAt: new Date("2026-12-01T00:00:00.000Z"),
+        },
+      });
+
+      const salesTarget = await json(
+        await mutateTable("", "POST", {
+          areaId: activeArea.id,
+          code: "T06S1",
+          seats: 4,
+        }),
+        201,
+      );
+      const adminTarget = await json(
+        await mutateTable("", "POST", {
+          areaId: activeArea.id,
+          code: "T06A1",
+          seats: 2,
+        }),
+        201,
+      );
+      const inactiveTable = await json(
+        await mutateTable("", "POST", {
+          areaId: activeArea.id,
+          code: "T06I1",
+          seats: 4,
+          status: "INACTIVE",
+        }),
+        201,
+      );
+      const deletedTable = await json(
+        await mutateTable("", "POST", {
+          areaId: activeArea.id,
+          code: "T06D1",
+          seats: 4,
+        }),
+        201,
+      );
+      assert.equal((await mutateTable(`/${deletedTable.id}`, "DELETE")).status, 204);
+
+      const vacantInInactiveArea = await db.diningTable.create({
+        data: {
+          areaId: inactiveArea.id,
+          code: "T06IA",
+          seats: 4,
+          status: "ACTIVE",
+          occupancy: "VACANT",
+        },
+      });
+      const vacantInDeletedArea = await db.diningTable.create({
+        data: {
+          areaId: deletedArea.id,
+          code: "T06DA",
+          seats: 4,
+          status: "ACTIVE",
+          occupancy: "VACANT",
+        },
+      });
+      const occupiedInactiveTable = await db.diningTable.create({
+        data: {
+          areaId: activeArea.id,
+          code: "T06OI",
+          seats: 4,
+          status: "INACTIVE",
+          occupancy: "OCCUPIED",
+        },
+      });
+      const occupiedInInactiveArea = await db.diningTable.create({
+        data: {
+          areaId: inactiveArea.id,
+          code: "T06OIA",
+          seats: 4,
+          status: "ACTIVE",
+          occupancy: "OCCUPIED",
+        },
+      });
+      const occupiedInDeletedArea = await db.diningTable.create({
+        data: {
+          areaId: deletedArea.id,
+          code: "T06ODA",
+          seats: 4,
+          status: "INACTIVE",
+          occupancy: "OCCUPIED",
+        },
+      });
+
+      // Authorization: EVENT_STAFF without tables.manage or sales.manage is rejected.
+      assert.equal(
+        (
+          await json(
+            await mutateTable(`/${salesTarget.id}/occupy`, "POST", undefined, eventCookie),
+            403,
+          )
+        ).error.code,
+        "FORBIDDEN",
+      );
+
+      // Missing and soft-deleted tables return 404 TABLE_NOT_FOUND.
+      for (const missingId of [2147483647, deletedTable.id]) {
+        assert.equal(
+          (
+            await json(
+              await mutateTable(`/${missingId}/occupy`, "POST", undefined, salesCookie),
+              404,
+            )
+          ).error.code,
+          "TABLE_NOT_FOUND",
+        );
+      }
+
+      // Already OCCUPIED live tables always return 409 TABLE_OCCUPIED regardless of table or area status and write no audit.
+      for (const occupiedId of [
+        occupiedInactiveTable.id,
+        occupiedInInactiveArea.id,
+        occupiedInDeletedArea.id,
+      ]) {
+        const beforeAudits = await db.auditLog.count({
+          where: {
+            entityType: "dining_tables",
+            action: "RECORD_UPDATED",
+            entityKey: { path: "$.id", equals: occupiedId },
+          },
+        });
+        assert.equal(
+          (
+            await json(
+              await mutateTable(`/${occupiedId}/occupy`, "POST", undefined, salesCookie),
+              409,
+            )
+          ).error.code,
+          "TABLE_OCCUPIED",
+        );
+        const afterAudits = await db.auditLog.count({
+          where: {
+            entityType: "dining_tables",
+            action: "RECORD_UPDATED",
+            entityKey: { path: "$.id", equals: occupiedId },
+          },
+        });
+        assert.equal(afterAudits, beforeAudits);
+      }
+
+      // Unserviceable vacant tables return 422 TABLE_UNAVAILABLE or 422 AREA_UNAVAILABLE without changing occupancy or auditing.
+      assert.equal(
+        (
+          await json(
+            await mutateTable(`/${inactiveTable.id}/occupy`, "POST", undefined, salesCookie),
+            422,
+          )
+        ).error.code,
+        "TABLE_UNAVAILABLE",
+      );
+      for (const areaBlockedTable of [vacantInInactiveArea, vacantInDeletedArea]) {
+        assert.equal(
+          (
+            await json(
+              await mutateTable(
+                `/${areaBlockedTable.id}/occupy`,
+                "POST",
+                undefined,
+                salesCookie,
+              ),
+              422,
+            )
+          ).error.code,
+          "AREA_UNAVAILABLE",
+        );
+      }
+
+      // Happy path with sales.manage: locks only employee then dining table, returns 204, updates occupancy, and writes RECORD_UPDATED audit.
+      const occupyLockOrder: string[] = [];
+      let occupyTxCount = 0;
+      await withWrappedTransaction(
+        (work, tx) => {
+          occupyTxCount += 1;
+          const proxiedTx = new Proxy(tx, {
+            get(target, prop, receiver) {
+              if (prop === "$queryRaw") {
+                return (strings: TemplateStringsArray, ...values: unknown[]) => {
+                  const sql = strings.join("?");
+                  if (sql.includes("FROM employees")) {
+                    occupyLockOrder.push(`employee:${values[0]}`);
+                  } else if (sql.includes("FROM service_areas")) {
+                    occupyLockOrder.push(`area:${values[0]}`);
+                  } else if (sql.includes("FROM dining_tables")) {
+                    occupyLockOrder.push(`table:${values[0]}`);
+                  }
+                  return target.$queryRaw(strings, ...values);
+                };
+              }
+              return Reflect.get(target, prop, receiver);
+            },
+          });
+          return work(proxiedTx);
+        },
+        async () => {
+          const response = await mutateTable(
+            `/${salesTarget.id}/occupy`,
+            "POST",
+            undefined,
+            salesCookie,
+          );
+          assert.equal(response.status, 204);
+          assert.equal(await response.text(), "");
+        },
+      );
+      assert.equal(occupyTxCount, 1);
+      assert.deepEqual(occupyLockOrder, [
+        `employee:${sales.id}`,
+        `table:${salesTarget.id}`,
+      ]);
+
+      const salesDetail = await json(
+        await tableRequest(`/${salesTarget.id}`, salesCookie),
+        200,
+      );
+      assert.equal(salesDetail.occupancy, "OCCUPIED");
+
+      const salesAudit = await db.auditLog.findFirstOrThrow({
+        where: {
+          entityType: "dining_tables",
+          action: "RECORD_UPDATED",
+          entityKey: { path: "$.id", equals: salesTarget.id },
+        },
+        include: { employee: { select: { id: true, fullName: true } } },
+      });
+      assert.equal(salesAudit.employeeId, sales.id);
+      assert.deepEqual(salesAudit.details, {
+        before: { occupancy: "VACANT" },
+        after: { occupancy: "OCCUPIED" },
+      });
+      assert.deepEqual(auditDetail(salesAudit).details, salesAudit.details);
+
+      // Duplicate occupy on now-OCCUPIED table returns 409 TABLE_OCCUPIED and writes no additional audit.
+      assert.equal(
+        (
+          await json(
+            await mutateTable(`/${salesTarget.id}/occupy`, "POST", undefined, adminCookie),
+            409,
+          )
+        ).error.code,
+        "TABLE_OCCUPIED",
+      );
+      assert.equal(
+        await db.auditLog.count({
+          where: {
+            entityType: "dining_tables",
+            action: "RECORD_UPDATED",
+            entityKey: { path: "$.id", equals: salesTarget.id },
+          },
+        }),
+        1,
+      );
+
+      // Happy path with tables.manage (ADMIN).
+      const adminOccupy = await mutateTable(
+        `/${adminTarget.id}/occupy`,
+        "POST",
+        undefined,
+        adminCookie,
+      );
+      assert.equal(adminOccupy.status, 204);
+      const adminAudit = await db.auditLog.findFirstOrThrow({
+        where: {
+          entityType: "dining_tables",
+          action: "RECORD_UPDATED",
+          entityKey: { path: "$.id", equals: adminTarget.id },
+        },
+      });
+      assert.equal(adminAudit.employeeId, admin.id);
+
+      // Concurrent occupy attempts produce one 204 and one 409 TABLE_OCCUPIED, with only one occupancy audit.
+      const raceTable = await json(
+        await mutateTable("", "POST", {
+          areaId: activeArea.id,
+          code: "T06RC1",
+          seats: 4,
+        }),
+        201,
+      );
+      const [occupyA, occupyB] = await Promise.all([
+        mutateTable(`/${raceTable.id}/occupy`, "POST", undefined, salesCookie),
+        mutateTable(`/${raceTable.id}/occupy`, "POST", undefined, adminCookie),
+      ]);
+      const pair = [occupyA, occupyB].sort((a, b) => a.status - b.status);
+      assert.equal(pair[0].status, 204);
+      assert.equal(pair[1].status, 409);
+      assert.equal((await pair[1].json()).error.code, "TABLE_OCCUPIED");
+      assert.equal(
+        (
+          await db.diningTable.findUniqueOrThrow({
+            where: { id: raceTable.id },
+          })
+        ).occupancy,
+        "OCCUPIED",
+      );
+      assert.equal(
+        await db.auditLog.count({
+          where: {
+            entityType: "dining_tables",
+            action: "RECORD_UPDATED",
+            entityKey: { path: "$.id", equals: raceTable.id },
+          },
+        }),
+        1,
+      );
+
+      // Concurrent occupy vs table deactivation serialize on the table lock.
+      const patchRaceTable = await json(
+        await mutateTable("", "POST", {
+          areaId: activeArea.id,
+          code: "T06RC2",
+          seats: 4,
+        }),
+        201,
+      );
+      const [concurrentOccupy, concurrentDeactivate] = await Promise.all([
+        mutateTable(`/${patchRaceTable.id}/occupy`, "POST", undefined, salesCookie),
+        mutateTable(
+          `/${patchRaceTable.id}`,
+          "PATCH",
+          { status: "INACTIVE" },
+          adminCookie,
+        ),
+      ]);
+      assert.ok(
+        (concurrentOccupy.status === 204 &&
+          concurrentDeactivate.status === 409 &&
+          (await concurrentDeactivate.json()).error.code === "TABLE_OCCUPIED") ||
+          (concurrentDeactivate.status === 200 &&
+            concurrentOccupy.status === 422 &&
+            (await concurrentOccupy.json()).error.code === "TABLE_UNAVAILABLE"),
+        `Unexpected occupy/patch pair: ${concurrentOccupy.status}, ${concurrentDeactivate.status}`,
+      );
+    },
+  );
+
+  await context.test(
+    "tables public order-creation seam locks, validates serviceability, and occupies idempotently without writing occupancy audits on MySQL",
+    async () => {
+      const seamArea = await json(
+        await mutate("", "POST", { name: "Seam Active Area", kind: "REGULAR" }),
+        201,
+      );
+      const seamTable = await json(
+        await mutateTable("", "POST", {
+          areaId: seamArea.id,
+          code: "T06SM1",
+          seats: 4,
+        }),
+        201,
+      );
+      const seamInactiveTable = await json(
+        await mutateTable("", "POST", {
+          areaId: seamArea.id,
+          code: "T06SM2",
+          seats: 4,
+          status: "INACTIVE",
+        }),
+        201,
+      );
+      const seamDeletedTable = await json(
+        await mutateTable("", "POST", {
+          areaId: seamArea.id,
+          code: "T06SM3",
+          seats: 4,
+        }),
+        201,
+      );
+      assert.equal((await mutateTable(`/${seamDeletedTable.id}`, "DELETE")).status, 204);
+
+      const seamInactiveArea = await json(
+        await mutate("", "POST", {
+          name: "Seam Inactive Area",
+          kind: "REGULAR",
+          status: "INACTIVE",
+        }),
+        201,
+      );
+      const tableInInactiveSeamArea = await db.diningTable.create({
+        data: {
+          areaId: seamInactiveArea.id,
+          code: "T06SM4",
+          seats: 4,
+          status: "ACTIVE",
+          occupancy: "VACANT",
+        },
+      });
+
+      const auditsBefore = await db.auditLog.count({
+        where: {
+          entityType: "dining_tables",
+          entityKey: { path: "$.id", equals: seamTable.id },
+        },
+      });
+
+      // First order-creation call transitions VACANT -> OCCUPIED with no occupancy audit.
+      await db.$transaction(
+        async (tx) => {
+          const locked = await lockTableContext(tx, seamTable.id);
+          assert.equal(locked.id, seamTable.id);
+          assert.equal(locked.area.status, "ACTIVE");
+          assert.equal(locked.area.deletedAt, null);
+          assertTableServiceable(locked);
+          await occupyTable(tx, seamTable.id);
+        },
+        { isolationLevel: "ReadCommitted", timeout: 15000 },
+      );
+
+      assert.equal(
+        (
+          await db.diningTable.findUniqueOrThrow({
+            where: { id: seamTable.id },
+          })
+        ).occupancy,
+        "OCCUPIED",
+      );
+
+      // Repeated order-creation seam call on already OCCUPIED table is idempotent and writes no occupancy audit.
+      await db.$transaction(
+        async (tx) => {
+          const locked = await lockTableContext(tx, seamTable.id);
+          assertTableServiceable(locked);
+          await occupyTable(tx, seamTable.id);
+        },
+        { isolationLevel: "ReadCommitted", timeout: 15000 },
+      );
+
+      assert.equal(
+        await db.auditLog.count({
+          where: {
+            entityType: "dining_tables",
+            entityKey: { path: "$.id", equals: seamTable.id },
+          },
+        }),
+        auditsBefore,
+      );
+
+      // Missing and soft-deleted tables fail lockTableContext with 404 TABLE_NOT_FOUND.
+      for (const badId of [2147483647, seamDeletedTable.id]) {
+        await db.$transaction(
+          async (tx) => {
+            await assert.rejects(
+              () => lockTableContext(tx, badId),
+              (error) =>
+                error instanceof ApiError &&
+                error.status === 404 &&
+                error.code === "TABLE_NOT_FOUND",
+            );
+          },
+          { isolationLevel: "ReadCommitted", timeout: 15000 },
+        );
+      }
+
+      // Unserviceable table/area fail assertTableServiceable with 422.
+      await db.$transaction(
+        async (tx) => {
+          const inactiveCtx = await lockTableContext(tx, seamInactiveTable.id);
+          assert.throws(
+            () => assertTableServiceable(inactiveCtx),
+            (error) =>
+              error instanceof ApiError &&
+              error.status === 422 &&
+              error.code === "TABLE_UNAVAILABLE",
+          );
+
+          const inactiveAreaCtx = await lockTableContext(
+            tx,
+            tableInInactiveSeamArea.id,
+          );
+          assert.throws(
+            () => assertTableServiceable(inactiveAreaCtx),
+            (error) =>
+              error instanceof ApiError &&
+              error.status === 422 &&
+              error.code === "AREA_UNAVAILABLE",
+          );
+        },
+        { isolationLevel: "ReadCommitted", timeout: 15000 },
+      );
     },
   );
 });
