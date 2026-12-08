@@ -145,6 +145,84 @@ test('service-area audit details preserve approved fields and soft-delete timest
   );
 });
 
+test('dining-table audit details preserve approved fields and soft-delete timestamps', () => {
+  const baseRow = {
+    id: 502n,
+    createdAt: new Date('2026-12-06T12:00:00Z'),
+    employee: { id: 2, fullName: 'Admin' },
+    entityType: 'dining_tables',
+    entityKey: { id: 14 },
+  };
+  assert.deepEqual(
+    auditDetail({
+      ...baseRow,
+      action: 'RECORD_CREATED',
+      details: {
+        after: { areaId: 3, code: 'A1', seats: 4, status: 'ACTIVE', occupancy: 'VACANT' },
+        token: 'hidden',
+      },
+    }).details,
+    { after: { areaId: 3, code: 'A1', seats: 4, status: 'ACTIVE', occupancy: 'VACANT' } },
+  );
+  assert.deepEqual(
+    auditDetail({
+      ...baseRow,
+      action: 'RECORD_UPDATED',
+      details: {
+        before: { areaId: 3, code: 'A1', seats: 4, status: 'ACTIVE', occupancy: 'VACANT' },
+        after: { areaId: 5, code: 'B2', seats: 6, status: 'INACTIVE', occupancy: 'VACANT' },
+      },
+    }).details,
+    {
+      before: { areaId: 3, code: 'A1', seats: 4, status: 'ACTIVE', occupancy: 'VACANT' },
+      after: { areaId: 5, code: 'B2', seats: 6, status: 'INACTIVE', occupancy: 'VACANT' },
+    },
+  );
+  assert.deepEqual(
+    auditDetail({
+      ...baseRow,
+      action: 'RECORD_SOFT_DELETED',
+      details: {
+        before: {
+          areaId: 5,
+          code: 'B2',
+          seats: 6,
+          status: 'ACTIVE',
+          occupancy: 'VACANT',
+          deleted_at: null,
+        },
+        after: {
+          areaId: 5,
+          code: 'B2',
+          seats: 6,
+          status: 'INACTIVE',
+          occupancy: 'VACANT',
+          deleted_at: '2026-12-06T12:30:00.000Z',
+        },
+        secret: 'hidden',
+      },
+    }).details,
+    {
+      before: {
+        areaId: 5,
+        code: 'B2',
+        seats: 6,
+        status: 'ACTIVE',
+        occupancy: 'VACANT',
+        deleted_at: null,
+      },
+      after: {
+        areaId: 5,
+        code: 'B2',
+        seats: 6,
+        status: 'INACTIVE',
+        occupancy: 'VACANT',
+        deleted_at: '2026-12-06T12:30:00.000Z',
+      },
+    },
+  );
+});
+
 test('audit reads and exports honor the same filters and export writes only its own event', async (context) => {
   const client = getPrisma('mysql://user:password@localhost:3306/unused');
   context.after(disconnectDatabase);

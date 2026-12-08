@@ -16,7 +16,11 @@ import {
   TABLE_OCCUPANCIES,
   TABLE_STATUSES,
 } from '../modules/tables/dining-tables.constants.ts';
-import { diningTableListParameters } from '../modules/tables/dining-tables.schema.ts';
+import {
+  createDiningTable,
+  diningTableListParameters,
+  patchDiningTable,
+} from '../modules/tables/dining-tables.schema.ts';
 
 const areaOutput = z.object({
   id: z.int(),
@@ -76,28 +80,42 @@ function content(schema: z.ZodType, io: 'input' | 'output' = 'output') {
   };
 }
 
-function areaOperation(
+type OperationOptions = {
+  input?: z.ZodType;
+  output?: z.ZodType;
+  status?: number;
+  id?: boolean;
+  errors?: number[];
+};
+
+const areaErrorDescriptions: Record<number, string> = {
+  400: 'Invalid input or query parameters.',
+  401: 'Authentication session required or expired.',
+  403: `Origin rejected or missing ${TABLES_MANAGE_PERMISSION} permission.`,
+  404: 'Service area not found.',
+  409: 'Duplicate area name, active dependency conflict, or program reference conflict.',
+};
+
+const tableErrorDescriptions: Record<number, string> = {
+  400: 'Invalid input or query parameters.',
+  401: 'Authentication session required or expired.',
+  403: `Origin rejected or missing ${TABLES_MANAGE_PERMISSION} permission.`,
+  404: 'Dining table not found.',
+  409: 'Duplicate table code, table is occupied, or table has an open order.',
+  422: 'Target service area is deleted or inactive.',
+};
+
+function tablesOperation(
   summary: string,
-  options: {
-    input?: z.ZodType;
-    output?: z.ZodType;
-    status?: number;
-    id?: boolean;
-    errors?: number[];
-  },
+  descriptions: Record<number, string>,
+  maxId: number,
+  options: OperationOptions,
 ) {
   const responses: Record<number, unknown> = {
     [options.status ?? 200]: {
       description: summary,
       ...(options.output && { content: content(options.output, 'output') }),
     },
-  };
-  const descriptions: Record<number, string> = {
-    400: 'Invalid input or query parameters.',
-    401: 'Authentication session required or expired.',
-    403: `Origin rejected or missing ${TABLES_MANAGE_PERMISSION} permission.`,
-    404: 'Service area not found.',
-    409: 'Duplicate area name, active dependency conflict, or program reference conflict.',
   };
   for (const code of options.errors ?? []) {
     responses[code] = { description: descriptions[code], content: content(error) };
@@ -113,7 +131,7 @@ function areaOperation(
           in: 'path',
           name: 'id',
           required: true,
-          schema: { type: 'integer', minimum: 1, maximum: MAX_AREA_ID },
+          schema: { type: 'integer', minimum: 1, maximum: maxId },
         },
       ],
     }),
@@ -121,6 +139,14 @@ function areaOperation(
       requestBody: { required: true, content: content(options.input, 'input') },
     }),
   };
+}
+
+function areaOperation(summary: string, options: OperationOptions) {
+  return tablesOperation(summary, areaErrorDescriptions, MAX_AREA_ID, options);
+}
+
+function tableMutationOperation(summary: string, options: OperationOptions) {
+  return tablesOperation(summary, tableErrorDescriptions, MAX_TABLE_ID, options);
 }
 
 function readOperation(
@@ -231,6 +257,16 @@ export const tablePaths = {
         schema: z.toJSONSchema(schema, { target: 'openapi-3.0' }),
       })),
     },
+    post: {
+      ...tableMutationOperation(`Create a dining table (${TABLES_MANAGE_PERMISSION})`, {
+        input: createDiningTable,
+        output: diningTableOutput,
+        status: 201,
+        errors: [400, 401, 403, 409, 422],
+      }),
+      description:
+        'Creates a dining table in a non-deleted ACTIVE service area with a globally unique uppercase code, integer seat count (1-255), status (defaults to ACTIVE), and VACANT occupancy.',
+    },
   },
   '/api/v1/tables/{id}': {
     get: {
@@ -248,6 +284,25 @@ export const tablePaths = {
           schema: { type: 'integer', minimum: 1, maximum: MAX_TABLE_ID },
         },
       ],
+    },
+    patch: {
+      ...tableMutationOperation(`Update a dining table (${TABLES_MANAGE_PERMISSION})`, {
+        id: true,
+        input: patchDiningTable.meta({ minProperties: 1 }),
+        output: diningTableOutput,
+        errors: [400, 401, 403, 404, 409, 422],
+      }),
+      description:
+        'Updates a VACANT dining table with no OPEN order. Moving or activating a table requires a non-deleted ACTIVE target area.',
+    },
+    delete: {
+      ...tableMutationOperation(`Soft-delete a dining table (${TABLES_MANAGE_PERMISSION})`, {
+        id: true,
+        status: 204,
+        errors: [400, 401, 403, 404, 409],
+      }),
+      description:
+        'Marks a VACANT dining table with no OPEN order INACTIVE and soft-deleted, hiding it from normal operations while preserving its reserved code and historical orders. Provides no restore endpoint.',
     },
   },
 };

@@ -4,6 +4,12 @@ import { paginationQuery } from '../../common/pagination.ts';
 import { instant } from '../../common/schemas/instant.schema.ts';
 import { positiveIntId } from '../../common/schemas/positive-int-id.schema.ts';
 import { AuditAction } from '../../generated/prisma/enums.ts';
+import {
+  MAX_TABLE_CODE_LENGTH,
+  MAX_TABLE_SEATS,
+  MIN_TABLE_SEATS,
+  TABLE_OCCUPANCIES,
+} from '../tables/dining-tables.constants.ts';
 import { AREA_KINDS } from '../tables/service-areas.constants.ts';
 import { AUDIT_SORT_ORDERS, DEFAULT_AUDIT_SORT } from './constants/audit-logs.constants.ts';
 
@@ -93,12 +99,21 @@ const serviceAreaFields = {
   kind: z.enum(AREA_KINDS).optional(),
   deleted_at: instant.nullable().optional(),
 };
+const diningTableFields = {
+  areaId: relatedId.optional(),
+  code: z.string().max(MAX_TABLE_CODE_LENGTH).optional(),
+  seats: z.int().min(MIN_TABLE_SEATS).max(MAX_TABLE_SEATS).optional(),
+  occupancy: z.enum(TABLE_OCCUPANCIES).optional(),
+  deleted_at: instant.nullable().optional(),
+};
 const programState = auditState.extend(programFields);
 const artistState = auditState.extend(artistFields);
 const serviceAreaState = auditState.extend(serviceAreaFields);
+const diningTableState = auditState.extend(diningTableFields);
 export const auditProgramDetails = auditSafeDetails.extend({ before: programState.optional(), after: programState.optional() });
 export const auditArtistDetails = auditSafeDetails.extend({ before: artistState.optional(), after: artistState.optional() });
 export const auditServiceAreaDetails = auditSafeDetails.extend({ before: serviceAreaState.optional(), after: serviceAreaState.optional() });
+export const auditDiningTableDetails = auditSafeDetails.extend({ before: diningTableState.optional(), after: diningTableState.optional() });
 
 const cashierFields = {
   openingCashAdjustment: z.int().optional(),
@@ -127,6 +142,7 @@ const detailState = auditState.extend({
   ...programFields,
   ...artistFields,
   ...serviceAreaFields,
+  ...diningTableFields,
   kind: z.enum(['SPECIAL', 'RECURRING', 'SOLO', 'BAND', ...AREA_KINDS]).optional(),
 });
 export const auditDetailOutput = auditOutput.extend({

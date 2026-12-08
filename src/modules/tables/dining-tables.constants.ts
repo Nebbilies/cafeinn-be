@@ -10,6 +10,9 @@ export const TABLE_SORTS = [
 export const DEFAULT_TABLE_SORT = 'id.asc';
 export const MAX_TABLE_ID = 2_147_483_647;
 export const MAX_TABLE_CODE_LENGTH = 10;
+export const MIN_TABLE_SEATS = 1;
+export const MAX_TABLE_SEATS = 255;
+export const DINING_TABLE_ENTITY_TYPE = 'dining_tables' as const;
 
 /**
  * Table reads are available to table configuration and sales staff.

@@ -9,6 +9,10 @@ import {
   diningTableDto,
   diningTableOrderBy,
 } from '../src/modules/tables/dining-tables.repository.ts';
+import {
+  createDiningTable,
+  patchDiningTable,
+} from '../src/modules/tables/dining-tables.schema.ts';
 import { serve } from './support/http-fixture.ts';
 
 const cookie = 'cafeinn_session=' + 'a'.repeat(64);
@@ -121,28 +125,48 @@ test('authorizeAnyOf denies an empty permission list by default', async () => {
   assert.deepEqual(refreshes, []);
 });
 
-test('anonymous dining-table reads require a staff session and are never cached', async (context) => {
+test('anonymous dining-table requests require a staff session and are never cached', async (context) => {
   const base = await serve(createApp(), context);
-  for (const path of ['/api/v1/tables', '/api/v1/tables/1']) {
-    const response = await fetch(base + path);
-    assert.equal(response.status, 401, path);
-    assert.equal((await response.json()).error.code, 'SESSION_REQUIRED', path);
-    assert.equal(response.headers.get('cache-control'), 'private, no-store', path);
+  for (const [method, path, body] of [
+    ['GET', '/api/v1/tables', undefined],
+    ['GET', '/api/v1/tables/1', undefined],
+    ['POST', '/api/v1/tables', { areaId: 1, code: 'A1', seats: 4 }],
+    ['PATCH', '/api/v1/tables/1', { seats: 6 }],
+    ['DELETE', '/api/v1/tables/1', undefined],
+  ] as const) {
+    const response = await fetch(base + path, {
+      method,
+      headers: body ? { 'content-type': 'application/json' } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    assert.equal(response.status, 401, `${method} ${path}`);
+    assert.equal((await response.json()).error.code, 'SESSION_REQUIRED', `${method} ${path}`);
+    assert.equal(response.headers.get('cache-control'), 'private, no-store', `${method} ${path}`);
   }
 });
 
 test('foreign-origin dining-table requests are rejected before authentication', async (context) => {
   const base = await serve(createApp(), context);
-  for (const headers of [
+  const headerCases: Record<string, string>[] = [
     { Origin: 'https://outside.example' },
     { 'Sec-Fetch-Site': 'cross-site' },
-  ] as Record<string, string>[]) {
-    const response = await fetch(base + '/api/v1/tables/1/occupy', {
-      method: 'POST',
-      headers,
-    });
-    assert.equal(response.status, 403);
-    assert.equal((await response.json()).error.code, 'ORIGIN_REJECTED');
+    { Origin: 'https://outside.example', 'content-type': 'application/json' },
+  ];
+  for (const [method, path] of [
+    ['POST', '/api/v1/tables'],
+    ['PATCH', '/api/v1/tables/1'],
+    ['DELETE', '/api/v1/tables/1'],
+    ['POST', '/api/v1/tables/1/occupy'],
+  ] as const) {
+    for (const headers of headerCases) {
+      const response = await fetch(base + path, {
+        method,
+        headers,
+        body: headers['content-type'] ? JSON.stringify({}) : undefined,
+      });
+      assert.equal(response.status, 403, `${method} ${path}`);
+      assert.equal((await response.json()).error.code, 'ORIGIN_REJECTED', `${method} ${path}`);
+    }
   }
 });
 
@@ -180,15 +204,107 @@ test('dining-table list rejects invalid pagination, filter, search, and sort par
   }
 });
 
-test('dining-table detail rejects invalid identifiers before storage access', async (context) => {
+test('dining-table item endpoints reject invalid identifiers before storage access', async (context) => {
   const base = await serve(createApp(), context);
   for (const id of ['0', '-1', '1e0', '1.0', '+1', '01', 'abc', '2147483648']) {
-    const response = await fetch(base + '/api/v1/tables/' + id, {
-      headers: { cookie },
-    });
-    assert.equal(response.status, 400, id);
-    assert.equal((await response.json()).error.code, 'INVALID_INPUT', id);
+    for (const method of ['GET', 'PATCH', 'DELETE'] as const) {
+      const response = await fetch(base + '/api/v1/tables/' + id, {
+        method,
+        headers: {
+          cookie,
+          ...(method === 'PATCH' ? { 'content-type': 'application/json' } : {}),
+        },
+        body: method === 'PATCH' ? JSON.stringify({ seats: 4 }) : undefined,
+      });
+      assert.equal(response.status, 400, `${method} ${id}`);
+      assert.equal((await response.json()).error.code, 'INVALID_INPUT', `${method} ${id}`);
+    }
   }
+});
+
+test('dining-table creation rejects invalid, occupancy-bearing, and unknown fields before storage access', async (context) => {
+  const base = await serve(createApp(), context);
+  for (const body of [
+    undefined,
+    {},
+    { code: 'A1', seats: 4 },
+    { areaId: 1, seats: 4 },
+    { areaId: 1, code: 'A1' },
+    { areaId: 0, code: 'A1', seats: 4 },
+    { areaId: -1, code: 'A1', seats: 4 },
+    { areaId: 1.5, code: 'A1', seats: 4 },
+    { areaId: '1', code: 'A1', seats: 4 },
+    { areaId: 2147483648, code: 'A1', seats: 4 },
+    { areaId: 1, code: '   ', seats: 4 },
+    { areaId: 1, code: 'A'.repeat(11), seats: 4 },
+    { areaId: 1, code: 'A1', seats: 0 },
+    { areaId: 1, code: 'A1', seats: -2 },
+    { areaId: 1, code: 'A1', seats: 256 },
+    { areaId: 1, code: 'A1', seats: 2.5 },
+    { areaId: 1, code: 'A1', seats: '4' },
+    { areaId: 1, code: 'A1', seats: 4, status: 'DELETED' },
+    { areaId: 1, code: 'A1', seats: 4, status: null },
+    { areaId: 1, code: 'A1', seats: 4, occupancy: 'VACANT' },
+    { areaId: 1, code: 'A1', seats: 4, occupancy: 'OCCUPIED' },
+    { areaId: 1, code: 'A1', seats: 4, extra: true },
+  ]) {
+    const response = await fetch(base + '/api/v1/tables', {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    assert.equal(response.status, 400, JSON.stringify(body));
+    assert.equal((await response.json()).error.code, 'INVALID_INPUT', JSON.stringify(body));
+  }
+});
+
+test('dining-table update rejects empty, invalid, occupancy-bearing, and unknown fields before storage access', async (context) => {
+  const base = await serve(createApp(), context);
+  for (const body of [
+    undefined,
+    {},
+    { areaId: 0 },
+    { areaId: 1.5 },
+    { areaId: '1' },
+    { areaId: 2147483648 },
+    { code: '   ' },
+    { code: 'A'.repeat(11) },
+    { seats: 0 },
+    { seats: 256 },
+    { seats: 2.5 },
+    { seats: '4' },
+    { status: 'DELETED' },
+    { status: null },
+    { occupancy: 'VACANT' },
+    { occupancy: 'OCCUPIED' },
+    { seats: 4, extra: true },
+  ]) {
+    const response = await fetch(base + '/api/v1/tables/1', {
+      method: 'PATCH',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    assert.equal(response.status, 400, JSON.stringify(body));
+    assert.equal((await response.json()).error.code, 'INVALID_INPUT', JSON.stringify(body));
+  }
+});
+
+test('dining-table input schemas trim and uppercase codes and default create status without injecting patch defaults', () => {
+  assert.deepEqual(
+    createDiningTable.parse({ areaId: 2, code: '  a1-b  ', seats: 1 }),
+    { areaId: 2, code: 'A1-B', seats: 1, status: 'ACTIVE' },
+  );
+  assert.deepEqual(
+    createDiningTable.parse({
+      areaId: 2,
+      code: '  ' + 'z'.repeat(10) + '  ',
+      seats: 255,
+      status: 'INACTIVE',
+    }),
+    { areaId: 2, code: 'Z'.repeat(10), seats: 255, status: 'INACTIVE' },
+  );
+  assert.deepEqual(patchDiningTable.parse({ code: '  b2  ' }), { code: 'B2' });
+  assert.equal('status' in patchDiningTable.parse({ seats: 4 }), false);
 });
 
 test('dining-table filters, escaped search, DTO mapping, and allowlisted sorts follow the directory contract', () => {
@@ -254,14 +370,27 @@ test('dining-table filters, escaped search, DTO mapping, and allowlisted sorts f
   assert.deepEqual(diningTableOrderBy('seats.desc'), [{ seats: 'desc' }, { id: 'asc' }]);
 });
 
-test('OpenAPI documents both dining-table read paths, schemas, parameters, security, and errors', async (context) => {
+test('OpenAPI documents dining-table paths, schemas, parameters, security, and errors', async (context) => {
   const base = await serve(createApp(), context);
   const document = await (await fetch(base + '/api-docs.json')).json();
 
   const collection = document.paths['/api/v1/tables'];
   assert.ok(collection?.get);
-  assert.equal(collection.post, undefined);
+  assert.ok(collection?.post);
   assert.deepEqual(collection.get.security, [{ staffCookie: [] }]);
+  assert.deepEqual(collection.post.security, [{ staffCookie: [] }]);
+  const createRequest = collection.post.requestBody.content['application/json'].schema;
+  assert.deepEqual(createRequest.required.sort(), ['areaId', 'code', 'seats']);
+  assert.equal(createRequest.properties.status.default, 'ACTIVE');
+  assert.equal(createRequest.properties.seats.minimum, 1);
+  assert.equal(createRequest.properties.seats.maximum, 255);
+  assert.equal(createRequest.properties.code.minLength, 1);
+  assert.equal(createRequest.properties.code.maxLength, 10);
+  assert.equal(createRequest.properties.occupancy, undefined);
+  assert.equal(createRequest.additionalProperties, false);
+  for (const status of [201, 400, 401, 403, 409, 422]) {
+    assert.ok(collection.post.responses[status], `POST ${status}`);
+  }
   const parameters = Object.fromEntries(
     collection.get.parameters.map((parameter: { name: string; schema: object }) => [
       parameter.name,
@@ -327,20 +456,43 @@ test('OpenAPI documents both dining-table read paths, schemas, parameters, secur
 
   const detail = document.paths['/api/v1/tables/{id}'];
   assert.ok(detail?.get);
+  assert.ok(detail?.patch);
+  assert.ok(detail?.delete);
   assert.deepEqual(detail.get.security, [{ staffCookie: [] }]);
-  const pathParameter = detail.get.parameters.find(
-    (parameter: { in: string; name: string }) =>
-      parameter.in === 'path' && parameter.name === 'id',
-  );
-  assert.equal(pathParameter.schema.minimum, 1);
-  assert.equal(pathParameter.schema.maximum, 2147483647);
+  assert.deepEqual(detail.patch.security, [{ staffCookie: [] }]);
+  assert.deepEqual(detail.delete.security, [{ staffCookie: [] }]);
+  const patchSchema = detail.patch.requestBody.content['application/json'].schema;
+  assert.equal(patchSchema.minProperties, 1);
+  assert.equal(patchSchema.additionalProperties, false);
+  assert.equal(patchSchema.properties.occupancy, undefined);
+  for (const status of [200, 400, 401, 403, 404, 409, 422]) {
+    assert.ok(detail.patch.responses[status], `PATCH ${status}`);
+  }
+  for (const status of [204, 400, 401, 403, 404, 409]) {
+    assert.ok(detail.delete.responses[status], `DELETE ${status}`);
+  }
+  assert.equal(detail.delete.responses[204].content, undefined);
+  assert.equal(document.paths['/api/v1/tables/{id}/restore'], undefined);
+  for (const operation of [detail.get, detail.patch, detail.delete]) {
+    const pathParameter = operation.parameters.find(
+      (parameter: { in: string; name: string }) =>
+        parameter.in === 'path' && parameter.name === 'id',
+    );
+    assert.equal(pathParameter.schema.minimum, 1);
+    assert.equal(pathParameter.schema.maximum, 2147483647);
+  }
   for (const status of [400, 401, 403, 404]) {
     assert.ok(detail.get.responses[status], String(status));
   }
 
   const schemas = JSON.stringify([
+    createRequest,
+    patchSchema,
     item.properties,
+    collection.post.responses,
     detail.get.responses,
+    detail.patch.responses,
+    detail.delete.responses,
   ]);
   for (const forbidden of ['coordinate', 'position', 'layout', 'deletedAt', 'deleted_at']) {
     assert.equal(schemas.includes(forbidden), false, forbidden);

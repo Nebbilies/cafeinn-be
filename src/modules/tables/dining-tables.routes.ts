@@ -1,7 +1,18 @@
 import { Router } from 'express';
 import { requireToken } from '../auth/auth-cookie.ts';
-import { diningTableId, listDiningTablesQuery } from './dining-tables.schema.ts';
-import { diningTableDetail, listDiningTables } from './dining-tables.service.ts';
+import {
+  createDiningTable,
+  diningTableId,
+  listDiningTablesQuery,
+  patchDiningTable,
+} from './dining-tables.schema.ts';
+import {
+  createDiningTable as createDiningTableRecord,
+  deleteDiningTable,
+  diningTableDetail,
+  listDiningTables,
+  updateDiningTable,
+} from './dining-tables.service.ts';
 
 export const diningTableRoutes = Router();
 
@@ -14,6 +25,17 @@ diningTableRoutes.get('/', async (req, res) => {
   );
 });
 
+diningTableRoutes.post('/', async (req, res) => {
+  res
+    .status(201)
+    .json(
+      await createDiningTableRecord(
+        requireToken(req),
+        createDiningTable.parse(req.body),
+      ),
+    );
+});
+
 diningTableRoutes.get('/:id', async (req, res) => {
   res.json(
     await diningTableDetail(
@@ -21,4 +43,22 @@ diningTableRoutes.get('/:id', async (req, res) => {
       diningTableId.parse(req.params.id),
     ),
   );
+});
+
+diningTableRoutes.patch('/:id', async (req, res) => {
+  res.json(
+    await updateDiningTable(
+      requireToken(req),
+      diningTableId.parse(req.params.id),
+      patchDiningTable.parse(req.body),
+    ),
+  );
+});
+
+diningTableRoutes.delete('/:id', async (req, res) => {
+  await deleteDiningTable(
+    requireToken(req),
+    diningTableId.parse(req.params.id),
+  );
+  res.status(204).end();
 });

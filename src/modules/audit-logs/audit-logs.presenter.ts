@@ -2,9 +2,9 @@ import { z } from 'zod';
 import type { Prisma } from '../../generated/prisma/client.ts';
 import type { AuditRow } from './audit-logs.repository.ts';
 import {
-  auditArtistDetails, auditCashierDetails, auditCheckInDetails, auditEntityId, auditFailureDetails,
-  auditOutput, auditProgramDetails, auditRoomExtendedDetails, auditRoomMovedDetails, auditSafeDetails,
-  auditServiceAreaDetails,
+  auditArtistDetails, auditCashierDetails, auditCheckInDetails, auditDiningTableDetails,
+  auditEntityId, auditFailureDetails, auditOutput, auditProgramDetails,
+  auditRoomExtendedDetails, auditRoomMovedDetails, auditSafeDetails, auditServiceAreaDetails,
 } from './audit-logs.schema.ts';
 
 const referenceId = z.union([z.int().positive(), auditEntityId]);
@@ -45,6 +45,7 @@ function detailSchema({ action, entityType }: AuditRow) {
     if (entityType === 'programs') return auditProgramDetails;
     if (entityType === 'artist') return auditArtistDetails;
     if (entityType === 'service_areas') return auditServiceAreaDetails;
+    if (entityType === 'dining_tables') return auditDiningTableDetails;
   }
   return auditSafeDetails;
 }

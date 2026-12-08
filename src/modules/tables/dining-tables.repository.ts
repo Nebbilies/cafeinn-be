@@ -76,6 +76,64 @@ export function findDiningTable(tx: Transaction, id: number) {
   });
 }
 
+export function findDiningTableAreaSnapshot(tx: Transaction, id: number) {
+  return tx.diningTable.findFirst({
+    where: { id, deletedAt: null },
+    select: { areaId: true },
+  });
+}
+
+/** Checks uniqueness across both live and soft-deleted rows. */
+export function findDiningTableByCode(tx: Transaction, code: string) {
+  return tx.diningTable.findUnique({
+    where: { code },
+    select: { id: true },
+  });
+}
+
+export async function lockDiningTable(tx: Transaction, id: number) {
+  await tx.$queryRaw`SELECT id FROM dining_tables WHERE id = ${id} FOR UPDATE`;
+}
+
+export function countOpenTableOrders(tx: Transaction, diningTableId: number) {
+  return tx.order.count({
+    where: { diningTableId, status: 'OPEN' },
+  });
+}
+
+export function createDiningTableRecord(
+  tx: Transaction,
+  data: Prisma.DiningTableUncheckedCreateInput,
+) {
+  return tx.diningTable.create({
+    data,
+    select: diningTableFields,
+  });
+}
+
+export function updateDiningTableRecord(
+  tx: Transaction,
+  id: number,
+  data: Prisma.DiningTableUncheckedUpdateInput,
+) {
+  return tx.diningTable.update({
+    where: { id },
+    data,
+    select: diningTableFields,
+  });
+}
+
+export function softDeleteDiningTableRecord(
+  tx: Transaction,
+  id: number,
+  deletedAt: Date,
+) {
+  return tx.diningTable.update({
+    where: { id },
+    data: { status: 'INACTIVE', deletedAt },
+  });
+}
+
 export async function findDiningTablePage(
   tx: Transaction,
   query: DiningTableListQuery,

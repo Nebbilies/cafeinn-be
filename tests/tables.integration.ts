@@ -1308,4 +1308,1028 @@ test("service-area directory reads on isolated MySQL", async (context) => {
       );
     },
   );
+
+  function mutateTable(
+    path: string,
+    method: "POST" | "PATCH" | "DELETE",
+    body?: unknown,
+    cookie = adminCookie,
+  ) {
+    return fetch(base + "/api/v1/tables" + path, {
+      method,
+      headers: {
+        cookie,
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  }
+
+  async function withPrecheckCodeRace(
+    targetCode: string,
+    insertWinner: () => Promise<void>,
+    runLoser: () => Promise<void>,
+  ) {
+    let raced = false;
+    await withWrappedTransaction(
+      (work, tx) => {
+        const proxiedTx = new Proxy(tx, {
+          get(target, prop, receiver) {
+            if (prop === "diningTable") {
+              return new Proxy(target.diningTable, {
+                get(modelTarget, modelProp, modelReceiver) {
+                  if (modelProp === "findUnique") {
+                    return async (
+                      args: Parameters<typeof target.diningTable.findUnique>[0],
+                    ) => {
+                      const found = await target.diningTable.findUnique(args);
+                      if (!raced && args.where?.code === targetCode) {
+                        raced = true;
+                        await insertWinner();
+                      }
+                      return found;
+                    };
+                  }
+                  return Reflect.get(modelTarget, modelProp, modelReceiver);
+                },
+              });
+            }
+            return Reflect.get(target, prop, receiver);
+          },
+        });
+        return work(proxiedTx);
+      },
+      async () => {
+        await runLoser();
+        assert.equal(raced, true);
+      },
+    );
+  }
+
+  await context.test(
+    "table mutations require tables.manage (not sales.manage, no implicit role bypass), refresh session activity, and audit creation",
+    async () => {
+      for (const unauthorizedCookie of [eventCookie, salesCookie]) {
+        assert.equal(
+          (
+            await json(
+              await mutateTable(
+                "",
+                "POST",
+                { areaId: acoustic.id, code: "DENY", seats: 2 },
+                unauthorizedCookie,
+              ),
+              403,
+            )
+          ).error.code,
+          "FORBIDDEN",
+        );
+        assert.equal(
+          (
+            await json(
+              await mutateTable(
+                "/1",
+                "PATCH",
+                { seats: 6 },
+                unauthorizedCookie,
+              ),
+              403,
+            )
+          ).error.code,
+          "FORBIDDEN",
+        );
+        assert.equal(
+          (
+            await json(
+              await mutateTable("/1", "DELETE", undefined, unauthorizedCookie),
+              403,
+            )
+          ).error.code,
+          "FORBIDDEN",
+        );
+      }
+
+      // Remove tables.manage from ADMIN role temporarily to verify there is no implicit role bypass.
+      await db.rolePermission.delete({
+        where: {
+          roleId_permissionId: {
+            roleId: adminRole.id,
+            permissionId: tablesPermission.id,
+          },
+        },
+      });
+      try {
+        assert.equal(
+          (
+            await json(
+              await mutateTable("", "POST", {
+                areaId: acoustic.id,
+                code: "NOBYP",
+                seats: 2,
+              }),
+              403,
+            )
+          ).error.code,
+          "FORBIDDEN",
+        );
+        assert.equal(
+          (
+            await json(
+              await mutateTable("/1", "PATCH", { seats: 6 }),
+              403,
+            )
+          ).error.code,
+          "FORBIDDEN",
+        );
+        assert.equal(
+          (await json(await mutateTable("/1", "DELETE"), 403)).error.code,
+          "FORBIDDEN",
+        );
+      } finally {
+        await db.rolePermission.create({
+          data: { roleId: adminRole.id, permissionId: tablesPermission.id },
+        });
+      }
+
+      const pastIdle = new Date(Date.now() - 5 * 60 * 1000);
+      await db.authSession.updateMany({
+        where: { employeeId: admin.id },
+        data: { updatedAt: pastIdle },
+      });
+      const created = await json(
+        await mutateTable("", "POST", {
+          areaId: acoustic.id,
+          code: "  t05-a1  ",
+          seats: 1,
+        }),
+        201,
+      );
+      assert.equal(created.areaId, acoustic.id);
+      assert.equal(created.areaName, "Acoustic Hall");
+      assert.equal(created.areaStatus, "ACTIVE");
+      assert.equal(created.code, "T05-A1");
+      assert.equal(created.seats, 1);
+      assert.equal(created.status, "ACTIVE");
+      assert.equal(created.occupancy, "VACANT");
+      assert.equal("deletedAt" in created, false);
+
+      const sessionAfter = await db.authSession.findFirstOrThrow({
+        where: { employeeId: admin.id },
+        select: { updatedAt: true },
+      });
+      assert.ok(sessionAfter.updatedAt.getTime() > pastIdle.getTime());
+
+      const createdAudit = await db.auditLog.findFirstOrThrow({
+        where: {
+          entityType: "dining_tables",
+          action: "RECORD_CREATED",
+          entityKey: { path: "$.id", equals: created.id },
+        },
+        include: { employee: { select: { id: true, fullName: true } } },
+      });
+      assert.equal(createdAudit.employeeId, admin.id);
+      assert.deepEqual(createdAudit.details, {
+        after: {
+          areaId: acoustic.id,
+          code: "T05-A1",
+          seats: 1,
+          status: "ACTIVE",
+          occupancy: "VACANT",
+        },
+      });
+      assert.deepEqual(auditDetail(createdAudit).details, createdAudit.details);
+    },
+  );
+
+  await context.test(
+    "table creation enforces area availability, code normalization, duplicate prechecks, and DB unique races",
+    async () => {
+      const maxCode = "x".repeat(10);
+      const inactiveTable = await json(
+        await mutateTable("", "POST", {
+          areaId: regular.id,
+          code: `  ${maxCode}  `,
+          seats: 255,
+          status: "INACTIVE",
+        }),
+        201,
+      );
+      assert.equal(inactiveTable.code, maxCode.toUpperCase());
+      assert.equal(inactiveTable.seats, 255);
+      assert.equal(inactiveTable.status, "INACTIVE");
+      assert.equal(inactiveTable.occupancy, "VACANT");
+
+      for (const [index, badAreaId] of [
+        inactive.id,
+        removed.id,
+        2147483647,
+      ].entries()) {
+        for (const status of ["ACTIVE", "INACTIVE"] as const) {
+          const unavailable = await json(
+            await mutateTable("", "POST", {
+              areaId: badAreaId,
+              code: `BAD${index}${status[0]}`,
+              seats: 2,
+              status,
+            }),
+            422,
+          );
+          assert.equal(
+            unavailable.error.code,
+            "AREA_UNAVAILABLE",
+            `${badAreaId} ${status}`,
+          );
+        }
+      }
+
+      for (const duplicateCode of ["t05-a1", "  A1  ", "A9", "  a9  "]) {
+        const dup = await json(
+          await mutateTable("", "POST", {
+            areaId: acoustic.id,
+            code: duplicateCode,
+            seats: 4,
+          }),
+          409,
+        );
+        assert.equal(dup.error.code, "TABLE_CODE_EXISTS", duplicateCode);
+      }
+
+      await withPrecheckCodeRace(
+        "RACE1",
+        async () => {
+          const winner = await json(
+            await mutateTable(
+              "",
+              "POST",
+              { areaId: regular.id, code: "race1", seats: 4 },
+              secondAdminCookie,
+            ),
+            201,
+          );
+          assert.equal(winner.code, "RACE1");
+        },
+        async () => {
+          const loser = await json(
+            await mutateTable("", "POST", {
+              areaId: acoustic.id,
+              code: "Race1",
+              seats: 2,
+            }),
+            409,
+          );
+          assert.equal(loser.error.code, "TABLE_CODE_EXISTS");
+        },
+      );
+    },
+  );
+
+  const shift = await db.cashierShift.create({
+    data: { employeeId: admin.id, openedAt: new Date() },
+  });
+
+  await context.test(
+    "table updates enforce existence, vacancy, open-order precedence, target area availability, duplicate code races, and audits",
+    async () => {
+      const softDeletedTable = await db.diningTable.findFirstOrThrow({
+        where: { code: "A9" },
+      });
+      assert.equal(
+        (
+          await json(
+            await mutateTable("/2147483647", "PATCH", { seats: 4 }),
+            404,
+          )
+        ).error.code,
+        "TABLE_NOT_FOUND",
+      );
+      assert.equal(
+        (
+          await json(
+            await mutateTable(`/${softDeletedTable.id}`, "PATCH", { seats: 4 }),
+            404,
+          )
+        ).error.code,
+        "TABLE_NOT_FOUND",
+      );
+
+      const editable = await json(
+        await mutateTable("", "POST", {
+          areaId: acoustic.id,
+          code: "T05U1",
+          seats: 4,
+        }),
+        201,
+      );
+      const renamed = await json(
+        await mutateTable(`/${editable.id}`, "PATCH", {
+          code: "  t05u2  ",
+          seats: 8,
+        }),
+        200,
+      );
+      assert.equal(renamed.code, "T05U2");
+      assert.equal(renamed.seats, 8);
+
+      const selfCode = await json(
+        await mutateTable(`/${editable.id}`, "PATCH", { code: "t05u2" }),
+        200,
+      );
+      assert.equal(selfCode.code, "T05U2");
+
+      for (const takenCode of ["a1", "A9"]) {
+        assert.equal(
+          (
+            await json(
+              await mutateTable(`/${editable.id}`, "PATCH", {
+                code: takenCode,
+              }),
+              409,
+            )
+          ).error.code,
+          "TABLE_CODE_EXISTS",
+        );
+      }
+
+      await withPrecheckCodeRace(
+        "PATCHRC",
+        async () => {
+          await json(
+            await mutateTable(
+              "",
+              "POST",
+              { areaId: regular.id, code: "patchrc", seats: 2 },
+              secondAdminCookie,
+            ),
+            201,
+          );
+        },
+        async () => {
+          const patchConflict = await json(
+            await mutateTable(`/${editable.id}`, "PATCH", {
+              code: "patchrc",
+            }),
+            409,
+          );
+          assert.equal(patchConflict.error.code, "TABLE_CODE_EXISTS");
+        },
+      );
+
+      // Occupied beats open order; open order blocks vacant edits; PAID/CANCELLED do not block.
+      const openOrder = await db.order.create({
+        data: {
+          createdInShiftId: shift.id,
+          serviceType: "DINE_IN",
+          diningTableId: editable.id,
+          status: "OPEN",
+          totalAmount: 50000,
+        },
+      });
+      await db.diningTable.update({
+        where: { id: editable.id },
+        data: { occupancy: "OCCUPIED" },
+      });
+      for (const patchBody of [
+        { seats: 10 },
+        { areaId: regular.id },
+        { status: "INACTIVE" },
+      ]) {
+        assert.equal(
+          (
+            await json(
+              await mutateTable(`/${editable.id}`, "PATCH", patchBody),
+              409,
+            )
+          ).error.code,
+          "TABLE_OCCUPIED",
+        );
+      }
+
+      await db.diningTable.update({
+        where: { id: editable.id },
+        data: { occupancy: "VACANT" },
+      });
+      for (const patchBody of [
+        { seats: 10 },
+        { areaId: regular.id },
+        { status: "INACTIVE" },
+      ]) {
+        assert.equal(
+          (
+            await json(
+              await mutateTable(`/${editable.id}`, "PATCH", patchBody),
+              409,
+            )
+          ).error.code,
+          "TABLE_HAS_OPEN_ORDER",
+        );
+      }
+
+      await db.order.update({
+        where: { id: openOrder.id },
+        data: { status: "PAID" },
+      });
+      await db.order.create({
+        data: {
+          createdInShiftId: shift.id,
+          serviceType: "DINE_IN",
+          diningTableId: editable.id,
+          status: "CANCELLED",
+          totalAmount: 25000,
+        },
+      });
+      const deactivated = await json(
+        await mutateTable(`/${editable.id}`, "PATCH", { status: "INACTIVE" }),
+        200,
+      );
+      assert.equal(deactivated.status, "INACTIVE");
+
+      const updateAudits = await db.auditLog.findMany({
+        where: {
+          entityType: "dining_tables",
+          action: "RECORD_UPDATED",
+          entityKey: { path: "$.id", equals: editable.id },
+        },
+        include: { employee: { select: { id: true, fullName: true } } },
+        orderBy: { id: "asc" },
+      });
+      const lastUpdateAudit = updateAudits.at(-1)!;
+      assert.equal(lastUpdateAudit.employeeId, admin.id);
+      assert.deepEqual(lastUpdateAudit.details, {
+        before: {
+          areaId: acoustic.id,
+          code: "T05U2",
+          seats: 8,
+          status: "ACTIVE",
+          occupancy: "VACANT",
+        },
+        after: {
+          areaId: acoustic.id,
+          code: "T05U2",
+          seats: 8,
+          status: "INACTIVE",
+          occupancy: "VACANT",
+        },
+      });
+      assert.deepEqual(
+        auditDetail(lastUpdateAudit).details,
+        lastUpdateAudit.details,
+      );
+
+      // Target area availability on moves and activations.
+      for (const badAreaId of [inactive.id, removed.id, 2147483647]) {
+        assert.equal(
+          (
+            await json(
+              await mutateTable(`/${editable.id}`, "PATCH", {
+                areaId: badAreaId,
+              }),
+              422,
+            )
+          ).error.code,
+          "AREA_UNAVAILABLE",
+        );
+      }
+
+      const tempArea = await json(
+        await mutate("", "POST", { name: "Temp Active Area", kind: "REGULAR" }),
+        201,
+      );
+      const tableInTemp = await json(
+        await mutateTable("", "POST", {
+          areaId: tempArea.id,
+          code: "T05M1",
+          seats: 4,
+          status: "INACTIVE",
+        }),
+        201,
+      );
+      const activeTableInTemp = await json(
+        await mutateTable("", "POST", {
+          areaId: tempArea.id,
+          code: "T05M2",
+          seats: 2,
+          status: "ACTIVE",
+        }),
+        201,
+      );
+      await json(
+        await mutate(`/${tempArea.id}`, "PATCH", { status: "INACTIVE" }),
+        200,
+      );
+
+      // Activating inside an inactive area fails, while seat edits, deactivating, or moving to an active area succeed.
+      assert.equal(
+        (
+          await json(
+            await mutateTable(`/${tableInTemp.id}`, "PATCH", {
+              status: "ACTIVE",
+            }),
+            422,
+          )
+        ).error.code,
+        "AREA_UNAVAILABLE",
+      );
+      const resizedInInactiveArea = await json(
+        await mutateTable(`/${tableInTemp.id}`, "PATCH", { seats: 6 }),
+        200,
+      );
+      assert.equal(resizedInInactiveArea.seats, 6);
+
+      const deactivatedInInactiveArea = await json(
+        await mutateTable(`/${activeTableInTemp.id}`, "PATCH", {
+          status: "INACTIVE",
+        }),
+        200,
+      );
+      assert.equal(deactivatedInInactiveArea.status, "INACTIVE");
+
+      const movedAndActivated = await json(
+        await mutateTable(`/${tableInTemp.id}`, "PATCH", {
+          areaId: regular.id,
+          status: "ACTIVE",
+        }),
+        200,
+      );
+      assert.equal(movedAndActivated.areaId, regular.id);
+      assert.equal(movedAndActivated.areaName, "Regular Corner");
+      assert.equal(movedAndActivated.areaStatus, "ACTIVE");
+      assert.equal(movedAndActivated.status, "ACTIVE");
+
+      const tempAfterMove = await json(await request(`/${tempArea.id}`), 200);
+      assert.equal(tempAfterMove.tableCount, 1);
+
+      const sameAreaSeatUpdate = await json(
+        await mutateTable(`/${activeTableInTemp.id}`, "PATCH", {
+          areaId: tempArea.id,
+          seats: 7,
+        }),
+        200,
+      );
+      assert.equal(sameAreaSeatUpdate.seats, 7);
+    },
+  );
+
+  await context.test(
+    "table soft deletion enforces vacancy and open-order guards, allows PAID/CANCELLED orders, hides table, preserves code and history, audits deleted_at, and exposes no restore",
+    async () => {
+      const softDeletedTable = await db.diningTable.findFirstOrThrow({
+        where: { code: "A9" },
+      });
+      assert.equal(
+        (await json(await mutateTable("/2147483647", "DELETE"), 404)).error
+          .code,
+        "TABLE_NOT_FOUND",
+      );
+      assert.equal(
+        (await json(await mutateTable(`/${softDeletedTable.id}`, "DELETE"), 404))
+          .error.code,
+        "TABLE_NOT_FOUND",
+      );
+
+      const deleteArea = await json(
+        await mutate("", "POST", {
+          name: "Table Delete Zone",
+          kind: "REGULAR",
+        }),
+        201,
+      );
+      const targetTable = await json(
+        await mutateTable("", "POST", {
+          areaId: deleteArea.id,
+          code: "T05DEL",
+          seats: 4,
+        }),
+        201,
+      );
+      const paidOrder = await db.order.create({
+        data: {
+          createdInShiftId: shift.id,
+          serviceType: "DINE_IN",
+          diningTableId: targetTable.id,
+          status: "PAID",
+          totalAmount: 40000,
+        },
+      });
+      const openOrder = await db.order.create({
+        data: {
+          createdInShiftId: shift.id,
+          serviceType: "DINE_IN",
+          diningTableId: targetTable.id,
+          status: "OPEN",
+          totalAmount: 15000,
+        },
+      });
+
+      await db.diningTable.update({
+        where: { id: targetTable.id },
+        data: { occupancy: "OCCUPIED" },
+      });
+      assert.equal(
+        (
+          await json(
+            await mutateTable(`/${targetTable.id}`, "DELETE"),
+            409,
+          )
+        ).error.code,
+        "TABLE_OCCUPIED",
+      );
+
+      await db.diningTable.update({
+        where: { id: targetTable.id },
+        data: { occupancy: "VACANT" },
+      });
+      assert.equal(
+        (
+          await json(
+            await mutateTable(`/${targetTable.id}`, "DELETE"),
+            409,
+          )
+        ).error.code,
+        "TABLE_HAS_OPEN_ORDER",
+      );
+
+      await db.order.update({
+        where: { id: openOrder.id },
+        data: { status: "CANCELLED" },
+      });
+
+      const deleted = await mutateTable(`/${targetTable.id}`, "DELETE");
+      assert.equal(deleted.status, 204);
+      assert.equal(await deleted.text(), "");
+
+      const stored = await db.diningTable.findUniqueOrThrow({
+        where: { id: targetTable.id },
+      });
+      assert.equal(stored.status, "INACTIVE");
+      assert.equal(stored.code, "T05DEL");
+      assert.ok(stored.deletedAt instanceof Date);
+
+      const retainedOrders = await db.order.findMany({
+        where: { diningTableId: targetTable.id },
+        orderBy: { id: "asc" },
+      });
+      assert.deepEqual(
+        retainedOrders.map((order) => [order.id, order.status]),
+        [
+          [paidOrder.id, "PAID"],
+          [openOrder.id, "CANCELLED"],
+        ],
+      );
+
+      // Hidden from directory, absent on detail/patch/delete, code stays reserved, parent area loses tableCount, and no restore endpoint.
+      const listed = await json(await tableRequest("?search=T05DEL"), 200);
+      assert.equal(listed.items.length, 0);
+      assert.equal(
+        (await json(await tableRequest(`/${targetTable.id}`), 404)).error.code,
+        "TABLE_NOT_FOUND",
+      );
+      assert.equal(
+        (
+          await json(
+            await mutateTable(`/${targetTable.id}`, "PATCH", { seats: 6 }),
+            404,
+          )
+        ).error.code,
+        "TABLE_NOT_FOUND",
+      );
+      assert.equal(
+        (await json(await mutateTable(`/${targetTable.id}`, "DELETE"), 404))
+          .error.code,
+        "TABLE_NOT_FOUND",
+      );
+      assert.equal(
+        (
+          await json(
+            await mutateTable("", "POST", {
+              areaId: regular.id,
+              code: "t05del",
+              seats: 2,
+            }),
+            409,
+          )
+        ).error.code,
+        "TABLE_CODE_EXISTS",
+      );
+      const areaAfterDelete = await json(
+        await request(`/${deleteArea.id}`),
+        200,
+      );
+      assert.equal(areaAfterDelete.tableCount, 0);
+      assert.equal((await mutate(`/${deleteArea.id}`, "DELETE")).status, 204);
+
+      const restore = await fetch(
+        base + `/api/v1/tables/${targetTable.id}/restore`,
+        { method: "POST", headers: { cookie: adminCookie } },
+      );
+      assert.equal(restore.status, 404);
+      assert.equal((await restore.json()).error.code, "NOT_FOUND");
+
+      const deleteAudit = await db.auditLog.findFirstOrThrow({
+        where: {
+          entityType: "dining_tables",
+          action: "RECORD_SOFT_DELETED",
+          entityKey: { path: "$.id", equals: targetTable.id },
+        },
+        include: { employee: { select: { id: true, fullName: true } } },
+      });
+      assert.equal(deleteAudit.employeeId, admin.id);
+      assert.deepEqual(deleteAudit.details, {
+        before: {
+          areaId: deleteArea.id,
+          code: "T05DEL",
+          seats: 4,
+          status: "ACTIVE",
+          occupancy: "VACANT",
+          deleted_at: null,
+        },
+        after: {
+          areaId: deleteArea.id,
+          code: "T05DEL",
+          seats: 4,
+          status: "INACTIVE",
+          occupancy: "VACANT",
+          deleted_at: stored.deletedAt!.toISOString(),
+        },
+      });
+      assert.deepEqual(auditDetail(deleteAudit).details, deleteAudit.details);
+    },
+  );
+
+  await context.test(
+    "table moves lock source and target areas in ascending ID order before the table without nested transactions and coordinate with area writes",
+    async () => {
+      const lowArea = await json(
+        await mutate("", "POST", { name: "Move Low Area", kind: "REGULAR" }),
+        201,
+      );
+      const highArea = await json(
+        await mutate("", "POST", { name: "Move High Area", kind: "REGULAR" }),
+        201,
+      );
+      assert.ok(lowArea.id < highArea.id);
+
+      const moverA = await json(
+        await mutateTable("", "POST", {
+          areaId: lowArea.id,
+          code: "MV1",
+          seats: 4,
+        }),
+        201,
+      );
+      const moverB = await json(
+        await mutateTable("", "POST", {
+          areaId: highArea.id,
+          code: "MV2",
+          seats: 4,
+        }),
+        201,
+      );
+
+      async function measureMoveLocks(tableId: number, targetAreaId: number) {
+        let txCount = 0;
+        const lockOrder: string[] = [];
+        await withWrappedTransaction(
+          (work, tx) => {
+            txCount += 1;
+            const proxiedTx = new Proxy(tx, {
+              get(target, prop, receiver) {
+                if (prop === "$queryRaw") {
+                  return (
+                    strings: TemplateStringsArray,
+                    ...values: unknown[]
+                  ) => {
+                    const sql = strings.join("?");
+                    if (sql.includes("FROM employees")) {
+                      lockOrder.push(`employee:${values[0]}`);
+                    } else if (sql.includes("FROM service_areas")) {
+                      lockOrder.push(`area:${values[0]}`);
+                    } else if (sql.includes("FROM dining_tables")) {
+                      lockOrder.push(`table:${values[0]}`);
+                    }
+                    return target.$queryRaw(strings, ...values);
+                  };
+                }
+                return Reflect.get(target, prop, receiver);
+              },
+            });
+            return work(proxiedTx);
+          },
+          async () => {
+            const moved = await json(
+              await mutateTable(`/${tableId}`, "PATCH", {
+                areaId: targetAreaId,
+              }),
+              200,
+            );
+            assert.equal(moved.areaId, targetAreaId);
+          },
+        );
+        return { txCount, lockOrder };
+      }
+
+      // Low -> High
+      const forward = await measureMoveLocks(moverA.id, highArea.id);
+      assert.equal(forward.txCount, 1);
+      assert.deepEqual(forward.lockOrder, [
+        `employee:${admin.id}`,
+        `area:${lowArea.id}`,
+        `area:${highArea.id}`,
+        `table:${moverA.id}`,
+      ]);
+
+      // High -> Low still locks areas in ascending ID order before the table.
+      const backward = await measureMoveLocks(moverA.id, lowArea.id);
+      assert.equal(backward.txCount, 1);
+      assert.deepEqual(backward.lockOrder, [
+        `employee:${admin.id}`,
+        `area:${lowArea.id}`,
+        `area:${highArea.id}`,
+        `table:${moverA.id}`,
+      ]);
+
+      // Concurrent opposite-direction moves serialize without deadlocking.
+      const [swapA, swapB] = await Promise.all([
+        mutateTable(
+          `/${moverA.id}`,
+          "PATCH",
+          { areaId: highArea.id },
+          adminCookie,
+        ),
+        mutateTable(
+          `/${moverB.id}`,
+          "PATCH",
+          { areaId: lowArea.id },
+          secondAdminCookie,
+        ),
+      ]);
+      assert.equal(swapA.status, 200);
+      assert.equal(swapB.status, 200);
+
+      // Concurrent move into an area vs area deletion cannot both succeed.
+      const raceArea = await json(
+        await mutate("", "POST", { name: "Move Delete Race", kind: "REGULAR" }),
+        201,
+      );
+      const [moveIntoRace, deleteRaceArea] = await Promise.all([
+        mutateTable(
+          `/${moverA.id}`,
+          "PATCH",
+          { areaId: raceArea.id },
+          adminCookie,
+        ),
+        mutate(`/${raceArea.id}`, "DELETE", undefined, secondAdminCookie),
+      ]);
+      assert.ok(
+        (moveIntoRace.status === 200 && deleteRaceArea.status === 409) ||
+          (moveIntoRace.status === 422 && deleteRaceArea.status === 204),
+        `Unexpected move/area-delete pair: ${moveIntoRace.status}, ${deleteRaceArea.status}`,
+      );
+
+      // Deterministic coordination: area deactivation holds area lock first, forcing concurrent move into it to observe INACTIVE.
+      const deactivatingArea = await json(
+        await mutate("", "POST", {
+          name: "Deactivate Move Target",
+          kind: "REGULAR",
+        }),
+        201,
+      );
+      let releaseAreaTx!: () => void;
+      const areaHoldsLock = new Promise<void>((resolve) => {
+        releaseAreaTx = resolve;
+      });
+      let notifyMoveReady!: () => void;
+      const moveReady = new Promise<void>((resolve) => {
+        notifyMoveReady = resolve;
+      });
+      const deactivatePromise = db.$transaction(
+        async (tx) => {
+          await tx.$queryRaw`SELECT id FROM service_areas WHERE id = ${deactivatingArea.id} FOR UPDATE`;
+          notifyMoveReady();
+          await areaHoldsLock;
+          await tx.serviceArea.update({
+            where: { id: deactivatingArea.id },
+            data: { status: "INACTIVE" },
+          });
+        },
+        { isolationLevel: "ReadCommitted", timeout: 15000 },
+      );
+      await moveReady;
+      const blockedMovePromise = mutateTable(
+        `/${moverB.id}`,
+        "PATCH",
+        { areaId: deactivatingArea.id },
+        secondAdminCookie,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      releaseAreaTx();
+      await deactivatePromise;
+
+      const blockedMove = await json(await blockedMovePromise, 422);
+      assert.equal(blockedMove.error.code, "AREA_UNAVAILABLE");
+
+      // Concurrent table creation vs area deletion on the same target area cannot both succeed.
+      const createRaceArea = await json(
+        await mutate("", "POST", { name: "Create Delete Race", kind: "REGULAR" }),
+        201,
+      );
+      const [createIntoRace, deleteCreateRaceArea] = await Promise.all([
+        mutateTable(
+          "",
+          "POST",
+          { areaId: createRaceArea.id, code: "CRACE1", seats: 2 },
+          adminCookie,
+        ),
+        mutate(`/${createRaceArea.id}`, "DELETE", undefined, secondAdminCookie),
+      ]);
+      assert.ok(
+        (createIntoRace.status === 201 && deleteCreateRaceArea.status === 409) ||
+          (createIntoRace.status === 422 && deleteCreateRaceArea.status === 204),
+        `Unexpected create/area-delete pair: ${createIntoRace.status}, ${deleteCreateRaceArea.status}`,
+      );
+
+      // If another move commits between snapshot and area lock, update retries and locks the updated source+target areas ascending.
+      const thirdArea = await json(
+        await mutate("", "POST", { name: "Move Third Area", kind: "REGULAR" }),
+        201,
+      );
+      let movedBetweenSnapshotAndLock = false;
+      const retryLockOrder: string[] = [];
+      let retryTxCount = 0;
+      await withWrappedTransaction(
+        (work, tx) => {
+          retryTxCount += 1;
+          const proxiedTx = new Proxy(tx, {
+            get(target, prop, receiver) {
+              if (prop === "$queryRaw") {
+                return (
+                  strings: TemplateStringsArray,
+                  ...values: unknown[]
+                ) => {
+                  const sql = strings.join("?");
+                  if (sql.includes("FROM employees")) {
+                    retryLockOrder.push(`employee:${values[0]}`);
+                  } else if (sql.includes("FROM service_areas")) {
+                    retryLockOrder.push(`area:${values[0]}`);
+                  } else if (sql.includes("FROM dining_tables")) {
+                    retryLockOrder.push(`table:${values[0]}`);
+                  }
+                  return target.$queryRaw(strings, ...values);
+                };
+              }
+              if (prop === "diningTable") {
+                return new Proxy(target.diningTable, {
+                  get(modelTarget, modelProp, modelReceiver) {
+                    if (modelProp === "findFirst") {
+                      return async (
+                        args: Parameters<typeof target.diningTable.findFirst>[0],
+                      ) => {
+                        const row = await target.diningTable.findFirst(args);
+                        if (
+                          !movedBetweenSnapshotAndLock &&
+                          args?.where?.id === moverB.id &&
+                          args?.select &&
+                          "areaId" in args.select &&
+                          Object.keys(args.select).length === 1
+                        ) {
+                          movedBetweenSnapshotAndLock = true;
+                          const prep = await mutateTable(
+                            `/${moverB.id}`,
+                            "PATCH",
+                            { areaId: highArea.id },
+                            secondAdminCookie,
+                          );
+                          assert.equal(prep.status, 200);
+                        }
+                        return row;
+                      };
+                    }
+                    return Reflect.get(modelTarget, modelProp, modelReceiver);
+                  },
+                });
+              }
+              return Reflect.get(target, prop, receiver);
+            },
+          });
+          return work(proxiedTx);
+        },
+        async () => {
+          const moved = await json(
+            await mutateTable(`/${moverB.id}`, "PATCH", {
+              areaId: thirdArea.id,
+            }),
+            200,
+          );
+          assert.equal(moved.areaId, thirdArea.id);
+        },
+      );
+      assert.equal(movedBetweenSnapshotAndLock, true);
+      assert.equal(retryTxCount, 3);
+      assert.deepEqual(retryLockOrder.slice(-4), [
+        `employee:${admin.id}`,
+        `area:${highArea.id}`,
+        `area:${thirdArea.id}`,
+        `table:${moverB.id}`,
+      ]);
+    },
+  );
 });
