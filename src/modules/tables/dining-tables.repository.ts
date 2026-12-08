@@ -131,6 +131,22 @@ export function countOpenTableOrders(tx: Transaction, diningTableId: number) {
   });
 }
 
+export async function hasUnservedTableOrderItems(
+  tx: Transaction,
+  diningTableId: number,
+): Promise<boolean> {
+  const rows = await tx.$queryRaw<Array<{ found: number | bigint }>>`
+    SELECT 1 AS found
+    FROM order_items oi
+    INNER JOIN orders o ON o.id = oi.order_id
+    WHERE o.dining_table_id = ${diningTableId}
+      AND o.status <> 'CANCELLED'
+      AND (oi.prepared_quantity + oi.cancelled_quantity) < oi.quantity
+    LIMIT 1
+  `;
+  return rows.length > 0;
+}
+
 export function createDiningTableRecord(
   tx: Transaction,
   data: Prisma.DiningTableUncheckedCreateInput,
@@ -157,6 +173,14 @@ export function markDiningTableOccupied(tx: Transaction, id: number) {
   return tx.diningTable.update({
     where: { id },
     data: { occupancy: 'OCCUPIED' },
+    select: { id: true, occupancy: true },
+  });
+}
+
+export function markDiningTableVacant(tx: Transaction, id: number) {
+  return tx.diningTable.update({
+    where: { id },
+    data: { occupancy: 'VACANT' },
     select: { id: true, occupancy: true },
   });
 }

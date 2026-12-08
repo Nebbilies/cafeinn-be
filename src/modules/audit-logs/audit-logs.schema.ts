@@ -106,6 +106,11 @@ const diningTableFields = {
   occupancy: z.enum(TABLE_OCCUPANCIES).optional(),
   deleted_at: instant.nullable().optional(),
 };
+const tableReleasedFields = {
+  tableId: relatedId.optional(),
+  areaId: relatedId.optional(),
+  code: z.string().max(MAX_TABLE_CODE_LENGTH).optional(),
+};
 const programState = auditState.extend(programFields);
 const artistState = auditState.extend(artistFields);
 const serviceAreaState = auditState.extend(serviceAreaFields);
@@ -114,6 +119,7 @@ export const auditProgramDetails = auditSafeDetails.extend({ before: programStat
 export const auditArtistDetails = auditSafeDetails.extend({ before: artistState.optional(), after: artistState.optional() });
 export const auditServiceAreaDetails = auditSafeDetails.extend({ before: serviceAreaState.optional(), after: serviceAreaState.optional() });
 export const auditDiningTableDetails = auditSafeDetails.extend({ before: diningTableState.optional(), after: diningTableState.optional() });
+export const auditTableReleasedDetails = auditDiningTableDetails.extend(tableReleasedFields);
 
 const cashierFields = {
   openingCashAdjustment: z.int().optional(),
@@ -148,6 +154,7 @@ const detailState = auditState.extend({
 export const auditDetailOutput = auditOutput.extend({
   details: auditSafeDetails.extend({
     ...roomExtensionFields, ...roomMoveFields, ...cashierFields, ...failureFields, ...checkInFields,
+    ...tableReleasedFields,
     before: detailState.optional(), after: detailState.optional(),
   }).nullable(),
   related: auditRelatedRecords,

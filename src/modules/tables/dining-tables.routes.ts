@@ -12,6 +12,7 @@ import {
   diningTableDetail,
   listDiningTables,
   occupyDiningTable,
+  releaseDiningTable,
   updateDiningTable,
 } from './dining-tables.service.ts';
 
@@ -66,6 +67,14 @@ diningTableRoutes.delete('/:id', async (req, res) => {
 
 diningTableRoutes.post('/:id/occupy', async (req, res) => {
   await occupyDiningTable(
+    requireToken(req),
+    diningTableId.parse(req.params.id),
+  );
+  res.status(204).end();
+});
+
+diningTableRoutes.post('/:id/release', async (req, res) => {
+  await releaseDiningTable(
     requireToken(req),
     diningTableId.parse(req.params.id),
   );

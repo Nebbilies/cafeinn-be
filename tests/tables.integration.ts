@@ -2840,4 +2840,969 @@ test("service-area directory reads on isolated MySQL", async (context) => {
       );
     },
   );
+
+  await context.test(
+    "table release enforces permissions, locking, strict error precedence, inactive-state release, audits, payment independence, and order-seam serialization",
+    async () => {
+      const releaseArea = await json(
+        await mutate("", "POST", { name: "Release Active Area", kind: "REGULAR" }),
+        201,
+      );
+      const releaseInactiveArea = await json(
+        await mutate("", "POST", {
+          name: "Release Inactive Area",
+          kind: "REGULAR",
+          status: "INACTIVE",
+        }),
+        201,
+      );
+      const releaseDeletedArea = await db.serviceArea.create({
+        data: {
+          name: "Release Deleted Area",
+          kind: "REGULAR",
+          status: "INACTIVE",
+          deletedAt: new Date("2026-12-01T00:00:00.000Z"),
+        },
+      });
+
+      const category = await db.menuCategory.create({
+        data: { name: "Release Coffee" },
+      });
+      const menuItem = await db.menuItem.create({
+        data: {
+          categoryId: category.id,
+          name: "House Espresso",
+          unitPrice: 45000,
+          status: "AVAILABLE",
+        },
+      });
+
+      const walkInTable = await json(
+        await mutateTable("", "POST", {
+          areaId: releaseArea.id,
+          code: "T07W1",
+          seats: 4,
+        }),
+        201,
+      );
+      assert.equal(
+        (await mutateTable(`/${walkInTable.id}/occupy`, "POST", undefined, salesCookie))
+          .status,
+        204,
+      );
+
+      const deletedTable = await json(
+        await mutateTable("", "POST", {
+          areaId: releaseArea.id,
+          code: "T07D1",
+          seats: 2,
+        }),
+        201,
+      );
+      assert.equal((await mutateTable(`/${deletedTable.id}`, "DELETE")).status, 204);
+
+      // Authorization: EVENT_STAFF without tables.manage or sales.manage is rejected without refreshing idle activity.
+      const beforeForbiddenIdle = new Date(Date.now() - 120_000);
+      await db.authSession.updateMany({
+        where: { employeeId: event.id },
+        data: { updatedAt: beforeForbiddenIdle },
+      });
+      assert.equal(
+        (
+          await json(
+            await mutateTable(`/${walkInTable.id}/release`, "POST", undefined, eventCookie),
+            403,
+          )
+        ).error.code,
+        "FORBIDDEN",
+      );
+      const afterForbiddenIdle = await db.authSession.findFirstOrThrow({
+        where: { employeeId: event.id },
+        select: { updatedAt: true },
+      });
+      assert.equal(afterForbiddenIdle.updatedAt.getTime(), beforeForbiddenIdle.getTime());
+
+      // Missing and soft-deleted tables return 404 TABLE_NOT_FOUND.
+      for (const missingId of [2147483647, deletedTable.id]) {
+        assert.equal(
+          (
+            await json(
+              await mutateTable(`/${missingId}/release`, "POST", undefined, salesCookie),
+              404,
+            )
+          ).error.code,
+          "TABLE_NOT_FOUND",
+        );
+      }
+
+      // Vacant table without orders returns 409 TABLE_NOT_OCCUPIED.
+      const plainVacant = await json(
+        await mutateTable("", "POST", {
+          areaId: releaseArea.id,
+          code: "T07V1",
+          seats: 2,
+        }),
+        201,
+      );
+      assert.equal(
+        (
+          await json(
+            await mutateTable(`/${plainVacant.id}/release`, "POST", undefined, salesCookie),
+            409,
+          )
+        ).error.code,
+        "TABLE_NOT_OCCUPIED",
+      );
+
+      // Precedence: vacant table that ALSO has an OPEN order and an unserved item returns 409 TABLE_NOT_OCCUPIED first.
+      const vacantWithBlockers = await json(
+        await mutateTable("", "POST", {
+          areaId: releaseArea.id,
+          code: "T07V2",
+          seats: 4,
+        }),
+        201,
+      );
+      await db.order.create({
+        data: {
+          createdInShiftId: shift.id,
+          serviceType: "DINE_IN",
+          diningTableId: vacantWithBlockers.id,
+          status: "OPEN",
+          totalAmount: 90000,
+          orderItems: {
+            create: {
+              menuItemId: menuItem.id,
+              quantity: 2,
+              preparedQuantity: 0,
+              cancelledQuantity: 0,
+              unitPrice: 45000,
+            },
+          },
+        },
+      });
+      assert.equal(
+        (
+          await json(
+            await mutateTable(
+              `/${vacantWithBlockers.id}/release`,
+              "POST",
+              undefined,
+              salesCookie,
+            ),
+            409,
+          )
+        ).error.code,
+        "TABLE_NOT_OCCUPIED",
+      );
+      assert.equal(
+        await db.auditLog.count({
+          where: {
+            entityType: "dining_tables",
+            action: "TABLE_RELEASED",
+            entityKey: { path: "$.id", equals: vacantWithBlockers.id },
+          },
+        }),
+        0,
+      );
+
+      // Precedence: occupied table with an OPEN order (even with unserved items) returns 409 TABLE_HAS_OPEN_ORDER.
+      const openOrderTable = await json(
+        await mutateTable("", "POST", {
+          areaId: releaseArea.id,
+          code: "T07O1",
+          seats: 4,
+        }),
+        201,
+      );
+      assert.equal(
+        (await mutateTable(`/${openOrderTable.id}/occupy`, "POST", undefined, salesCookie))
+          .status,
+        204,
+      );
+      await db.order.create({
+        data: {
+          createdInShiftId: shift.id,
+          serviceType: "DINE_IN",
+          diningTableId: openOrderTable.id,
+          status: "OPEN",
+          totalAmount: 45000,
+          orderItems: {
+            create: {
+              menuItemId: menuItem.id,
+              quantity: 1,
+              preparedQuantity: 0,
+              cancelledQuantity: 0,
+              unitPrice: 45000,
+            },
+          },
+        },
+      });
+      assert.equal(
+        (
+          await json(
+            await mutateTable(
+              `/${openOrderTable.id}/release`,
+              "POST",
+              undefined,
+              salesCookie,
+            ),
+            409,
+          )
+        ).error.code,
+        "TABLE_HAS_OPEN_ORDER",
+      );
+      assert.equal(
+        (await db.diningTable.findUniqueOrThrow({ where: { id: openOrderTable.id } }))
+          .occupancy,
+        "OCCUPIED",
+      );
+      assert.equal(
+        await db.auditLog.count({
+          where: {
+            entityType: "dining_tables",
+            action: "TABLE_RELEASED",
+            entityKey: { path: "$.id", equals: openOrderTable.id },
+          },
+        }),
+        0,
+      );
+
+      // Occupied table with a PAID order containing an unserved item (prepared + cancelled < quantity) returns 409 TABLE_HAS_UNSERVED_ITEMS.
+      const unservedTable = await json(
+        await mutateTable("", "POST", {
+          areaId: releaseArea.id,
+          code: "T07U1",
+          seats: 4,
+        }),
+        201,
+      );
+      assert.equal(
+        (await mutateTable(`/${unservedTable.id}/occupy`, "POST", undefined, salesCookie))
+          .status,
+        204,
+      );
+      await db.order.create({
+        data: {
+          createdInShiftId: shift.id,
+          serviceType: "DINE_IN",
+          diningTableId: unservedTable.id,
+          status: "PAID",
+          totalAmount: 135000,
+          orderItems: {
+            create: [
+              {
+                menuItemId: menuItem.id,
+                quantity: 2,
+                preparedQuantity: 2,
+                cancelledQuantity: 0,
+                unitPrice: 45000,
+              },
+              {
+                menuItemId: menuItem.id,
+                quantity: 3,
+                preparedQuantity: 1,
+                cancelledQuantity: 1,
+                unitPrice: 45000,
+              },
+            ],
+          },
+        },
+      });
+      assert.equal(
+        (
+          await json(
+            await mutateTable(
+              `/${unservedTable.id}/release`,
+              "POST",
+              undefined,
+              salesCookie,
+            ),
+            409,
+          )
+        ).error.code,
+        "TABLE_HAS_UNSERVED_ITEMS",
+      );
+      assert.equal(
+        (await db.diningTable.findUniqueOrThrow({ where: { id: unservedTable.id } }))
+          .occupancy,
+        "OCCUPIED",
+      );
+      assert.equal(
+        await db.auditLog.count({
+          where: {
+            entityType: "dining_tables",
+            action: "TABLE_RELEASED",
+            entityKey: { path: "$.id", equals: unservedTable.id },
+          },
+        }),
+        0,
+      );
+
+      // Happy path with sales.manage on occupied table with no orders (walk-in):
+      // locks only employee then dining table, refreshes idle, returns 204, sets VACANT, writes TABLE_RELEASED audit.
+      const beforeSalesReleaseIdle = new Date(Date.now() - 120_000);
+      await db.authSession.updateMany({
+        where: { employeeId: sales.id },
+        data: { updatedAt: beforeSalesReleaseIdle },
+      });
+      const releaseLockOrder: string[] = [];
+      let releaseTxCount = 0;
+      await withWrappedTransaction(
+        (work, tx) => {
+          releaseTxCount += 1;
+          const proxiedTx = new Proxy(tx, {
+            get(target, prop, receiver) {
+              if (prop === "$queryRaw") {
+                return (strings: TemplateStringsArray, ...values: unknown[]) => {
+                  const sql = strings.join("?");
+                  if (sql.includes("FROM employees")) {
+                    releaseLockOrder.push(`employee:${values[0]}`);
+                  } else if (sql.includes("FROM service_areas")) {
+                    releaseLockOrder.push(`area:${values[0]}`);
+                  } else if (sql.includes("FROM dining_tables")) {
+                    releaseLockOrder.push(`table:${values[0]}`);
+                  }
+                  return target.$queryRaw(strings, ...values);
+                };
+              }
+              return Reflect.get(target, prop, receiver);
+            },
+          });
+          return work(proxiedTx);
+        },
+        async () => {
+          const response = await mutateTable(
+            `/${walkInTable.id}/release`,
+            "POST",
+            undefined,
+            salesCookie,
+          );
+          assert.equal(response.status, 204);
+          assert.equal(await response.text(), "");
+        },
+      );
+      assert.equal(releaseTxCount, 1);
+      assert.deepEqual(releaseLockOrder, [
+        `employee:${sales.id}`,
+        `table:${walkInTable.id}`,
+      ]);
+      const afterSalesReleaseIdle = await db.authSession.findFirstOrThrow({
+        where: { employeeId: sales.id },
+        select: { updatedAt: true },
+      });
+      assert.ok(afterSalesReleaseIdle.updatedAt.getTime() > beforeSalesReleaseIdle.getTime());
+
+      const releasedDetail = await json(
+        await tableRequest(`/${walkInTable.id}`, salesCookie),
+        200,
+      );
+      assert.equal(releasedDetail.occupancy, "VACANT");
+
+      const releaseAudit = await db.auditLog.findFirstOrThrow({
+        where: {
+          entityType: "dining_tables",
+          action: "TABLE_RELEASED",
+          entityKey: { path: "$.id", equals: walkInTable.id },
+        },
+        include: { employee: { select: { id: true, fullName: true } } },
+      });
+      assert.equal(releaseAudit.employeeId, sales.id);
+      assert.deepEqual(releaseAudit.details, {
+        tableId: walkInTable.id,
+        areaId: releaseArea.id,
+        code: "T07W1",
+        before: { occupancy: "OCCUPIED" },
+        after: { occupancy: "VACANT" },
+      });
+      assert.deepEqual(auditDetail(releaseAudit).details, releaseAudit.details);
+
+      // Double release on now-VACANT table returns 409 TABLE_NOT_OCCUPIED and writes no additional audit.
+      assert.equal(
+        (
+          await json(
+            await mutateTable(`/${walkInTable.id}/release`, "POST", undefined, adminCookie),
+            409,
+          )
+        ).error.code,
+        "TABLE_NOT_OCCUPIED",
+      );
+      assert.equal(
+        await db.auditLog.count({
+          where: {
+            entityType: "dining_tables",
+            action: "TABLE_RELEASED",
+            entityKey: { path: "$.id", equals: walkInTable.id },
+          },
+        }),
+        1,
+      );
+
+      // Cancelled orders and their remaining unserved items do not block release.
+      const cancelledOrderTable = await json(
+        await mutateTable("", "POST", {
+          areaId: releaseArea.id,
+          code: "T07C1",
+          seats: 4,
+        }),
+        201,
+      );
+      assert.equal(
+        (await mutateTable(`/${cancelledOrderTable.id}/occupy`, "POST", undefined, salesCookie))
+          .status,
+        204,
+      );
+      await db.order.create({
+        data: {
+          createdInShiftId: shift.id,
+          serviceType: "DINE_IN",
+          diningTableId: cancelledOrderTable.id,
+          status: "CANCELLED",
+          totalAmount: 90000,
+          orderItems: {
+            create: {
+              menuItemId: menuItem.id,
+              quantity: 2,
+              preparedQuantity: 0,
+              cancelledQuantity: 0,
+              unitPrice: 45000,
+            },
+          },
+        },
+      });
+      assert.equal(
+        (
+          await mutateTable(
+            `/${cancelledOrderTable.id}/release`,
+            "POST",
+            undefined,
+            adminCookie,
+          )
+        ).status,
+        204,
+      );
+      assert.equal(
+        (await db.diningTable.findUniqueOrThrow({ where: { id: cancelledOrderTable.id } }))
+          .occupancy,
+        "VACANT",
+      );
+      const adminReleaseAudit = await db.auditLog.findFirstOrThrow({
+        where: {
+          entityType: "dining_tables",
+          action: "TABLE_RELEASED",
+          entityKey: { path: "$.id", equals: cancelledOrderTable.id },
+        },
+      });
+      assert.equal(adminReleaseAudit.employeeId, admin.id);
+
+      // Payment independence (direct DB fixtures): persisted PAID order (all items prepared or cancelled),
+      // SUCCEEDED PaymentTransaction, and PaymentAllocation leave the table OCCUPIED until explicit release.
+      const paidTable = await json(
+        await mutateTable("", "POST", {
+          areaId: releaseArea.id,
+          code: "T07P1",
+          seats: 4,
+        }),
+        201,
+      );
+      assert.equal(
+        (await mutateTable(`/${paidTable.id}/occupy`, "POST", undefined, salesCookie)).status,
+        204,
+      );
+      const paidShift = await db.cashierShift.create({
+        data: { employeeId: admin.id, openedAt: new Date(Date.now() - 3600_000) },
+      });
+      const paidOrder = await db.order.create({
+        data: {
+          createdInShiftId: paidShift.id,
+          serviceType: "DINE_IN",
+          diningTableId: paidTable.id,
+          status: "PAID",
+          totalAmount: 225000,
+          orderItems: {
+            create: [
+              {
+                menuItemId: menuItem.id,
+                quantity: 2,
+                preparedQuantity: 2,
+                cancelledQuantity: 0,
+                unitPrice: 45000,
+              },
+              {
+                menuItemId: menuItem.id,
+                quantity: 1,
+                preparedQuantity: 0,
+                cancelledQuantity: 1,
+                unitPrice: 45000,
+              },
+              {
+                menuItemId: menuItem.id,
+                quantity: 3,
+                preparedQuantity: 2,
+                cancelledQuantity: 1,
+                unitPrice: 45000,
+              },
+            ],
+          },
+        },
+      });
+      const cancelledSibling = await db.order.create({
+        data: {
+          createdInShiftId: paidShift.id,
+          serviceType: "DINE_IN",
+          diningTableId: paidTable.id,
+          status: "OPEN",
+          totalAmount: 45000,
+        },
+      });
+      await db.order.update({
+        where: { id: cancelledSibling.id },
+        data: { status: "CANCELLED" },
+      });
+      const paymentTx = await db.paymentTransaction.create({
+        data: {
+          receivedInShiftId: paidShift.id,
+          kind: "COLLECTION",
+          method: "CASH",
+          amount: 225000,
+          status: "SUCCEEDED",
+          cashTendered: 250000,
+        },
+      });
+      await db.paymentAllocation.create({
+        data: {
+          transactionId: paymentTx.id,
+          amount: 225000,
+          orderId: paidOrder.id,
+        },
+      });
+      await db.cashierShift.update({
+        where: { id: paidShift.id },
+        data: { closedAt: new Date() },
+      });
+
+      // Persisted payment records, order cancellation, and shift closing never change occupancy automatically.
+      assert.equal(
+        (await db.diningTable.findUniqueOrThrow({ where: { id: paidTable.id } })).occupancy,
+        "OCCUPIED",
+      );
+      const paidBeforeRelease = await json(
+        await tableRequest(`/${paidTable.id}`, salesCookie),
+        200,
+      );
+      assert.equal(paidBeforeRelease.occupancy, "OCCUPIED");
+      assert.equal(
+        await db.auditLog.count({
+          where: {
+            entityType: "dining_tables",
+            action: "TABLE_RELEASED",
+            entityKey: { path: "$.id", equals: paidTable.id },
+          },
+        }),
+        0,
+      );
+
+      // Explicit release now succeeds (all items prepared or cancelled) and writes TABLE_RELEASED.
+      assert.equal(
+        (await mutateTable(`/${paidTable.id}/release`, "POST", undefined, salesCookie))
+          .status,
+        204,
+      );
+      assert.equal(
+        (await db.diningTable.findUniqueOrThrow({ where: { id: paidTable.id } })).occupancy,
+        "VACANT",
+      );
+      assert.equal(
+        await db.auditLog.count({
+          where: {
+            entityType: "dining_tables",
+            action: "TABLE_RELEASED",
+            entityKey: { path: "$.id", equals: paidTable.id },
+          },
+        }),
+        1,
+      );
+
+      // Release does not require active table or area status (inconsistent occupied tables can become VACANT).
+      const inactiveOccupied = await db.diningTable.create({
+        data: {
+          areaId: releaseArea.id,
+          code: "T07OI1",
+          seats: 4,
+          status: "INACTIVE",
+          occupancy: "OCCUPIED",
+        },
+      });
+      const occupiedInInactiveArea = await db.diningTable.create({
+        data: {
+          areaId: releaseInactiveArea.id,
+          code: "T07OI2",
+          seats: 4,
+          status: "ACTIVE",
+          occupancy: "OCCUPIED",
+        },
+      });
+      const occupiedInDeletedArea = await db.diningTable.create({
+        data: {
+          areaId: releaseDeletedArea.id,
+          code: "T07OI3",
+          seats: 4,
+          status: "INACTIVE",
+          occupancy: "OCCUPIED",
+        },
+      });
+      for (const inconsistent of [
+        inactiveOccupied,
+        occupiedInInactiveArea,
+        occupiedInDeletedArea,
+      ]) {
+        assert.equal(
+          (await mutateTable(`/${inconsistent.id}/release`, "POST", undefined, salesCookie))
+            .status,
+          204,
+        );
+        assert.equal(
+          (await db.diningTable.findUniqueOrThrow({ where: { id: inconsistent.id } }))
+            .occupancy,
+          "VACANT",
+        );
+      }
+
+      // Transaction atomicity: if writing the TABLE_RELEASED audit fails, occupancy rolls back to OCCUPIED.
+      const rollbackTable = await json(
+        await mutateTable("", "POST", {
+          areaId: releaseArea.id,
+          code: "T07RB1",
+          seats: 4,
+        }),
+        201,
+      );
+      assert.equal(
+        (await mutateTable(`/${rollbackTable.id}/occupy`, "POST", undefined, salesCookie))
+          .status,
+        204,
+      );
+      await withWrappedTransaction(
+        (work, tx) => {
+          const proxiedTx = new Proxy(tx, {
+            get(target, prop, receiver) {
+              if (prop === "auditLog") {
+                return new Proxy(target.auditLog, {
+                  get(modelTarget, modelProp, modelReceiver) {
+                    if (modelProp === "create") {
+                      return async () => {
+                        throw new Error("Simulated audit failure");
+                      };
+                    }
+                    return Reflect.get(modelTarget, modelProp, modelReceiver);
+                  },
+                });
+              }
+              return Reflect.get(target, prop, receiver);
+            },
+          });
+          return work(proxiedTx);
+        },
+        async () => {
+          const failed = await mutateTable(
+            `/${rollbackTable.id}/release`,
+            "POST",
+            undefined,
+            salesCookie,
+          );
+          assert.equal(failed.status, 500);
+        },
+      );
+      assert.equal(
+        (await db.diningTable.findUniqueOrThrow({ where: { id: rollbackTable.id } }))
+          .occupancy,
+        "OCCUPIED",
+      );
+      assert.equal(
+        await db.auditLog.count({
+          where: {
+            entityType: "dining_tables",
+            action: "TABLE_RELEASED",
+            entityKey: { path: "$.id", equals: rollbackTable.id },
+          },
+        }),
+        0,
+      );
+
+      // Concurrent double release produces one 204 and one 409 TABLE_NOT_OCCUPIED, with only one TABLE_RELEASED audit.
+      const doubleReleaseTable = await json(
+        await mutateTable("", "POST", {
+          areaId: releaseArea.id,
+          code: "T07RC1",
+          seats: 4,
+        }),
+        201,
+      );
+      assert.equal(
+        (
+          await mutateTable(
+            `/${doubleReleaseTable.id}/occupy`,
+            "POST",
+            undefined,
+            salesCookie,
+          )
+        ).status,
+        204,
+      );
+      const [relA, relB] = await Promise.all([
+        mutateTable(`/${doubleReleaseTable.id}/release`, "POST", undefined, salesCookie),
+        mutateTable(`/${doubleReleaseTable.id}/release`, "POST", undefined, adminCookie),
+      ]);
+      const releasePair = [relA, relB].sort((a, b) => a.status - b.status);
+      assert.equal(releasePair[0].status, 204);
+      assert.equal(releasePair[1].status, 409);
+      assert.equal((await releasePair[1].json()).error.code, "TABLE_NOT_OCCUPIED");
+      assert.equal(
+        (
+          await db.diningTable.findUniqueOrThrow({
+            where: { id: doubleReleaseTable.id },
+          })
+        ).occupancy,
+        "VACANT",
+      );
+      assert.equal(
+        await db.auditLog.count({
+          where: {
+            entityType: "dining_tables",
+            action: "TABLE_RELEASED",
+            entityKey: { path: "$.id", equals: doubleReleaseTable.id },
+          },
+        }),
+        1,
+      );
+
+      // Simulated future order creation through tables.public.ts serializes with release:
+      // Case A: order creation acquires lockTableContext first, holds lock while HTTP release starts,
+      // then inserts OPEN order and commits -> release unblocks and rejects with 409 TABLE_HAS_OPEN_ORDER.
+      const seamRaceA = await json(
+        await mutateTable("", "POST", {
+          areaId: releaseArea.id,
+          code: "T07SR1",
+          seats: 4,
+        }),
+        201,
+      );
+      assert.equal(
+        (await mutateTable(`/${seamRaceA.id}/occupy`, "POST", undefined, salesCookie)).status,
+        204,
+      );
+      let signalLockHeld!: () => void;
+      const lockHeld = new Promise<void>((resolve) => {
+        signalLockHeld = resolve;
+      });
+      let allowOrderCommit!: () => void;
+      const canCommitOrder = new Promise<void>((resolve) => {
+        allowOrderCommit = resolve;
+      });
+
+      const orderFirstPromise = db.$transaction(
+        async (tx) => {
+          const ctx = await lockTableContext(tx, seamRaceA.id);
+          signalLockHeld();
+          await canCommitOrder;
+          assertTableServiceable(ctx);
+          await occupyTable(tx, seamRaceA.id);
+          return tx.order.create({
+            data: {
+              createdInShiftId: shift.id,
+              serviceType: "DINE_IN",
+              diningTableId: seamRaceA.id,
+              status: "OPEN",
+              totalAmount: 45000,
+            },
+          });
+        },
+        { isolationLevel: "ReadCommitted", timeout: 15000 },
+      );
+
+      await lockHeld;
+      const blockedReleasePromise = mutateTable(
+        `/${seamRaceA.id}/release`,
+        "POST",
+        undefined,
+        salesCookie,
+      );
+      // Give the HTTP release request a brief turn to reach the table row lock before committing the order.
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      allowOrderCommit();
+
+      const [createdOrderA, releaseAfterOrderA] = await Promise.all([
+        orderFirstPromise,
+        blockedReleasePromise,
+      ]);
+      assert.equal(createdOrderA.status, "OPEN");
+      assert.equal(releaseAfterOrderA.status, 409);
+      assert.equal((await releaseAfterOrderA.json()).error.code, "TABLE_HAS_OPEN_ORDER");
+      assert.equal(
+        (await db.diningTable.findUniqueOrThrow({ where: { id: seamRaceA.id } })).occupancy,
+        "OCCUPIED",
+      );
+      assert.equal(
+        await db.auditLog.count({
+          where: {
+            entityType: "dining_tables",
+            action: "TABLE_RELEASED",
+            entityKey: { path: "$.id", equals: seamRaceA.id },
+          },
+        }),
+        0,
+      );
+
+      // Case B: release acquires the table row lock first and commits VACANT while simulated order creation
+      // waits on lockTableContext; once unblocked, the order seam re-occupies the table and inserts the OPEN order,
+      // leaving the table OCCUPIED (never VACANT with an OPEN order).
+      const seamRaceBFirst = await json(
+        await mutateTable("", "POST", {
+          areaId: releaseArea.id,
+          code: "T07SR2",
+          seats: 4,
+        }),
+        201,
+      );
+      assert.equal(
+        (await mutateTable(`/${seamRaceBFirst.id}/occupy`, "POST", undefined, salesCookie))
+          .status,
+        204,
+      );
+      let signalReleaseLocked!: () => void;
+      const releaseLocked = new Promise<void>((resolve) => {
+        signalReleaseLocked = resolve;
+      });
+      let allowReleaseFinish!: () => void;
+      const canFinishRelease = new Promise<void>((resolve) => {
+        allowReleaseFinish = resolve;
+      });
+      let pausedRelease = false;
+
+      let orderAfterReleasePromise!: Promise<{ id: number; status: string }>;
+      await withWrappedTransaction(
+        (work, tx) => {
+          const proxiedTx = new Proxy(tx, {
+            get(target, prop, receiver) {
+              if (prop === "$queryRaw") {
+                return async (strings: TemplateStringsArray, ...values: unknown[]) => {
+                  const result = await target.$queryRaw(strings, ...values);
+                  if (
+                    !pausedRelease &&
+                    strings.join("?").includes("FROM dining_tables") &&
+                    values[0] === seamRaceBFirst.id
+                  ) {
+                    pausedRelease = true;
+                    signalReleaseLocked();
+                    await canFinishRelease;
+                  }
+                  return result;
+                };
+              }
+              return Reflect.get(target, prop, receiver);
+            },
+          });
+          return work(proxiedTx);
+        },
+        async () => {
+          const releaseFirstPromise = mutateTable(
+            `/${seamRaceBFirst.id}/release`,
+            "POST",
+            undefined,
+            salesCookie,
+          );
+          await releaseLocked;
+          orderAfterReleasePromise = db.$transaction(
+            async (tx) => {
+              const ctx = await lockTableContext(tx, seamRaceBFirst.id);
+              assertTableServiceable(ctx);
+              await occupyTable(tx, seamRaceBFirst.id);
+              return tx.order.create({
+                data: {
+                  createdInShiftId: shift.id,
+                  serviceType: "DINE_IN",
+                  diningTableId: seamRaceBFirst.id,
+                  status: "OPEN",
+                  totalAmount: 45000,
+                },
+              });
+            },
+            { isolationLevel: "ReadCommitted", timeout: 15000 },
+          );
+          await new Promise((resolve) => setTimeout(resolve, 150));
+          allowReleaseFinish();
+          const releaseFirstRes = await releaseFirstPromise;
+          assert.equal(releaseFirstRes.status, 204);
+        },
+      );
+      const createdOrderBFirst = await orderAfterReleasePromise;
+      assert.equal(createdOrderBFirst.status, "OPEN");
+      assert.equal(
+        (await db.diningTable.findUniqueOrThrow({ where: { id: seamRaceBFirst.id } }))
+          .occupancy,
+        "OCCUPIED",
+      );
+      assert.equal(
+        await db.auditLog.count({
+          where: {
+            entityType: "dining_tables",
+            action: "TABLE_RELEASED",
+            entityKey: { path: "$.id", equals: seamRaceBFirst.id },
+          },
+        }),
+        1,
+      );
+
+      // Case C: concurrent race (Promise.all) between simulated order creation via tables.public.ts
+      // and HTTP release can NEVER leave an OPEN order on a VACANT table.
+      const seamRaceB = await json(
+        await mutateTable("", "POST", {
+          areaId: releaseArea.id,
+          code: "T07SR3",
+          seats: 4,
+        }),
+        201,
+      );
+      assert.equal(
+        (await mutateTable(`/${seamRaceB.id}/occupy`, "POST", undefined, salesCookie)).status,
+        204,
+      );
+      const [raceOrderB, raceReleaseB] = await Promise.all([
+        db.$transaction(
+          async (tx) => {
+            const ctx = await lockTableContext(tx, seamRaceB.id);
+            assertTableServiceable(ctx);
+            await occupyTable(tx, seamRaceB.id);
+            return tx.order.create({
+              data: {
+                createdInShiftId: shift.id,
+                serviceType: "DINE_IN",
+                diningTableId: seamRaceB.id,
+                status: "OPEN",
+                totalAmount: 45000,
+              },
+            });
+          },
+          { isolationLevel: "ReadCommitted", timeout: 15000 },
+        ),
+        mutateTable(`/${seamRaceB.id}/release`, "POST", undefined, salesCookie),
+      ]);
+      assert.equal(raceOrderB.status, "OPEN");
+      const finalRaceBTable = await db.diningTable.findUniqueOrThrow({
+        where: { id: seamRaceB.id },
+      });
+      const finalRaceBOpenOrders = await db.order.count({
+        where: { diningTableId: seamRaceB.id, status: "OPEN" },
+      });
+      assert.equal(finalRaceBOpenOrders, 1);
+      // Invariant: an OPEN order can never remain on a VACANT table.
+      assert.equal(finalRaceBTable.occupancy, "OCCUPIED");
+      assert.ok(
+        raceReleaseB.status === 204 ||
+          (raceReleaseB.status === 409 &&
+            (await raceReleaseB.json()).error.code === "TABLE_HAS_OPEN_ORDER"),
+        `Unexpected concurrent release/order-seam outcome: ${raceReleaseB.status}`,
+      );
+    },
+  );
 });

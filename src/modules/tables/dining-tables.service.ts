@@ -24,7 +24,9 @@ import {
   findDiningTableAreaSnapshot,
   findDiningTableByCode,
   findDiningTablePage,
+  hasUnservedTableOrderItems,
   lockDiningTable,
+  markDiningTableVacant,
   softDeleteDiningTableRecord,
   updateDiningTableRecord,
   type SelectedDiningTable,
@@ -277,6 +279,55 @@ export function occupyDiningTable(token: string, id: number) {
       details: {
         before: { occupancy: 'VACANT' },
         after: { occupancy: 'OCCUPIED' },
+      },
+    });
+  });
+}
+
+/**
+ * Explicit staff table-release transition: locks only the employee (via authorization)
+ * and the dining-table row, then checks blockers in strict precedence order:
+ * 1. Missing or soft-deleted table (`404 TABLE_NOT_FOUND`)
+ * 2. Not occupied (`409 TABLE_NOT_OCCUPIED`, before order or item checks)
+ * 3. Any `OPEN` order (`409 TABLE_HAS_OPEN_ORDER`)
+ * 4. Any item in a non-`CANCELLED` order with `preparedQuantity + cancelledQuantity < quantity`
+ *    (`409 TABLE_HAS_UNSERVED_ITEMS`)
+ *
+ * Active table or area status is intentionally not required so an inconsistent occupied
+ * table can still become `VACANT`. Transitions occupancy to `VACANT` and writes one
+ * `TABLE_RELEASED` audit in the same transaction.
+ *
+ * Serializes against future dine-in order creation on the dining-table row lock when
+ * order writers go through `tables.public.ts` (`lockTableContext` -> `assertTableServiceable`
+ * -> `occupyTable` -> insert order). Writers that bypass that seam do not receive this
+ * serialization guarantee. Payment, order cancellation, shift closing, and elapsed time
+ * never invoke this transition.
+ */
+export function releaseDiningTable(token: string, id: number) {
+  return transaction(async (tx) => {
+    const actor = await authorizeAnyOf(tx, token, TABLE_OCCUPANCY_PERMISSIONS);
+    const context = await lockTableContext(tx, id);
+    if (context.occupancy !== 'OCCUPIED') {
+      throw new ApiError(409, 'TABLE_NOT_OCCUPIED');
+    }
+    if ((await countOpenTableOrders(tx, id)) > 0) {
+      throw new ApiError(409, 'TABLE_HAS_OPEN_ORDER');
+    }
+    if (await hasUnservedTableOrderItems(tx, id)) {
+      throw new ApiError(409, 'TABLE_HAS_UNSERVED_ITEMS');
+    }
+    await markDiningTableVacant(tx, id);
+    await audit(tx, {
+      employeeId: actor.id,
+      action: 'TABLE_RELEASED',
+      entityType: DINING_TABLE_ENTITY_TYPE,
+      entityKey: { id },
+      details: {
+        tableId: context.id,
+        areaId: context.areaId,
+        code: context.code,
+        before: { occupancy: 'OCCUPIED' },
+        after: { occupancy: 'VACANT' },
       },
     });
   });

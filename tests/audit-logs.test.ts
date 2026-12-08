@@ -36,6 +36,9 @@ test('audit HTTP reads require a session, validate queries and prevent caching',
   assert.equal(detailSchema.id.type, 'string');
   assert.equal(detailSchema.details.properties.oldExpectedCheckout.type, 'string');
   assert.equal(detailSchema.details.properties.newRentalId.type, 'integer');
+  assert.equal(detailSchema.details.properties.tableId.type, 'integer');
+  assert.equal(detailSchema.details.properties.areaId.type, 'integer');
+  assert.equal(detailSchema.details.properties.code.type, 'string');
   assert.deepEqual(detailSchema.related.required, ['orderIds', 'transactionIds', 'shiftIds']);
   assert.equal(paths['/api/v1/audit-logs'].get.responses['200'].content['application/json'].schema.additionalProperties, false);
 });
@@ -218,6 +221,35 @@ test('dining-table audit details preserve approved fields and soft-delete timest
         status: 'INACTIVE',
         occupancy: 'VACANT',
         deleted_at: '2026-12-06T12:30:00.000Z',
+      },
+    },
+  );
+  assert.deepEqual(
+    auditDetail({
+      ...baseRow,
+      action: 'TABLE_RELEASED',
+      details: {
+        tableId: 14,
+        areaId: 5,
+        code: 'B2',
+        before: { occupancy: 'OCCUPIED' },
+        after: { occupancy: 'VACANT' },
+        secret: 'hidden',
+      },
+    }),
+    {
+      id: '502',
+      createdAt: '2026-12-06T12:00:00.000Z',
+      actor: { id: 2, fullName: 'Admin' },
+      action: 'TABLE_RELEASED',
+      entityType: 'dining_tables',
+      entityId: '14',
+      details: {
+        tableId: 14,
+        areaId: 5,
+        code: 'B2',
+        before: { occupancy: 'OCCUPIED' },
+        after: { occupancy: 'VACANT' },
       },
     },
   );

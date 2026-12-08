@@ -14,7 +14,7 @@ import {
 import {
   MAX_TABLE_ID,
   TABLE_OCCUPANCIES,
-  TABLE_READ_PERMISSIONS,
+  TABLE_OCCUPANCY_PERMISSIONS,
   TABLE_STATUSES,
 } from '../modules/tables/dining-tables.constants.ts';
 import {
@@ -109,10 +109,18 @@ const tableErrorDescriptions: Record<number, string> = {
 const tableOccupyErrorDescriptions: Record<number, string> = {
   400: 'Invalid table identifier.',
   401: 'Authentication session required or expired.',
-  403: `Origin rejected or missing ${TABLE_READ_PERMISSIONS.join(' or ')} permission.`,
+  403: `Origin rejected or missing ${TABLE_OCCUPANCY_PERMISSIONS.join(' or ')} permission.`,
   404: 'Dining table not found.',
   409: 'Dining table is already occupied (TABLE_OCCUPIED).',
   422: 'Dining table or its service area is inactive or unavailable (TABLE_UNAVAILABLE or AREA_UNAVAILABLE).',
+};
+
+const tableReleaseErrorDescriptions: Record<number, string> = {
+  400: 'Invalid table identifier.',
+  401: 'Authentication session required or expired.',
+  403: `Origin rejected or missing ${TABLE_OCCUPANCY_PERMISSIONS.join(' or ')} permission.`,
+  404: 'Dining table not found.',
+  409: 'Dining table is not occupied (TABLE_NOT_OCCUPIED), has an open order (TABLE_HAS_OPEN_ORDER), or has unserved items in a non-cancelled order (TABLE_HAS_UNSERVED_ITEMS).',
 };
 
 function tablesOperation(
@@ -318,7 +326,7 @@ export const tablePaths = {
   '/api/v1/tables/{id}/occupy': {
     post: {
       ...tablesOperation(
-        `Occupy a serviceable vacant dining table (${TABLE_READ_PERMISSIONS.join(' or ')})`,
+        `Occupy a serviceable vacant dining table (${TABLE_OCCUPANCY_PERMISSIONS.join(' or ')})`,
         tableOccupyErrorDescriptions,
         MAX_TABLE_ID,
         {
@@ -329,6 +337,22 @@ export const tablePaths = {
       ),
       description:
         'Locks the dining table and marks a serviceable VACANT table OCCUPIED, writing a RECORD_UPDATED audit. Rejects an already OCCUPIED table with 409 TABLE_OCCUPIED regardless of table or area status.',
+    },
+  },
+  '/api/v1/tables/{id}/release': {
+    post: {
+      ...tablesOperation(
+        `Release an occupied dining table explicitly (${TABLE_OCCUPANCY_PERMISSIONS.join(' or ')})`,
+        tableReleaseErrorDescriptions,
+        MAX_TABLE_ID,
+        {
+          id: true,
+          status: 204,
+          errors: [400, 401, 403, 404, 409],
+        },
+      ),
+      description:
+        'Locks the dining table and explicitly transitions an OCCUPIED table to VACANT after confirming no OPEN order and no unserved item in a non-cancelled order remain, writing a TABLE_RELEASED audit. Active table or area status is not required. Payment, order cancellation, shift closing, and elapsed time never release a table.',
     },
   },
 };

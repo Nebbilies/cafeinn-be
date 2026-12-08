@@ -5,6 +5,7 @@ import {
   auditArtistDetails, auditCashierDetails, auditCheckInDetails, auditDiningTableDetails,
   auditEntityId, auditFailureDetails, auditOutput, auditProgramDetails,
   auditRoomExtendedDetails, auditRoomMovedDetails, auditSafeDetails, auditServiceAreaDetails,
+  auditTableReleasedDetails,
 } from './audit-logs.schema.ts';
 
 const referenceId = z.union([z.int().positive(), auditEntityId]);
@@ -36,6 +37,7 @@ function detailSchema({ action, entityType }: AuditRow) {
   if (action === 'SHIFT_OPENED' || action === 'SHIFT_CLOSED') return auditCashierDetails;
   if (action === 'CHECKIN_RECORDED') return auditCheckInDetails;
   if (action === 'PAYMENT_MISMATCH' || action === 'REFUND_REJECTED') return auditFailureDetails;
+  if (action === 'TABLE_RELEASED') return auditTableReleasedDetails;
   if (
     action === 'RECORD_CREATED' ||
     action === 'RECORD_UPDATED' ||

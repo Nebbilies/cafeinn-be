@@ -135,6 +135,7 @@ test('anonymous dining-table requests require a staff session and are never cach
     ['PATCH', '/api/v1/tables/1', { seats: 6 }],
     ['DELETE', '/api/v1/tables/1', undefined],
     ['POST', '/api/v1/tables/1/occupy', undefined],
+    ['POST', '/api/v1/tables/1/release', undefined],
   ] as const) {
     const response = await fetch(base + path, {
       method,
@@ -159,6 +160,7 @@ test('foreign-origin dining-table requests are rejected before authentication', 
     ['PATCH', '/api/v1/tables/1'],
     ['DELETE', '/api/v1/tables/1'],
     ['POST', '/api/v1/tables/1/occupy'],
+    ['POST', '/api/v1/tables/1/release'],
   ] as const) {
     for (const headers of headerCases) {
       const response = await fetch(base + path, {
@@ -214,6 +216,7 @@ test('dining-table item endpoints reject invalid identifiers before storage acce
       ['PATCH', ''],
       ['DELETE', ''],
       ['POST', '/occupy'],
+      ['POST', '/release'],
     ] as const) {
       const response = await fetch(base + '/api/v1/tables/' + id + suffix, {
         method,
@@ -480,7 +483,6 @@ test('OpenAPI documents dining-table paths, schemas, parameters, security, and e
   }
   assert.equal(detail.delete.responses[204].content, undefined);
   assert.equal(document.paths['/api/v1/tables/{id}/restore'], undefined);
-  assert.equal(document.paths['/api/v1/tables/{id}/release'], undefined);
 
   const occupy = document.paths['/api/v1/tables/{id}/occupy']?.post;
   assert.ok(occupy);
@@ -497,6 +499,27 @@ test('OpenAPI documents dining-table paths, schemas, parameters, security, and e
   assert.equal(occupyIdParameter.schema.minimum, 1);
   assert.equal(occupyIdParameter.schema.maximum, 2147483647);
 
+  const release = document.paths['/api/v1/tables/{id}/release']?.post;
+  assert.ok(release);
+  assert.deepEqual(release.security, [{ staffCookie: [] }]);
+  assert.equal(release.requestBody, undefined);
+  assert.equal(release.responses[204]?.content, undefined);
+  for (const status of [204, 400, 401, 403, 404, 409]) {
+    assert.ok(release.responses[status], `POST release ${status}`);
+  }
+  assert.equal(release.responses[422], undefined);
+  const releaseIdParameter = release.parameters.find(
+    (parameter: { in: string; name: string }) =>
+      parameter.in === 'path' && parameter.name === 'id',
+  );
+  assert.equal(releaseIdParameter.schema.minimum, 1);
+  assert.equal(releaseIdParameter.schema.maximum, 2147483647);
+
+  const areaCollection = document.paths['/api/v1/areas'];
+  const areaDetail = document.paths['/api/v1/areas/{id}'];
+  assert.ok(areaCollection?.get && areaCollection?.post);
+  assert.ok(areaDetail?.get && areaDetail?.patch && areaDetail?.delete);
+
   for (const operation of [detail.get, detail.patch, detail.delete]) {
     const pathParameter = operation.parameters.find(
       (parameter: { in: string; name: string }) =>
@@ -510,6 +533,15 @@ test('OpenAPI documents dining-table paths, schemas, parameters, security, and e
   }
 
   const schemas = JSON.stringify([
+    areaCollection.get.parameters,
+    areaCollection.get.responses,
+    areaCollection.post.requestBody,
+    areaCollection.post.responses,
+    areaDetail.get.responses,
+    areaDetail.patch.requestBody,
+    areaDetail.patch.responses,
+    areaDetail.delete.responses,
+    collection.get.parameters,
     createRequest,
     patchSchema,
     item.properties,
@@ -517,9 +549,20 @@ test('OpenAPI documents dining-table paths, schemas, parameters, security, and e
     detail.get.responses,
     detail.patch.responses,
     detail.delete.responses,
+    occupy.parameters,
     occupy.responses,
+    release.parameters,
+    release.responses,
   ]);
-  for (const forbidden of ['coordinate', 'position', 'layout', 'deletedAt', 'deleted_at']) {
+  for (const forbidden of [
+    'coordinate',
+    'position',
+    'layout',
+    'floorPlan',
+    'floor_plan',
+    'deletedAt',
+    'deleted_at',
+  ]) {
     assert.equal(schemas.includes(forbidden), false, forbidden);
   }
 });
