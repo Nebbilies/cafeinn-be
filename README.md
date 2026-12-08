@@ -194,6 +194,22 @@ The upgrade verifies the demo marker, original report rows and the supporting ex
 
 Apply the upgrade before serving reports from an older seeded database. For a new report, preview the inclusive Vietnam dates with `/api/v1/profit-reports/expense-summary` and `/api/v1/profit-reports/revenue-summary`. Submit `expenseConfirmations` and `revenueConfirmations` with each reconciled line's `code`, `digest` and `note` when creating a version. Confirm an empty line only after establishing coverage for that line and period. Missing source evidence leaves the report provisional. Checking compares the saved evidence with current data, and CSV export uses the selected saved version. See the [decision log](docs/decision_log.md#bl-065-period-expenses-and-profit-reporting) and `/api-docs/` for the contract.
 
+### Confirm evidence on an existing current-format demo seed
+
+For a demo database that already has the current BM28 fixtures, preview the revenue evidence backfill on the authorized demo target:
+
+```sh
+npm run db:seed:upgrade-profit -- --confirm-revenue --dry-run
+```
+
+The preview compares the fixture reports, refund records and current revenue digests. If the result is `ready`, apply it:
+
+```sh
+npm run db:seed:upgrade-profit -- --confirm-revenue --apply
+```
+
+The backfill adds classification to verified demo refund audit details and appends confirmed snapshots for complete demo reports. It preserves report versions, amounts and operational transactions. A repeat returns `unchanged`. The legacy demo upgrade above retains its provisional report status where A or D lacks source evidence.
+
 New demo accounts use the password configured when the seed first ran:
 
 | Username | Roles | Status |

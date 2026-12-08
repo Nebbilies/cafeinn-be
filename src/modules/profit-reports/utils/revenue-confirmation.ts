@@ -18,6 +18,20 @@ export function timedRevenueEntry(sourceId: string, amount: number, at: Date, re
   return { sourceId, amount, occurredAt: at.toISOString(), occurredOn: vietnamDate(at), reference };
 }
 
+export function refundRevenueEntry(
+  { id, amount, allocationId }: { id: number; amount: number; allocationId: number },
+  transactionId: number,
+  at: Date,
+) {
+  return timedRevenueEntry(
+    `refund:${id}`, amount, at, `PaymentAllocation:${allocationId} / PaymentTransaction:${transactionId}`,
+  );
+}
+
+export function keyedDeduction(entry: Entry, key: string): Entry {
+  return { ...entry, reference: `${entry.reference} / ${key}` };
+}
+
 function compareEntries(left: Entry, right: Entry) {
   return left.occurredOn.localeCompare(right.occurredOn)
     || left.sourceId.localeCompare(right.sourceId);

@@ -2,26 +2,21 @@ import { formatDatabaseDate } from "../../src/common/utils/calendar-date.ts";
 import { vietnamDate } from "../../src/common/utils/time-interval.ts";
 import { expenseDto } from "../../src/modules/expenses/expenses.presenter.ts";
 import {
-  REPORT_EXPENSE_CODES,
   REPORT_LINE_CODES,
   REVENUE_CODES,
 } from "../../src/modules/profit-reports/constants/profit-reports.constants.ts";
 import { expenseGroups } from "../../src/modules/profit-reports/utils/expense-confirmation.ts";
-import type { ExpenseLineEvidence } from "../../src/modules/profit-reports/profit-reports.schema.ts";
+import type { ReportSnapshotEvidence, RevenueLineEvidence } from "../../src/modules/profit-reports/profit-reports.schema.ts";
+import { numericSourceKey } from "../../src/modules/profit-reports/profit-revenue-source.schema.ts";
+import { keyedDeduction, refundRevenueEntry, revenueGroup, timedRevenueEntry } from "../../src/modules/profit-reports/utils/revenue-confirmation.ts";
 import type { DemoData } from "./data-types.ts";
+import { demoRefundImpact } from "./demo-refund-evidence.ts";
 
 type DemoDates = {
   date: (day: number) => Date;
   at: (day: number, hour?: number) => Date;
 };
-type Contribution = { sourceId: string; amount: number; occurredOn: string };
-type DemoProfitEvidence = {
-  expenseEvidence: {
-    code: (typeof REPORT_EXPENSE_CODES)[number];
-    evidence: ExpenseLineEvidence;
-  }[];
-  revenueEvidence: { code: "A" | "B" | "C" | "D"; entries: Contribution[] }[];
-};
+type Contribution = RevenueLineEvidence["entries"][number];
 
 const reportPeriods = [
   { id: 1, fromDay: -29, toDay: -1 },
@@ -41,7 +36,7 @@ export function addDemoProfitReports(
 ) {
   const createdAt = at(0, 8);
   const meta = { createdAt, updatedAt: createdAt };
-  const evidence = new Map<number, DemoProfitEvidence>();
+  const evidence = new Map<number, ReportSnapshotEvidence>();
   for (const { id, fromDay, toDay } of reportPeriods) {
     const fromDate = date(fromDay);
     const toDate = date(toDay);
@@ -71,10 +66,12 @@ export function addDemoProfitReports(
           entries,
         },
       })),
-      revenueEvidence: REVENUE_CODES.map((code) => ({
-        code,
-        entries: revenue[code],
-      })),
+      revenueEvidence: REVENUE_CODES.map((code) => {
+        if (legacy || upgrading || report.dataCompleteness !== "COMPLETE")
+          return { code, entries: revenue[code] };
+        const group = revenueGroup(period, code, { entries: revenue[code], issues: [] });
+        return { code, entries: group.entries, revenueDigest: group.digest, confirmedById: 1 };
+      }),
     });
   }
   return evidence;
@@ -132,7 +129,8 @@ function collectPreparedItems(
       unitPrice: number;
     };
     const amount = quantity * unitPrice;
-    return [{ sourceId: String(event.id), amount, occurredOn }];
+    const { id } = numericSourceKey.parse(event.entityKey);
+    return [timedRevenueEntry(`preparation:${event.id}`, amount, event.createdAt, `OrderItem:${id}`)];
   });
 }
 
@@ -146,7 +144,7 @@ function collectCheckInSurcharges(
     )!;
     const occurredOn = vietnamDate(checkIn.createdAt);
     return inPeriod(occurredOn)
-      ? [{ sourceId: String(charge.id), amount: charge.amount, occurredOn }]
+      ? [timedRevenueEntry(`surcharge:${charge.id}`, charge.amount, checkIn.createdAt, `EventCheckIn:${checkIn.id}`)]
       : [];
   });
 }
@@ -159,7 +157,7 @@ function collectCheckedOutRoomCharges(
     if (!rental.checkedOutAt || rental.amount === null) return [];
     const occurredOn = vietnamDate(rental.checkedOutAt);
     return inPeriod(occurredOn)
-      ? [{ sourceId: String(rental.id), amount: rental.amount, occurredOn }]
+      ? [timedRevenueEntry(`rental:${rental.id}`, rental.amount, rental.checkedOutAt, `RoomRental:${rental.id}`)]
       : [];
   });
 }
@@ -172,7 +170,7 @@ function collectCompletedRefunds(
     if (request.status !== "COMPLETED") return [];
     const occurredOn = vietnamDate(request.updatedAt);
     return inPeriod(occurredOn)
-      ? [{ sourceId: String(request.id), amount: request.amount, occurredOn }]
+      ? [keyedDeduction(refundRevenueEntry(request, request.refundTransactionId!, request.updatedAt), demoRefundImpact(request.id).key)]
       : [];
   });
 }

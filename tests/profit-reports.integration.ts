@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import test from "node:test";
 import mariadb from "mariadb";
+import { confirmDemoRevenue } from "../prisma/seed/confirm-demo-revenue.ts";
 import { buildDemoData } from "../prisma/seed/demo-data.ts";
 import { DemoSeedPasswordError, populate } from "../prisma/seed/populate.ts";
 import { upgradeDemoProfitReports } from "../prisma/seed/upgrade-profit.ts";
@@ -181,6 +183,7 @@ test(`profit reports use the real MySQL schema with the ${scenario} seed`, async
     const sources = await revenueSummary(upgraded);
     assert.equal(sources.lines.find(({ code }) => code === "A")?.canConfirm, false);
     assert.equal(sources.lines.find(({ code }) => code === "D")?.canConfirm, false);
+    await assert.rejects(confirmDemoRevenue(db, false), /differ from the current fixture/);
     return;
   }
 
@@ -209,7 +212,60 @@ test(`profit reports use the real MySQL schema with the ${scenario} seed`, async
     const line = initial.lines.find((entry) => entry.code === code);
     assert.deepEqual(line?.revenueEvidence?.entries, entries);
     assert.equal(line?.amount, entries.reduce((total, entry) => total + entry.amount, 0));
+    if (code === "D") assert.ok(entries.every(({ reference }) => /PaymentTransaction:\d+/.test(reference ?? "")));
   }
+  assert.equal((await confirmDemoRevenue(db, false)).state, "unchanged");
+  for (const { id } of fixture.profitReport.filter(({ dataCompleteness }) => dataCompleteness === "COMPLETE")) {
+    const saved = await db.auditLog.findFirstOrThrow({ where: {
+      action: "REPORT_CREATED", entityType: "ProfitReport", entityKey: { path: "$.id", equals: id },
+    } });
+    const evidence = reportSnapshotAudit.parse(saved.details);
+    const row = fixture.profitReport.find((report) => report.id === id)!;
+    const summary = await revenueSummary({
+      fromDate: formatDatabaseDate(row.fromDate), toDate: formatDatabaseDate(row.toDate),
+    });
+    for (const line of summary.lines) {
+      const confirmed = evidence.revenueEvidence?.find(({ code }) => code === line.code);
+      assert.equal(confirmed?.confirmedById, 1);
+      assert.equal(confirmed?.revenueDigest, line.digest);
+    }
+    await db.auditLog.update({ where: { id: saved.id }, data: { details: {
+      expenseEvidence: evidence.expenseEvidence,
+      revenueEvidence: evidence.revenueEvidence!.map(({ code, entries }) => ({ code, entries: entries.map(
+        ({ sourceId, amount, occurredOn }) => ({ sourceId: sourceId.split(":")[1], amount, occurredOn }),
+      ) })),
+    } } });
+  }
+  const refundAudits = fixture.auditLog.filter(({ action }) => action === "REFUND_COMPLETED");
+  for (const saved of refundAudits) {
+    const { transactionId, amount } = saved.details as { transactionId: number; amount: number };
+    await db.auditLog.update({ where: { id: saved.id }, data: { details: { transactionId, amount } } });
+  }
+  const beforeConfirm = await db.auditLog.count();
+  assert.equal((await request("POST", `${path}/3/check`)).status, 409);
+  const preview = spawnSync(process.execPath, [
+    "prisma/upgrade-demo-profit.ts", "--confirm-revenue", "--dry-run",
+  ], { encoding: "utf8" });
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.deepEqual(JSON.parse(preview.stdout), {
+    referenceDate, reportIds: [1, 3], refundAudits: refundAudits.length, state: "ready",
+  });
+  assert.equal(await db.auditLog.count(), beforeConfirm);
+  const oldRefundAudit = await db.auditLog.findUniqueOrThrow({ where: { id: refundAudits[0].id } });
+  assert.ok(!Object.hasOwn(oldRefundAudit.details as object, "revenueImpact"));
+  const source = fixture.eventSurcharge[0];
+  await db.eventSurcharge.update({ where: { id: source.id }, data: { amount: { increment: 1 } } });
+  await assert.rejects(confirmDemoRevenue(db, false), /differ from the current fixture/);
+  await assert.rejects(confirmDemoRevenue(db, true), /differ from the current fixture/);
+  assert.equal(await db.auditLog.count(), beforeConfirm);
+  await db.eventSurcharge.update({ where: { id: source.id }, data: { amount: source.amount } });
+  assert.equal((await confirmDemoRevenue(db, true)).state, "upgraded");
+  assert.equal(await db.auditLog.count(), beforeConfirm + 2);
+  assert.equal((await confirmDemoRevenue(db, true)).state, "unchanged");
+  assert.equal((await request("POST", `${path}/3/check`)).status, 200);
+  const incomplete = reportOutput.parse(await (await request("GET", `${path}/2`)).json());
+  assert.equal(incomplete.dataCompleteness, "MISSING_DATA");
+  assert.ok(incomplete.lines.every(({ revenueEvidence }) => !revenueEvidence?.confirmedById));
   const populatedInput = await reconciliation(initial);
   const populated = await create(populatedInput);
   assert.equal(populated.status, "PROVISIONAL");
@@ -559,4 +615,63 @@ test(`profit reports use the real MySQL schema with the ${scenario} seed`, async
   const afterExclusion = (await revenueSummary(initial)).lines.find(({ code }) => code === "D")!;
   assert.equal(afterExclusion.canConfirm, true);
   assert.equal(afterExclusion.recordedAmount, initial.lines.find(({ code }) => code === "D")!.amount! - refund.amount);
+
+  const originalRefundTransaction = fixture.paymentTransaction.find(({ id }) => id === refund.refundTransactionId)!;
+  const relinked = await db.paymentTransaction.create({ data: { ...originalRefundTransaction, id: undefined, bankReference: null } });
+  await db.paymentTransaction.update({ where: { id: originalRefundTransaction.id }, data: { status: "PENDING" } });
+  await db.refundRequest.update({ where: { id: refund.id }, data: { refundTransactionId: relinked.id } });
+  await db.auditLog.update({ where: { id: refundEvent.id }, data: { details: {
+    transactionId: relinked.id, amount: refund.amount, revenueImpact: { kind: "EXCLUDED" },
+  } } });
+  const rebound = (await revenueSummary(initial)).lines.find(({ code }) => code === "D")!;
+  assert.equal(rebound.canConfirm, true);
+  assert.equal(rebound.recordedAmount, afterExclusion.recordedAmount);
+  assert.notEqual(rebound.digest, afterExclusion.digest);
+
+  const allocation = fixture.paymentAllocation.find(({ id }) => id === refund.allocationId)!;
+  const excess = await db.paymentTransaction.create({ data: {
+    ...originalRefundTransaction, id: undefined, bankReference: null, amount: allocation.amount,
+  } });
+  const extraRefund = await db.refundRequest.create({ data: {
+    ...refund, id: undefined, amount: allocation.amount, refundTransactionId: excess.id,
+  } });
+  await db.auditLog.create({ data: {
+    action: "REFUND_COMPLETED", entityType: "RefundRequest", entityKey: { id: extraRefund.id },
+    createdAt: refundEvent.createdAt, details: {
+      transactionId: excess.id, amount: extraRefund.amount, revenueImpact: { kind: "DEDUCTION", key: "excess-refund" },
+    },
+  } });
+  const overRefunded = (await revenueSummary(initial)).lines.find(({ code }) => code === "D")!;
+  assert.equal(overRefunded.canConfirm, false);
+  assert.match(overRefunded.issues.join(" "), /exceed the original allocation/);
+
+  const february = { fromDate: "2027-02-03", toDate: "2027-02-03" };
+  const nextDay = { fromDate: "2027-02-04", toDate: "2027-02-04" };
+  const inFebruary = new Date("2027-02-03T02:00:00.000Z");
+  await db.refundRequest.update({ where: { id: refund.id }, data: { updatedAt: inFebruary } });
+  await db.auditLog.update({ where: { id: refundEvent.id }, data: {
+    createdAt: new Date("2027-02-04T02:00:00.000Z"),
+    details: { transactionId: relinked.id, amount: refund.amount },
+  } });
+  await db.auditLog.create({ data: {
+    action: "RECORD_CREATED", entityType: "RevenueDeduction", createdAt: inFebruary,
+    details: { effectiveOn: nextDay.fromDate, amount: "invalid" },
+  } });
+  const outside = (await revenueSummary(february)).lines.find(({ code }) => code === "D")!;
+  assert.equal(outside.canConfirm, true);
+  assert.equal(outside.recordedAmount, 0);
+  const inside = (await revenueSummary(nextDay)).lines.find(({ code }) => code === "D")!;
+  assert.equal(inside.canConfirm, false);
+  assert.match(inside.issues.join(" "), /completed refund lacks verified completion or revenue impact/);
+  assert.match(inside.issues.join(" "), /effective deduction lacks valid/);
+
+  const orphanDay = { fromDate: "2027-03-01", toDate: "2027-03-01" };
+  const orphanTime = new Date("2027-03-01T02:00:00.000Z");
+  await db.paymentTransaction.create({ data: {
+    ...originalRefundTransaction, id: undefined, bankReference: null, createdAt: orphanTime, updatedAt: orphanTime,
+  } });
+  const orphan = (await revenueSummary(orphanDay)).lines.find(({ code }) => code === "D")!;
+  assert.equal(orphan.canConfirm, false);
+  assert.match(orphan.issues.join(" "), /no completed refund request/);
+  assert.equal(orphan.recordedAmount, 0);
 });

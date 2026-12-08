@@ -1,6 +1,4 @@
 import { isDeepStrictEqual } from "node:util";
-import { z } from "zod";
-import { calendarDate } from "../../src/common/schemas/calendar-date.schema.ts";
 import { formatDatabaseDate } from "../../src/common/utils/calendar-date.ts";
 import { vietnamDateRange } from "../../src/common/utils/time-interval.ts";
 import type { Transaction } from "../../src/database/transaction.ts";
@@ -8,19 +6,10 @@ import type { PrismaClient } from "../../src/generated/prisma/client.ts";
 import { reportSnapshotAudit } from "../../src/modules/profit-reports/profit-reports.schema.ts";
 import { buildDemoData } from "./demo-data.ts";
 import type { DemoData } from "./data-types.ts";
-import {
-  DEMO_MARKER,
-  DEMO_ORDER_COUNT,
-  DEMO_VERSION,
-} from "./demo-seed.constants.ts";
+import { DEMO_MARKER } from "./demo-seed.constants.ts";
+import { seedMarker } from "./demo-seed.schema.ts";
 import { assertLegacyProfitSnapshot } from "./legacy-profit-snapshot.ts";
 import { validateDemoData } from "./validate-data.ts";
-
-const seedMarker = z.object({
-  version: z.literal(DEMO_VERSION),
-  referenceDate: calendarDate,
-  orders: z.literal(DEMO_ORDER_COUNT),
-});
 
 const byId = <T extends { id: number }>(rows: T[]) =>
   rows.toSorted((a, b) => a.id - b.id);

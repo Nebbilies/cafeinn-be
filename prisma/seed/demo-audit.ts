@@ -1,5 +1,6 @@
 import type { DemoData } from "./data-types.ts";
 import type { DemoMode } from "./demo-calendar.ts";
+import { demoRefundImpact } from "./demo-refund-evidence.ts";
 import type { addDemoProfitReports } from "./profit-fixtures.ts";
 
 type AuditRecord = DemoData["auditLog"][number];
@@ -68,7 +69,7 @@ function auditPayments(data: DemoData, audit: DemoAudit, mode: DemoMode) {
         amount: row.amount,
         // Current demo refunds reverse completed, billable item sales.
         ...(mode === "current" && {
-          revenueImpact: { kind: "DEDUCTION", key: `demo-refund-${row.id}` },
+          revenueImpact: demoRefundImpact(row.id),
         }),
       });
   });

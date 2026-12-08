@@ -167,11 +167,17 @@ export function validateDemoData(data: DemoData) {
     const checkin = data.eventCheckIn.find(row => row.id === fee.checkInId)!;
     requireValid(fee.amount === checkin.guestCount * fee.unitPrice, `surcharge ${fee.id} amount`);
   }
+  const committedRefunds = new Map<number, number>();
   for (const request of data.refundRequest) {
     const original = data.paymentAllocation.find(row => row.id === request.allocationId)!;
     requireValid(data.paymentTransaction.find(row => row.id === original.transactionId)?.kind === 'COLLECTION', `refund ${request.id} original`);
     requireValid(request.amount > 0 && request.amount <= original.amount, `refund ${request.id} amount`);
     requireValid((request.status === 'COMPLETED') === (request.refundTransactionId !== null), `refund ${request.id} completion`);
+    if (request.status === 'COMPLETED' || request.status === 'PENDING_APPROVAL' || request.status === 'APPROVED') {
+      const committed = (committedRefunds.get(request.allocationId) ?? 0) + request.amount;
+      requireValid(committed <= original.amount, `refunds and reservations exceed allocation ${request.allocationId}`);
+      committedRefunds.set(request.allocationId, committed);
+    }
   }
   for (const program of data.program) {
     requireValid(data.scheduleVersion.some(row => row.id === program.publishedScheduleVersionId && row.programId === program.id && row.status === 'PUBLISHED'), `program ${program.id} publication`);

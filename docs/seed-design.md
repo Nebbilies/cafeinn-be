@@ -54,7 +54,7 @@ Build a single scenario graph and derive its monetary/time values. Do not indepe
 - Each order has the required service context; item preparation plus cancellation never exceeds ordered quantity.
 - Order totals equal net item charges plus the distinct source fees/rental charges assigned to that order.
 - Every allocation has exactly one source. Successful collection allocations match the collected components without collecting the same source twice.
-- Refund requests refer to original collection allocations. Completed/refund-reserved amounts never exceed the remaining refundable amount. Refund transaction allocations, when present, retain the original source and are filtered by transaction kind.
+- Refund requests refer to original collection allocations. The total of `COMPLETED`, `PENDING_APPROVAL` and `APPROVED` requests for an allocation must fit its original amount. Pending and approved requests reserve the refundable balance. Rejected and failed requests release their reservation. Refund transaction allocations, when present, retain the original source and are filtered by transaction kind.
 - Cash tender is sufficient for cash collections and NULL for bank transactions/refunds. Cash-shift totals use successful cash collections and completed cash refunds only.
 - Rental times and room bookings do not overlap improperly. Expected checkout follows check-in. Each rental keeps its own locked rate, minimum duration, rounding, and charge.
 - Recurring batch weekdays are a distinct nonempty JSON array of allowed codes. Generated programs match the pattern/date range and the stored generated count.

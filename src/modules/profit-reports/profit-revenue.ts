@@ -9,7 +9,7 @@ import {
   findSourceEvents,
   type RevenueRange,
 } from "./profit-revenue.repository.ts";
-import { preparationDetails } from "./profit-revenue-source.schema.ts";
+import { preparationDetails, type VerifiedRefundEvidence } from "./profit-revenue-source.schema.ts";
 import { collectRevenueDeductions } from "./profit-revenue-deductions.ts";
 import { eventsBySource, sourceRefs, withinRevenueRange } from "./utils/revenue-source.ts";
 import { revenueGroup, timedRevenueEntry, type RevenueFacts } from "./utils/revenue-confirmation.ts";
@@ -76,14 +76,14 @@ async function collectCheckoutCharges(tx: Transaction, range: RevenueRange): Pro
   return { entries, issues: missing ? ["A room checkout lacks a finalized charge or valid checkout time."] : [] };
 }
 
-export async function periodRevenueGroups(tx: Transaction, { fromDate, toDate }: ReportPeriod) {
+export async function periodRevenueGroups(tx: Transaction, { fromDate, toDate }: ReportPeriod, verifiedEvidence?: VerifiedRefundEvidence) {
   const period = { fromDate, toDate };
   const range = vietnamDateRange(fromDate, toDate);
   const [items, surcharges, rooms, deductions] = await Promise.all([
     collectPreparedItems(tx, range),
     collectCheckInCharges(tx, range),
     collectCheckoutCharges(tx, range),
-    collectRevenueDeductions(tx, period, range),
+    collectRevenueDeductions(tx, period, range, verifiedEvidence),
   ]);
   return [
     revenueGroup(period, "A", items),

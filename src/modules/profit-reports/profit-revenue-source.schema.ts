@@ -13,18 +13,21 @@ export const preparationDetails = z.object({
   quantity: z.int().min(1).max(MAX_UNSIGNED_SMALLINT),
   unitPrice: z.int().min(0).max(MAX_UNSIGNED_INT),
 });
-export const effectiveDeductionDetails = z.object({
-  amount,
+export const effectiveDeductionDate = z.object({
   effectiveOn: calendarDate,
+});
+export const effectiveDeductionDetails = effectiveDeductionDate.extend({
+  amount,
   sourceReference: z.string().trim().min(1).max(100),
 });
-export const refundRevenueImpact = z.discriminatedUnion("kind", [
+const refundRevenueImpact = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("EXCLUDED") }),
   z.object({ kind: z.literal("DEDUCTION"), key: reductionKey }),
 ]);
 export const completedRefundDetails = z.object({
   transactionId: resourceIdValue,
   amount,
-  revenueImpact: refundRevenueImpact,
 });
+export const classifiedRefundDetails = completedRefundDetails.extend({ revenueImpact: refundRevenueImpact });
 export const refundReductionKey = z.object({ revenueImpact: z.object({ key: reductionKey }) });
+export type VerifiedRefundEvidence = ReadonlyMap<bigint, z.infer<typeof classifiedRefundDetails>>;

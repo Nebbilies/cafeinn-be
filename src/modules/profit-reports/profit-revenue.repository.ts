@@ -93,6 +93,28 @@ export async function findCompletedRefunds(tx: Transaction, range: RevenueRange,
   }));
 }
 
+export async function hasUnlinkedRefundTransaction(tx: Transaction, range: RevenueRange) {
+  const inPeriod = rangeFilter(range);
+  const transaction = await tx.paymentTransaction.findFirst({
+    where: {
+      kind: "REFUND",
+      status: "SUCCEEDED",
+      AND: { OR: [{ refundRequest: null }, { refundRequest: { status: { not: "COMPLETED" } } }] },
+      OR: [{ createdAt: inPeriod }, { updatedAt: inPeriod }],
+    },
+    select: { id: true },
+  });
+  return transaction !== null;
+}
+
+export function completedRefundTotals(tx: Transaction, allocationIds: number[]) {
+  return tx.refundRequest.groupBy({
+    by: ["allocationId"],
+    where: { allocationId: { in: allocationIds }, status: "COMPLETED" },
+    _sum: { amount: true },
+  });
+}
+
 export async function findEffectiveDeductions(tx: Transaction, period: ReportPeriod, range: RevenueRange) {
   return bounded(await tx.auditLog.findMany({
     where: {

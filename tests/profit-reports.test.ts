@@ -6,8 +6,9 @@ import { buildDemoData } from "../prisma/seed/demo-data.ts";
 import { DEMO_MARKER, DEMO_VERSION } from "../prisma/seed/demo-seed.constants.ts";
 import { assertLegacyProfitSnapshot } from "../prisma/seed/legacy-profit-snapshot.ts";
 import { upgradeDemoProfitReports } from "../prisma/seed/upgrade-profit.ts";
+import { validateDemoData } from "../prisma/seed/validate-data.ts";
 import { createApp } from "../src/app.ts";
-import type { PrismaClient } from "../src/generated/prisma/client.ts";
+import type { Prisma, PrismaClient } from "../src/generated/prisma/client.ts";
 import { reportSnapshotAudit } from "../src/modules/profit-reports/profit-reports.schema.ts";
 import { serve } from "./support/http-fixture.ts";
 
@@ -115,6 +116,20 @@ test("new seed uses the BM28 mapping and preserves per-period evidence", () => {
   assert.equal(total(legacyCost.entries), total(currentCost.entries));
 });
 
+test("demo validation caps completed and reserved refunds per original allocation", () => {
+  const target = buildDemoData(referenceDate);
+  const completed = target.refundRequest.filter(({ status }) => status === "COMPLETED");
+  const fullyRefunded = completed.at(-1)!;
+  const allocationId = fullyRefunded.allocationId;
+  const reservation = target.refundRequest.find(({ status }) => status === "APPROVED")!;
+  Object.assign(reservation, { allocationId, amount: 1 });
+  assert.throws(() => validateDemoData(target), /refunds and reservations exceed allocation/);
+  reservation.status = "REJECTED";
+  assert.doesNotThrow(() => validateDemoData(target));
+  Object.assign(completed[0], { allocationId, amount: 1 });
+  assert.throws(() => validateDemoData(target), /refunds and reservations exceed allocation/);
+});
+
 test("legacy profit reports match the original captured snapshot and reject drift", () => {
   for (const date of [
     "1971-01-01",
@@ -175,7 +190,7 @@ test("demo upgrade CLI explains conflicting flags and sanitizes database failure
 test("seed upgrade previews, replaces only three legacy reports and is idempotent", async () => {
   const fixture = buildDemoData(referenceDate, "legacy");
   const changedReports: number[] = [];
-  const changedLines: number[] = [];
+  const changedLines: Pick<Prisma.ProfitReportLineUpdateArgs, "where" | "data">[] = [];
   const auditRows = fixture.auditLog
     .filter(({ action }) => action === "REPORT_CREATED")
     .reverse();
@@ -201,12 +216,8 @@ test("seed upgrade previews, replaces only three legacy reports and is idempoten
     },
     profitReportLine: {
       findMany: async () => structuredClone(fixture.profitReportLine),
-      update: async ({
-        where,
-      }: {
-        where: { reportId_id: { reportId: number } };
-      }) => {
-        changedLines.push(where.reportId_id.reportId);
+      update: async ({ where, data }: Prisma.ProfitReportLineUpdateArgs) => {
+        changedLines.push({ where, data });
       },
     },
     auditLog: {
@@ -264,6 +275,11 @@ test("seed upgrade previews, replaces only three legacy reports and is idempoten
   );
   assert.deepEqual(changedReports, [1, 2, 3]);
   assert.equal(changedLines.length, 30);
+  const upgraded = buildDemoData(referenceDate, "upgrade");
+  assert.deepEqual(changedLines, upgraded.profitReportLine.map(({ reportId, id, amount, dataStatus, notes }) => ({
+    where: { reportId_id: { reportId, id } },
+    data: { amount, dataStatus, notes },
+  })));
   assert.deepEqual(
     auditRows.slice(0, 3).map(({ employeeId }) => employeeId),
     [1, 1, 1],
@@ -273,7 +289,7 @@ test("seed upgrade previews, replaces only three legacy reports and is idempoten
     "unchanged",
   );
   assert.equal(changedReports.length, 3);
-  const upgraded = buildDemoData(referenceDate, "upgrade");
+  assert.equal(changedLines.length, 30);
   assert.equal(upgraded.profitReport[0].status, "PROVISIONAL");
   assert.equal(
     upgraded.profitReportLine.find(
