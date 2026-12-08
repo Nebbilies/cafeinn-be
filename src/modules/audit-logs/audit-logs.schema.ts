@@ -149,6 +149,7 @@ const detailState = auditState.extend({
   ...artistFields,
   ...serviceAreaFields,
   ...diningTableFields,
+  name: z.string().max(150).optional(),
   kind: z.enum(['SPECIAL', 'RECURRING', 'SOLO', 'BAND', ...AREA_KINDS]).optional(),
 });
 export const auditDetailOutput = auditOutput.extend({

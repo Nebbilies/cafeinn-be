@@ -70,7 +70,7 @@ const diningTableListQueryDescriptions = {
 /** Query strings arrive as text; the runtime schema coerces them to IDs. */
 const diningTableListParametersForDocs = {
   ...diningTableListParameters,
-  areaId: z.int().min(1).max(MAX_TABLE_ID),
+  areaId: z.int().min(1).max(MAX_AREA_ID),
 };
 
 function content(schema: z.ZodType, io: 'input' | 'output' = 'output') {
@@ -103,7 +103,7 @@ const tableErrorDescriptions: Record<number, string> = {
   403: `Origin rejected or missing ${TABLES_MANAGE_PERMISSION} permission.`,
   404: 'Dining table not found.',
   409: 'Duplicate table code, table is occupied, or table has an open order.',
-  422: 'Target service area is deleted or inactive.',
+  422: 'Target service area is missing, deleted, or inactive.',
 };
 
 const tableOccupyErrorDescriptions: Record<number, string> = {

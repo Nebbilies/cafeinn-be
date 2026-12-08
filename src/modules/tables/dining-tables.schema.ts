@@ -23,7 +23,7 @@ export const diningTableId = positiveIntId.transform(Number);
 
 const diningTableFieldsSchema = z.object({
   areaId: z.int().min(1).max(MAX_AREA_ID),
-  code: z.string().trim().min(1).max(MAX_TABLE_CODE_LENGTH).toUpperCase(),
+  code: z.string().trim().toUpperCase().min(1).max(MAX_TABLE_CODE_LENGTH),
   seats: z.int().min(MIN_TABLE_SEATS).max(MAX_TABLE_SEATS),
   status: z.enum(TABLE_STATUSES),
 });

@@ -315,6 +315,11 @@ test('dining-table input schemas trim and uppercase codes and default create sta
   );
   assert.deepEqual(patchDiningTable.parse({ code: '  b2  ' }), { code: 'B2' });
   assert.equal('status' in patchDiningTable.parse({ seats: 4 }), false);
+  assert.equal(
+    createDiningTable.safeParse({ areaId: 2, code: 'ß'.repeat(10), seats: 4 }).success,
+    false,
+  );
+  assert.equal(patchDiningTable.safeParse({ code: 'ß'.repeat(10) }).success, false);
 });
 
 test('dining-table filters, escaped search, DTO mapping, and allowlisted sorts follow the directory contract', () => {

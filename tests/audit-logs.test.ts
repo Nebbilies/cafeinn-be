@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createApp } from '../src/app.ts';
+import { openApiDocument } from '../src/config/openapi.ts';
 import { disconnectDatabase, getPrisma } from '../src/database/prisma.ts';
 import type { Prisma } from '../src/generated/prisma/client.ts';
 import { auditDetail } from '../src/modules/audit-logs/audit-logs.presenter.ts';
@@ -253,6 +254,21 @@ test('dining-table audit details preserve approved fields and soft-delete timest
       },
     },
   );
+
+  const detailSchema = openApiDocument.paths['/api/v1/audit-logs/{id}'].get.responses[200]
+    .content['application/json'].schema as unknown as {
+    properties: {
+      details: {
+        anyOf?: { properties?: { before?: { properties?: { name?: { maxLength?: number } } }; after?: { properties?: { name?: { maxLength?: number } } } } }[];
+        properties?: { before?: { properties?: { name?: { maxLength?: number } } }; after?: { properties?: { name?: { maxLength?: number } } } };
+      };
+    };
+  };
+  const detailsProps =
+    detailSchema.properties.details.properties ??
+    detailSchema.properties.details.anyOf?.find((variant) => variant.properties)?.properties;
+  assert.equal(detailsProps?.before?.properties?.name?.maxLength, 150);
+  assert.equal(detailsProps?.after?.properties?.name?.maxLength, 150);
 });
 
 test('audit reads and exports honor the same filters and export writes only its own event', async (context) => {
