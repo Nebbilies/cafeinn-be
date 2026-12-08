@@ -68,6 +68,19 @@ export async function authorize(tx: Transaction, token: string | undefined, perm
   }
   return staff;
 }
+/**
+ * Any-of permission check: succeeds when the caller holds at least one listed grant.
+ * Session, employee eligibility, absolute expiry, and idle expiry are validated exactly as
+ * in `authorize`, and idle activity is refreshed only after successful authorization.
+ * An empty list authorizes nobody.
+ */
+export function authorizeAnyOf(
+  tx: Transaction,
+  token: string | undefined,
+  permissions: readonly string[],
+) {
+  return authorize(tx, token, permissions);
+}
 export async function logout(token?: string) {
   if (!token) return;
   await transaction(async (tx) => {
