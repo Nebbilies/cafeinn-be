@@ -5,6 +5,7 @@ import { auditLogPaths } from './audit-logs-openapi.ts';
 import { collectionRefundPaths } from './collection-refunds-openapi.ts';
 import { operationalMetricPaths } from './operational-metrics-openapi.ts';
 import { menuPaths } from './menu-openapi.ts';
+import { tablePaths } from './tables-openapi.ts';
 
 export const openApiDocument = {
   openapi: '3.0.3',
@@ -21,6 +22,7 @@ export const openApiDocument = {
     { name: 'Collection and refund reports', description: 'BM27 cash movements and reconciliation.' },
     { name: 'Operational metrics', description: 'Recorded operational activity and evidence status.' },
     { name: 'Menu', description: 'Staff menu categories, prices, and availability.' },
+    { name: 'Tables', description: 'Service areas and dining tables.' },
   ],
   components: {securitySchemes:{staffCookie:{type:'apiKey',in:'cookie',name:'cafeinn_session'}}},
   paths: {
@@ -31,6 +33,7 @@ export const openApiDocument = {
     ...collectionRefundPaths,
     ...operationalMetricPaths,
     ...menuPaths,
+    ...tablePaths,
     '/api/v1/health': {
       get: {
         tags: ['Health'],

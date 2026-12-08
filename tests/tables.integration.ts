@@ -1,0 +1,243 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createApp } from "../src/app.ts";
+import { serve } from "./support/http-fixture.ts";
+import { disconnectDatabase, getPrisma } from "../src/database/prisma.ts";
+import { hashPassword } from "../src/modules/auth/auth-password.ts";
+import { tablesTestDatabaseUrl } from "./support/tables-test-database.ts";
+
+// Explicit runner only; never executed by the ordinary offline *.test.ts suite.
+const target = tablesTestDatabaseUrl(process.env.TABLES_TEST_DATABASE_URL);
+process.env.DATABASE_URL = target;
+
+test("service-area directory reads on isolated MySQL", async (context) => {
+  const db = getPrisma();
+  context.after(disconnectDatabase);
+  // Runner requires a fresh target and never clears arbitrary preexisting data.
+  assert.equal(
+    await db.employee.count(),
+    0,
+    "Integration target must be freshly migrated and empty",
+  );
+  assert.equal(await db.serviceArea.count(), 0);
+  assert.equal(await db.diningTable.count(), 0);
+
+  const tablesPermission = await db.permission.create({
+    data: { code: "tables.manage" },
+  });
+  const adminRole = await db.role.create({
+    data: {
+      name: "ADMIN",
+      rolePermissions: { create: { permissionId: tablesPermission.id } },
+    },
+  });
+  const eventRole = await db.role.create({ data: { name: "EVENT_STAFF" } });
+  const password = "test-Tables-123";
+  const passwordHash = await hashPassword(password);
+  const [admin, event] = await Promise.all(
+    [
+      ["tables-admin", adminRole.id],
+      ["tables-event", eventRole.id],
+    ].map(([username, roleId]) =>
+      db.employee.create({
+        data: {
+          username: String(username),
+          fullName: String(username),
+          email: `${username}@example.test`,
+          passwordHash,
+          status: "ACTIVE",
+          employeeRoles: { create: { roleId: Number(roleId) } },
+        },
+      }),
+    ),
+  );
+
+  const acoustic = await db.serviceArea.create({
+    data: { name: "Acoustic Hall", kind: "ACOUSTIC", status: "ACTIVE" },
+  });
+  const regular = await db.serviceArea.create({
+    data: { name: "Regular Corner", kind: "REGULAR", status: "ACTIVE" },
+  });
+  const inactive = await db.serviceArea.create({
+    data: { name: "Closed Room", kind: "REGULAR", status: "INACTIVE" },
+  });
+  const removed = await db.serviceArea.create({
+    data: {
+      name: "Removed Zone",
+      kind: "ACOUSTIC",
+      status: "INACTIVE",
+      deletedAt: new Date("2026-12-01T00:00:00.000Z"),
+    },
+  });
+
+  await db.diningTable.createMany({
+    data: [
+      { areaId: acoustic.id, code: "A1", seats: 2, status: "ACTIVE", occupancy: "VACANT" },
+      { areaId: acoustic.id, code: "A2", seats: 4, status: "ACTIVE", occupancy: "OCCUPIED" },
+      { areaId: acoustic.id, code: "A3", seats: 6, status: "INACTIVE", occupancy: "VACANT" },
+      { areaId: acoustic.id, code: "A9", seats: 2, status: "INACTIVE", occupancy: "VACANT", deletedAt: new Date("2026-12-01T00:00:00.000Z") },
+      { areaId: regular.id, code: "B1", seats: 2, status: "ACTIVE", occupancy: "VACANT" },
+      { areaId: regular.id, code: "B2", seats: 4, status: "INACTIVE", occupancy: "OCCUPIED" },
+      { areaId: inactive.id, code: "C1", seats: 8, status: "ACTIVE", occupancy: "VACANT" },
+    ],
+  });
+
+  const base = await serve(createApp(), context);
+  async function login(identifier: string) {
+    const response = await fetch(base + "/api/v1/auth/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ identifier, password }),
+    });
+    assert.equal(response.status, 200);
+    return response.headers.get("set-cookie")!.split(";")[0];
+  }
+  const [adminCookie, eventCookie] = await Promise.all([
+    login(admin.username),
+    login(event.username),
+  ]);
+  function request(path: string, cookie = adminCookie) {
+    return fetch(base + "/api/v1/areas" + path, { headers: { cookie } });
+  }
+  async function json(response: Response, status: number) {
+    if (response.status !== status) {
+      assert.fail(
+        `Expected HTTP ${status}, received ${response.status}: ${await response.text()}`,
+      );
+    }
+    return response.json();
+  }
+
+  await context.test(
+    "any authenticated staff member lists and reads areas without tables.manage",
+    async () => {
+      const page = await json(await request("", eventCookie), 200);
+      assert.deepEqual(Object.keys(page).sort(), ["items", "pagination"]);
+      assert.equal(page.pagination.totalItems, 3);
+      assert.deepEqual(
+        page.items.map((area: { id: number }) => area.id),
+        [acoustic.id, regular.id, inactive.id],
+      );
+      const acousticDto = page.items[0];
+      assert.deepEqual(Object.keys(acousticDto).sort(), [
+        "createdAt",
+        "id",
+        "kind",
+        "name",
+        "status",
+        "tableCount",
+        "updatedAt",
+      ]);
+      assert.equal(acousticDto.tableCount, 3);
+      assert.equal(typeof acousticDto.createdAt, "string");
+      assert.equal(typeof acousticDto.updatedAt, "string");
+      assert.ok(
+        page.items.some((area: { id: number }) => area.id === inactive.id),
+        "inactive but non-deleted areas remain visible",
+      );
+      assert.ok(
+        page.items.every((area: { id: number }) => area.id !== removed.id),
+        "soft-deleted areas are excluded",
+      );
+
+      const detail = await json(await request(`/${acoustic.id}`, eventCookie), 200);
+      assert.equal(detail.name, "Acoustic Hall");
+      assert.equal(detail.tableCount, 3);
+    },
+  );
+
+  await context.test(
+    "authenticated area reads do not refresh idle activity",
+    async () => {
+      const before = await db.authSession.findFirstOrThrow({
+        where: { employeeId: event.id },
+        select: { updatedAt: true },
+      });
+      await json(await request("", eventCookie), 200);
+      await json(await request(`/${regular.id}`, eventCookie), 200);
+      const after = await db.authSession.findFirstOrThrow({
+        where: { employeeId: event.id },
+        select: { updatedAt: true },
+      });
+      assert.equal(after.updatedAt.getTime(), before.updatedAt.getTime());
+    },
+  );
+
+  await context.test(
+    "tableCount includes every live table and excludes soft-deleted tables",
+    async () => {
+      const corner = await json(await request(`/${regular.id}`), 200);
+      assert.equal(corner.tableCount, 2, "inactive and occupied tables still count");
+      const closed = await json(await request(`/${inactive.id}`), 200);
+      assert.equal(closed.tableCount, 1);
+    },
+  );
+
+  await context.test(
+    "persisted filters, search, pagination and allowlisted sorts",
+    async () => {
+      const firstPage = await json(await request("?pageSize=2"), 200);
+      assert.deepEqual(
+        firstPage.items.map((area: { id: number }) => area.id),
+        [acoustic.id, regular.id],
+      );
+      assert.deepEqual(firstPage.pagination, {
+        page: 1,
+        pageSize: 2,
+        totalItems: 3,
+        totalPages: 2,
+      });
+
+      const secondPage = await json(await request("?pageSize=2&page=2"), 200);
+      assert.deepEqual(
+        secondPage.items.map((area: { id: number }) => area.id),
+        [inactive.id],
+      );
+      const beyond = await json(await request("?pageSize=2&page=3"), 200);
+      assert.deepEqual(beyond.items, []);
+      assert.equal(beyond.pagination.totalItems, 3);
+
+      const acousticOnly = await json(await request("?kind=ACOUSTIC"), 200);
+      assert.deepEqual(
+        acousticOnly.items.map((area: { id: number }) => area.id),
+        [acoustic.id],
+      );
+      const activeOnly = await json(await request("?status=ACTIVE"), 200);
+      assert.deepEqual(
+        activeOnly.items.map((area: { id: number }) => area.id),
+        [acoustic.id, regular.id],
+      );
+      const searched = await json(await request("?search=hall"), 200);
+      assert.deepEqual(
+        searched.items.map((area: { id: number }) => area.id),
+        [acoustic.id],
+      );
+      const combined = await json(
+        await request("?search=corner&kind=REGULAR&status=ACTIVE"),
+        200,
+      );
+      assert.deepEqual(
+        combined.items.map((area: { id: number }) => area.id),
+        [regular.id],
+      );
+
+      const byName = await json(await request("?sort=name.asc"), 200);
+      assert.deepEqual(
+        byName.items.map((area: { name: string }) => area.name),
+        ["Acoustic Hall", "Closed Room", "Regular Corner"],
+      );
+      const byNameDesc = await json(await request("?sort=name.desc"), 200);
+      assert.deepEqual(
+        byNameDesc.items.map((area: { name: string }) => area.name),
+        ["Regular Corner", "Closed Room", "Acoustic Hall"],
+      );
+    },
+  );
+
+  await context.test("detail treats a soft-deleted area as absent", async () => {
+    const missing = await json(await request(`/${removed.id}`), 404);
+    assert.equal(missing.error.code, "AREA_NOT_FOUND");
+    const absent = await json(await request("/2147483647"), 404);
+    assert.equal(absent.error.code, "AREA_NOT_FOUND");
+  });
+});
