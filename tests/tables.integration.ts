@@ -27,6 +27,9 @@ test("service-area directory reads on isolated MySQL", async (context) => {
   const tablesPermission = await db.permission.create({
     data: { code: "tables.manage" },
   });
+  const salesPermission = await db.permission.create({
+    data: { code: "sales.manage" },
+  });
   const adminRole = await db.role.create({
     data: {
       name: "ADMIN",
@@ -34,12 +37,19 @@ test("service-area directory reads on isolated MySQL", async (context) => {
     },
   });
   const eventRole = await db.role.create({ data: { name: "EVENT_STAFF" } });
+  const salesRole = await db.role.create({
+    data: {
+      name: "SALES_STAFF",
+      rolePermissions: { create: { permissionId: salesPermission.id } },
+    },
+  });
   const password = "test-Tables-123";
   const passwordHash = await hashPassword(password);
-  const [admin, event] = await Promise.all(
+  const [admin, event, sales] = await Promise.all(
     [
       ["tables-admin", adminRole.id],
       ["tables-event", eventRole.id],
+      ["tables-sales", salesRole.id],
     ].map(([username, roleId]) =>
       db.employee.create({
         data: {
@@ -94,9 +104,10 @@ test("service-area directory reads on isolated MySQL", async (context) => {
     assert.equal(response.status, 200);
     return response.headers.get("set-cookie")!.split(";")[0];
   }
-  const [adminCookie, eventCookie] = await Promise.all([
+  const [adminCookie, eventCookie, salesCookie] = await Promise.all([
     login(admin.username),
     login(event.username),
+    login(sales.username),
   ]);
   function request(path: string, cookie = adminCookie) {
     return fetch(base + "/api/v1/areas" + path, { headers: { cookie } });
@@ -243,30 +254,190 @@ test("service-area directory reads on isolated MySQL", async (context) => {
     assert.equal(absent.error.code, "AREA_NOT_FOUND");
   });
 
+  function tableRequest(path: string, cookie = adminCookie) {
+    return fetch(base + "/api/v1/tables" + path, { headers: { cookie } });
+  }
+
+  await context.test(
+    "table reads accept tables.manage or sales.manage and return flat directory DTOs",
+    async () => {
+      for (const cookie of [adminCookie, salesCookie]) {
+        const page = await json(await tableRequest("", cookie), 200);
+        assert.deepEqual(Object.keys(page).sort(), ["items", "pagination"]);
+        assert.equal(page.pagination.totalItems, 6);
+        assert.deepEqual(
+          page.items.map((table: { code: string }) => table.code),
+          ["A1", "A2", "A3", "B1", "B2", "C1"],
+        );
+
+        const first = page.items[0];
+        assert.deepEqual(Object.keys(first), [
+          "id",
+          "areaId",
+          "areaName",
+          "areaStatus",
+          "code",
+          "seats",
+          "status",
+          "occupancy",
+          "createdAt",
+          "updatedAt",
+        ]);
+        assert.equal(first.areaName, "Acoustic Hall");
+        assert.equal(first.areaStatus, "ACTIVE");
+        assert.equal(first.seats, 2);
+        assert.equal(first.status, "ACTIVE");
+        assert.equal(first.occupancy, "VACANT");
+        assert.equal(typeof first.createdAt, "string");
+        assert.equal(typeof first.updatedAt, "string");
+        assert.equal("area" in first, false);
+        assert.equal("deletedAt" in first, false);
+
+        const byCode = new Map(
+          page.items.map((table: { code: string }) => [table.code, table]),
+        );
+        assert.deepEqual(
+          (byCode.get("A2") as { occupancy: string }).occupancy,
+          "OCCUPIED",
+        );
+        assert.equal((byCode.get("A3") as { status: string }).status, "INACTIVE");
+        assert.equal(
+          (byCode.get("C1") as { areaStatus: string }).areaStatus,
+          "INACTIVE",
+        );
+        assert.ok(
+          page.items.every((table: { code: string }) => table.code !== "A9"),
+          "soft-deleted tables are excluded",
+        );
+      }
+
+      const detail = await json(
+        await tableRequest(`/${(await db.diningTable.findFirstOrThrow({
+          where: { code: "A2" },
+        })).id}`, salesCookie),
+        200,
+      );
+      assert.equal(detail.code, "A2");
+      assert.equal(detail.occupancy, "OCCUPIED");
+      assert.equal(detail.areaName, "Acoustic Hall");
+    },
+  );
+
+  await context.test(
+    "authenticated staff without tables.manage or sales.manage are forbidden",
+    async () => {
+      const list = await json(await tableRequest("", eventCookie), 403);
+      assert.equal(list.error.code, "FORBIDDEN");
+      const detail = await json(await tableRequest("/1", eventCookie), 403);
+      assert.equal(detail.error.code, "FORBIDDEN");
+    },
+  );
+
+  await context.test(
+    "table reads refresh idle activity only after a successful permission check",
+    async () => {
+      const recent = new Date(Date.now() - 60000);
+      await db.authSession.updateMany({
+        where: { employeeId: sales.id },
+        data: { updatedAt: recent },
+      });
+      await json(await tableRequest("", salesCookie), 200);
+      const refreshed = await db.authSession.findFirstOrThrow({
+        where: { employeeId: sales.id },
+        select: { updatedAt: true },
+      });
+      assert.ok(refreshed.updatedAt.getTime() > recent.getTime());
+
+      await db.authSession.updateMany({
+        where: { employeeId: event.id },
+        data: { updatedAt: recent },
+      });
+      await json(await tableRequest("", eventCookie), 403);
+      const rejected = await db.authSession.findFirstOrThrow({
+        where: { employeeId: event.id },
+        select: { updatedAt: true },
+      });
+      assert.equal(rejected.updatedAt.getTime(), recent.getTime());
+    },
+  );
+
+  await context.test(
+    "persisted table filters, search, pagination, and allowlisted sorts",
+    async () => {
+      const codes = (page: { items: { code: string }[] }) =>
+        page.items.map((table) => table.code);
+
+      const inAcoustic = await json(
+        await tableRequest(`?areaId=${acoustic.id}`),
+        200,
+      );
+      assert.deepEqual(codes(inAcoustic), ["A1", "A2", "A3"]);
+      assert.equal(inAcoustic.pagination.totalItems, 3);
+
+      const inactive = await json(await tableRequest("?status=INACTIVE"), 200);
+      assert.deepEqual(codes(inactive), ["A3", "B2"]);
+
+      const occupied = await json(await tableRequest("?occupancy=OCCUPIED"), 200);
+      assert.deepEqual(codes(occupied), ["A2", "B2"]);
+
+      const searched = await json(await tableRequest("?search=a"), 200);
+      assert.deepEqual(codes(searched), ["A1", "A2", "A3"]);
+
+      const combined = await json(
+        await tableRequest(`?areaId=${regular.id}&occupancy=VACANT`),
+        200,
+      );
+      assert.deepEqual(codes(combined), ["B1"]);
+
+      const firstPage = await json(await tableRequest("?pageSize=2"), 200);
+      assert.deepEqual(codes(firstPage), ["A1", "A2"]);
+      assert.deepEqual(firstPage.pagination, {
+        page: 1,
+        pageSize: 2,
+        totalItems: 6,
+        totalPages: 3,
+      });
+      const lastPage = await json(await tableRequest("?pageSize=2&page=3"), 200);
+      assert.deepEqual(codes(lastPage), ["B2", "C1"]);
+      const beyond = await json(await tableRequest("?pageSize=2&page=4"), 200);
+      assert.deepEqual(beyond.items, []);
+      assert.equal(beyond.pagination.totalItems, 6);
+
+      const byCodeDesc = await json(await tableRequest("?sort=code.desc"), 200);
+      assert.deepEqual(codes(byCodeDesc), ["C1", "B2", "B1", "A3", "A2", "A1"]);
+
+      const fewestSeats = await json(await tableRequest("?sort=seats.asc"), 200);
+      assert.deepEqual(codes(fewestSeats), ["A1", "B1", "A2", "B2", "A3", "C1"]);
+      const mostSeats = await json(await tableRequest("?sort=seats.desc"), 200);
+      assert.deepEqual(codes(mostSeats), ["C1", "A3", "A2", "B2", "A1", "B1"]);
+
+      const maxPageSize = await json(await tableRequest("?pageSize=50"), 200);
+      assert.equal(maxPageSize.pagination.pageSize, 50);
+      assert.equal(maxPageSize.pagination.totalItems, 6);
+    },
+  );
+
+  await context.test(
+    "table detail treats a soft-deleted or missing table as absent",
+    async () => {
+      const softDeleted = await db.diningTable.findFirstOrThrow({
+        where: { code: "A9" },
+      });
+      const removedTable = await json(
+        await tableRequest(`/${softDeleted.id}`),
+        404,
+      );
+      assert.equal(removedTable.error.code, "TABLE_NOT_FOUND");
+      const absent = await json(await tableRequest("/2147483647"), 404);
+      assert.equal(absent.error.code, "TABLE_NOT_FOUND");
+    },
+  );
+
   const eventsPermission = await db.permission.create({
     data: { code: "events.manage" },
   });
   await db.rolePermission.create({
     data: { roleId: eventRole.id, permissionId: eventsPermission.id },
-  });
-  const salesPermission = await db.permission.create({
-    data: { code: "sales.manage" },
-  });
-  const salesRole = await db.role.create({
-    data: {
-      name: "SALES_STAFF",
-      rolePermissions: { create: { permissionId: salesPermission.id } },
-    },
-  });
-  const salesEmployee = await db.employee.create({
-    data: {
-      username: "tables-sales",
-      fullName: "tables-sales",
-      email: "tables-sales@example.test",
-      passwordHash,
-      status: "ACTIVE",
-      employeeRoles: { create: { roleId: salesRole.id } },
-    },
   });
   const secondAdmin = await db.employee.create({
     data: {
@@ -278,10 +449,7 @@ test("service-area directory reads on isolated MySQL", async (context) => {
       employeeRoles: { create: { roleId: adminRole.id } },
     },
   });
-  const [salesCookie, secondAdminCookie] = await Promise.all([
-    login(salesEmployee.username),
-    login(secondAdmin.username),
-  ]);
+  const secondAdminCookie = await login(secondAdmin.username);
 
   function mutate(
     path: string,

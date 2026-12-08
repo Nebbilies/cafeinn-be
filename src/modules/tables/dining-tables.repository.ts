@@ -1,0 +1,97 @@
+import type { Prisma } from '../../generated/prisma/client.ts';
+import type { Transaction } from '../../database/transaction.ts';
+import { pageOffset, pageResult } from '../../common/pagination.ts';
+import { escapeLike } from '../../common/utils/escape-like.ts';
+import type { DiningTableSort } from './dining-tables.constants.ts';
+import type { DiningTableListQuery } from './dining-tables.schema.ts';
+
+export const diningTableFields = {
+  id: true,
+  areaId: true,
+  code: true,
+  seats: true,
+  status: true,
+  occupancy: true,
+  createdAt: true,
+  updatedAt: true,
+  area: { select: { name: true, status: true } },
+} as const;
+
+export type SelectedDiningTable = Prisma.DiningTableGetPayload<{
+  select: typeof diningTableFields;
+}>;
+
+/**
+ * Flat directory DTO: the area identity is projected to `areaName` and `areaStatus`
+ * scalars. It never contains a nested area object, order summary, coordinate, or layout field.
+ */
+export function diningTableDto(table: SelectedDiningTable) {
+  return {
+    id: table.id,
+    areaId: table.areaId,
+    areaName: table.area.name,
+    areaStatus: table.area.status,
+    code: table.code,
+    seats: table.seats,
+    status: table.status,
+    occupancy: table.occupancy,
+    createdAt: table.createdAt,
+    updatedAt: table.updatedAt,
+  };
+}
+
+type DiningTableFilters = Partial<
+  Pick<DiningTableListQuery, 'search' | 'areaId' | 'status' | 'occupancy'>
+>;
+
+export function buildDiningTableWhere(
+  query: DiningTableFilters,
+): Prisma.DiningTableWhereInput {
+  const where: Prisma.DiningTableWhereInput = {
+    deletedAt: null,
+    areaId: query.areaId,
+    status: query.status,
+    occupancy: query.occupancy,
+  };
+  if (query.search) where.code = { contains: escapeLike(query.search) };
+  return where;
+}
+
+/** Allowlisted sort with a unique ID tie-breaker for stable pages. */
+export function diningTableOrderBy(
+  sort: DiningTableSort,
+): Prisma.DiningTableOrderByWithRelationInput[] {
+  if (sort === 'id.asc') return [{ id: 'asc' }];
+  if (sort === 'code.asc') return [{ code: 'asc' }, { id: 'asc' }];
+  if (sort === 'code.desc') return [{ code: 'desc' }, { id: 'asc' }];
+  if (sort === 'seats.asc') return [{ seats: 'asc' }, { id: 'asc' }];
+  return [{ seats: 'desc' }, { id: 'asc' }];
+}
+
+/** Reads treat a soft-deleted table as absent. */
+export function findDiningTable(tx: Transaction, id: number) {
+  return tx.diningTable.findFirst({
+    where: { id, deletedAt: null },
+    select: diningTableFields,
+  });
+}
+
+export async function findDiningTablePage(
+  tx: Transaction,
+  query: DiningTableListQuery,
+) {
+  const where = buildDiningTableWhere(query);
+  const totalItems = await tx.diningTable.count({ where });
+  const skip = pageOffset(query);
+  const rows =
+    skip < totalItems
+      ? await tx.diningTable.findMany({
+          where,
+          select: diningTableFields,
+          orderBy: diningTableOrderBy(query.sort),
+          skip,
+          take: query.pageSize,
+        })
+      : [];
+  return pageResult(rows.map(diningTableDto), query, totalItems);
+}
