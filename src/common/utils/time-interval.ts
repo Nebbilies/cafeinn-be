@@ -1,9 +1,20 @@
-import { VIETNAM_OFFSET_MS } from "../constants/time.constants.ts";
+import {
+  VIETNAM_OFFSET,
+  VIETNAM_OFFSET_MS,
+} from "../constants/time.constants.ts";
 // The business zone has fixed UTC+07:00 throughout the supported operational range.
 export function vietnamDate(value: Date) {
   return new Date(value.getTime() + VIETNAM_OFFSET_MS)
     .toISOString()
     .slice(0, 10);
+}
+
+// Include both business dates using an exclusive end at the next local midnight.
+export function vietnamDateRange(fromDate: string, toDate: string) {
+  const start = new Date(`${fromDate}T00:00:00${VIETNAM_OFFSET}`);
+  const end = new Date(`${toDate}T00:00:00${VIETNAM_OFFSET}`);
+  end.setUTCDate(end.getUTCDate() + 1);
+  return { start, end };
 }
 
 export function validInterval(start: Date, end: Date) {

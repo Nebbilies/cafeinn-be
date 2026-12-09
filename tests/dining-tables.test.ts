@@ -47,7 +47,7 @@ function fakeAuthTx(
   };
   const refreshes: Date[] = [];
   const tx = {
-    $queryRaw: async () => [],
+    $queryRaw: async () => (employee ? [{ id: employee.id }] : []),
     authSession: {
       findUnique: async () => session,
       update: async ({ data }: { data: { updatedAt: Date } }) => {

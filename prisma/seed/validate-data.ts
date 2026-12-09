@@ -1,11 +1,12 @@
 import type { DemoData } from './data-types.ts';
+import { DEMO_ORDER_COUNT } from './demo-seed.constants.ts';
 
 function requireValid(condition: boolean, message: string): asserts condition {
   if (!condition) throw new Error(`Invalid demo data: ${message}`);
 }
 
 export function validateDemoData(data: DemoData) {
-  requireValid(data.order.length === 150, 'expected 150 orders');
+  requireValid(data.order.length === DEMO_ORDER_COUNT, `expected ${DEMO_ORDER_COUNT} orders`);
   requireValid(data.order.filter(row => row.status === 'PAID').length === 130, 'expected 130 paid orders');
   requireValid(data.order.filter(row => row.status === 'OPEN').length === 15, 'expected 15 open orders');
   for (const [name, rows] of Object.entries(data)) {
@@ -166,11 +167,17 @@ export function validateDemoData(data: DemoData) {
     const checkin = data.eventCheckIn.find(row => row.id === fee.checkInId)!;
     requireValid(fee.amount === checkin.guestCount * fee.unitPrice, `surcharge ${fee.id} amount`);
   }
+  const committedRefunds = new Map<number, number>();
   for (const request of data.refundRequest) {
     const original = data.paymentAllocation.find(row => row.id === request.allocationId)!;
     requireValid(data.paymentTransaction.find(row => row.id === original.transactionId)?.kind === 'COLLECTION', `refund ${request.id} original`);
     requireValid(request.amount > 0 && request.amount <= original.amount, `refund ${request.id} amount`);
     requireValid((request.status === 'COMPLETED') === (request.refundTransactionId !== null), `refund ${request.id} completion`);
+    if (request.status === 'COMPLETED' || request.status === 'PENDING_APPROVAL' || request.status === 'APPROVED') {
+      const committed = (committedRefunds.get(request.allocationId) ?? 0) + request.amount;
+      requireValid(committed <= original.amount, `refunds and reservations exceed allocation ${request.allocationId}`);
+      committedRefunds.set(request.allocationId, committed);
+    }
   }
   for (const program of data.program) {
     requireValid(data.scheduleVersion.some(row => row.id === program.publishedScheduleVersionId && row.programId === program.id && row.status === 'PUBLISHED'), `program ${program.id} publication`);

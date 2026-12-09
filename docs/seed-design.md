@@ -54,7 +54,7 @@ Build a single scenario graph and derive its monetary/time values. Do not indepe
 - Each order has the required service context; item preparation plus cancellation never exceeds ordered quantity.
 - Order totals equal net item charges plus the distinct source fees/rental charges assigned to that order.
 - Every allocation has exactly one source. Successful collection allocations match the collected components without collecting the same source twice.
-- Refund requests refer to original collection allocations. Completed/refund-reserved amounts never exceed the remaining refundable amount. Refund transaction allocations, when present, retain the original source and are filtered by transaction kind.
+- Refund requests refer to original collection allocations. The total of `COMPLETED`, `PENDING_APPROVAL` and `APPROVED` requests for an allocation must fit its original amount. Pending and approved requests reserve the refundable balance. Rejected and failed requests release their reservation. Refund transaction allocations, when present, retain the original source and are filtered by transaction kind.
 - Cash tender is sufficient for cash collections and NULL for bank transactions/refunds. Cash-shift totals use successful cash collections and completed cash refunds only.
 - Rental times and room bookings do not overlap improperly. Expected checkout follows check-in. Each rental keeps its own locked rate, minimum duration, rounding, and charge.
 - Recurring batch weekdays are a distinct nonempty JSON array of allowed codes. Generated programs match the pattern/date range and the stored generated count.
@@ -82,11 +82,11 @@ This policy targets a freshly migrated demo/development database. Supporting an 
 
 Seed the three existing role names and a documented permission-code map, using the specification's capability groups rather than claiming currently unimplemented endpoints exist. Employee role combinations should support future UI testing.
 
-Passwords must be hashed, never stored as plaintext or printed by the script. Reuse a real authentication hashing helper if one exists by implementation time. The current repository has no authentication service or password format contract; otherwise use Node's built-in scrypt with a documented demo hash format. The user selected the fixed demo password `cafeinn@123`; no seed-password environment input is required. That provides stored demo identities, not a claim that login endpoints are implemented. Do not add a password-library dependency solely for seeding.
+Hash passwords with the application's authentication helper. Do not store plaintext passwords or print them in seed output.
 
 ## Demo employee accounts
 
-The user selected `cafeinn@123` as the shared demo password. Store a separately salted hash for each employee; do not store plaintext passwords in the database. These accounts are planned seed fixtures, not accounts already created on a database.
+Set `DEMO_SEED_PASSWORD` to the shared password when first populating an empty demo database. Store a separately salted hash for each employee. Dry runs and completed seed reruns do not need the variable.
 
 | Username | Roles | State |
 | --- | --- | --- |

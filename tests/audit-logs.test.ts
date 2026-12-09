@@ -305,7 +305,7 @@ test('audit reads and exports honor the same filters and export writes only its 
     return exportRow;
   });
   const tx = {
-    $queryRaw: async () => [],
+    $queryRaw: async () => [{ id: session.employeeId }],
     authSession: { findUnique: async () => session, update: async () => session },
     auditLog: { findMany: page, count, create: createAudit },
   };

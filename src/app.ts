@@ -14,6 +14,8 @@ import { healthRoutes } from './modules/health/health.routes.ts';
 import { errorHandler } from './common/middleware/error-handler.ts';
 import { localPortalOrigin } from './config/env.ts';
 import { programsRoutes, recurringBatchRoutes } from './modules/programs/programs.routes.ts';
+import { expensesRoutes } from './modules/expenses/expenses.routes.ts';
+import { profitReportsRoutes } from './modules/profit-reports/profit-reports.routes.ts';
 import { menuRoutes } from './modules/menu/menu.routes.ts';
 import { serviceAreaRoutes } from './modules/tables/service-areas.routes.ts';
 import { diningTableRoutes } from './modules/tables/dining-tables.routes.ts';
@@ -41,7 +43,9 @@ export function createApp({ corsOrigin = localPortalOrigin, trustedProxyIp }: {c
   app.use(
     '/api-docs',
     // Allow local HTTP documentation assets without changing API security headers.
-    helmet.contentSecurityPolicy({ directives: { upgradeInsecureRequests: null } }),
+    helmet.contentSecurityPolicy({
+      directives: { upgradeInsecureRequests: null },
+    }),
     swaggerUi.serveFiles(undefined, swaggerOptions),
     swaggerUi.setup(undefined, swaggerOptions),
   );
@@ -56,6 +60,8 @@ export function createApp({ corsOrigin = localPortalOrigin, trustedProxyIp }: {c
       '/api/v1/reports',
       '/api/v1/programs',
       '/api/v1/recurring-batches',
+      '/api/v1/expenses',
+      '/api/v1/profit-reports',
       '/api/v1/menu',
       '/api/v1/areas',
       '/api/v1/tables',
@@ -77,6 +83,8 @@ export function createApp({ corsOrigin = localPortalOrigin, trustedProxyIp }: {c
   app.use('/api/v1/reports', operationalMetricsRoutes);
   app.use('/api/v1/programs', programsRoutes);
   app.use('/api/v1/recurring-batches', recurringBatchRoutes);
+  app.use('/api/v1/expenses', expensesRoutes);
+  app.use('/api/v1/profit-reports', profitReportsRoutes);
   app.use('/api/v1/menu', menuRoutes);
   app.use('/api/v1/areas', serviceAreaRoutes);
   app.use('/api/v1/tables', diningTableRoutes);
