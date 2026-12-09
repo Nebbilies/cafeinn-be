@@ -19,6 +19,7 @@ import {
 } from "./modules/programs/programs.routes.ts";
 import { expensesRoutes } from "./modules/expenses/expenses.routes.ts";
 import { profitReportsRoutes } from "./modules/profit-reports/profit-reports.routes.ts";
+import { menuRoutes } from "./modules/menu/menu.routes.ts";
 
 export function createApp({
   corsOrigin = localPortalOrigin,
@@ -68,6 +69,7 @@ export function createApp({
       "/api/v1/recurring-batches",
       "/api/v1/expenses",
       "/api/v1/profit-reports",
+      "/api/v1/menu",
     ],
     (req, res, next) => {
       res.set("Cache-Control", "private, no-store");
@@ -92,6 +94,7 @@ export function createApp({
   app.use("/api/v1/recurring-batches", recurringBatchRoutes);
   app.use("/api/v1/expenses", expensesRoutes);
   app.use("/api/v1/profit-reports", profitReportsRoutes);
+  app.use("/api/v1/menu", menuRoutes);
   app.use((_request, response) => {
     response
       .status(404)

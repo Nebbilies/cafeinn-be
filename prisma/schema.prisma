@@ -402,6 +402,7 @@ model SystemSetting {
 model MenuCategory {
   id        Int       @id @default(autoincrement()) @db.Int
   name      String    @unique @db.VarChar(100)
+  description String? @db.VarChar(255)
   createdAt DateTime  @default(now()) @map("created_at") @db.Timestamp(3)
   updatedAt DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamp(3)
   deletedAt DateTime? @map("deleted_at") @db.Timestamp(3)
@@ -416,6 +417,7 @@ model MenuItem {
   id         Int            @id @default(autoincrement()) @db.Int
   categoryId Int            @map("category_id") @db.Int
   name       String         @db.VarChar(100)
+  description String?       @db.VarChar(255)
   unitPrice  Int            @map("unit_price") @db.UnsignedInt
   status     MenuItemStatus
   createdAt  DateTime       @default(now()) @map("created_at") @db.Timestamp(3)

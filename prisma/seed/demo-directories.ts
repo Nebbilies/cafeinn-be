@@ -119,6 +119,7 @@ export function addDemoMenu(data: DemoData, { at, meta }: DemoCalendar) {
     data.menuCategory.push({
       id: category + 1,
       name,
+      description: null,
       deletedAt: null,
       ...meta(),
     });
@@ -129,6 +130,7 @@ export function addDemoMenu(data: DemoData, { at, meta }: DemoCalendar) {
         id,
         categoryId: category + 1,
         name,
+        description: null,
         unitPrice: 25000 + (id % 8) * 5000,
         status: id === 29 ? "OUT_OF_STOCK" : menuStatus,
         deletedAt: id === 30 ? at(-1) : null,

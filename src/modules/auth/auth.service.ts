@@ -71,7 +71,7 @@ export async function login(identifier: string, password: string) {
 export async function authorize(
   tx: Transaction,
   token: string | undefined,
-  permission?: string,
+  permission?: string | readonly string[],
 ) {
   if (!token) throw new ApiError(401, "SESSION_REQUIRED");
   const where = { tokenDigest: digest(token) };
@@ -91,8 +91,11 @@ export async function authorize(
     throw new ApiError(401, "SESSION_REQUIRED");
   const staff = identity(session.employee);
   if (permission) {
-    if (!staff.permissions.includes(permission))
-      throw new ApiError(403, "FORBIDDEN");
+    const allowed =
+      typeof permission === "string"
+        ? staff.permissions.includes(permission)
+        : permission.some((grant) => staff.permissions.includes(grant));
+    if (!allowed) throw new ApiError(403, "FORBIDDEN");
     await tx.authSession.update({ where, data: { updatedAt: new Date(now) } });
   }
   return staff;
