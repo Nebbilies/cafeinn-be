@@ -6,26 +6,23 @@ import {
   serviceAreaDto,
   serviceAreaOrderBy,
 } from '../src/modules/tables/service-areas.repository.ts';
+import {
+  expectInvalidQueries,
+  expectStaffSessionRequired,
+  openApiParameters,
+  openApiStaffOnlyOperations,
+} from './support/http-contract.ts';
 import { serve } from './support/http-fixture.ts';
 
 test('anonymous area requests require a staff session and are never cached', async (context) => {
   const base = await serve(createApp(), context);
-  for (const [method, path, body] of [
+  await expectStaffSessionRequired(base, [
     ['GET', '/api/v1/areas', undefined],
     ['GET', '/api/v1/areas/1', undefined],
     ['POST', '/api/v1/areas', { name: 'Patio', kind: 'REGULAR' }],
     ['PATCH', '/api/v1/areas/1', { name: 'Patio' }],
     ['DELETE', '/api/v1/areas/1', undefined],
-  ] as const) {
-    const response = await fetch(base + path, {
-      method,
-      headers: body ? { 'content-type': 'application/json' } : undefined,
-      body: body ? JSON.stringify(body) : undefined,
-    });
-    assert.equal(response.status, 401, `${method} ${path}`);
-    assert.equal((await response.json()).error.code, 'SESSION_REQUIRED', `${method} ${path}`);
-    assert.equal(response.headers.get('cache-control'), 'private, no-store', `${method} ${path}`);
-  }
+  ] as const);
 });
 
 test('area mutating endpoints reject foreign origins before authentication and validation', async (context) => {
@@ -55,26 +52,27 @@ test('area mutating endpoints reject foreign origins before authentication and v
 test('area list rejects invalid pagination, filter, and sort parameters before storage access', async (context) => {
   const base = await serve(createApp(), context);
   const cookie = 'cafeinn_session=' + 'a'.repeat(64);
-  for (const query of [
-    'page=0',
-    'page=1.5',
-    'page=1e2',
-    'page=1&page=2',
-    'pageSize=51',
-    'pageSize=0',
-    'page=42949674&pageSize=50',
-    'kind=VIP',
-    'status=DELETED',
-    'sort=createdAt.asc',
-    'sort=name.asc&sort=id.asc',
-    'search=x&search=y',
-    `search=${'a'.repeat(101)}`,
-    'unknown=1',
-  ]) {
-    const response = await fetch(base + '/api/v1/areas?' + query, { headers: { cookie } });
-    assert.equal(response.status, 400, query);
-    assert.equal((await response.json()).error.code, 'INVALID_INPUT', query);
-  }
+  await expectInvalidQueries(
+    base,
+    '/api/v1/areas',
+    [
+      'page=0',
+      'page=1.5',
+      'page=1e2',
+      'page=1&page=2',
+      'pageSize=51',
+      'pageSize=0',
+      'page=42949674&pageSize=50',
+      'kind=VIP',
+      'status=DELETED',
+      'sort=createdAt.asc',
+      'sort=name.asc&sort=id.asc',
+      'search=x&search=y',
+      `search=${'a'.repeat(101)}`,
+      'unknown=1',
+    ],
+    cookie,
+  );
 });
 
 test('area detail rejects invalid identifiers before storage access', async (context) => {
@@ -203,12 +201,7 @@ test('OpenAPI documents area paths, schemas, parameters, and security', async (c
     assert.ok(collection.post.responses[status], `POST ${status}`);
   }
   assert.deepEqual(collection.get.security, [{ staffCookie: [] }]);
-  const parameters = Object.fromEntries(
-    collection.get.parameters.map((parameter: { name: string; schema: object }) => [
-      parameter.name,
-      parameter.schema,
-    ]),
-  );
+  const parameters = openApiParameters(collection.get);
   assert.deepEqual(Object.keys(parameters).sort(), [
     'kind',
     'page',
@@ -248,13 +241,7 @@ test('OpenAPI documents area paths, schemas, parameters, and security', async (c
   ]);
   for (const status of [400, 401]) assert.ok(collection.get.responses[status], String(status));
 
-  const detail = document.paths['/api/v1/areas/{id}'];
-  assert.ok(detail?.get);
-  assert.ok(detail?.patch);
-  assert.ok(detail?.delete);
-  assert.deepEqual(detail.get.security, [{ staffCookie: [] }]);
-  assert.deepEqual(detail.patch.security, [{ staffCookie: [] }]);
-  assert.deepEqual(detail.delete.security, [{ staffCookie: [] }]);
+  const detail = openApiStaffOnlyOperations(document, '/api/v1/areas/{id}');
   const patchSchema = detail.patch.requestBody.content['application/json'].schema;
   assert.equal(patchSchema.minProperties, 1);
   assert.equal(patchSchema.additionalProperties, false);

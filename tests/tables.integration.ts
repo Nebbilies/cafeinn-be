@@ -131,22 +131,28 @@ test("service-area directory reads on isolated MySQL", async (context) => {
     "any authenticated staff member lists and reads areas without tables.manage",
     async () => {
       const page = await json(await request("", eventCookie), 200);
-      assert.deepEqual(Object.keys(page).sort(), ["items", "pagination"]);
+      assert.deepEqual(
+        Object.keys(page).sort((left, right) => left.localeCompare(right)),
+        ["items", "pagination"],
+      );
       assert.equal(page.pagination.totalItems, 3);
       assert.deepEqual(
         page.items.map((area: { id: number }) => area.id),
         [acoustic.id, regular.id, inactive.id],
       );
       const acousticDto = page.items[0];
-      assert.deepEqual(Object.keys(acousticDto).sort(), [
-        "createdAt",
-        "id",
-        "kind",
-        "name",
-        "status",
-        "tableCount",
-        "updatedAt",
-      ]);
+      assert.deepEqual(
+        Object.keys(acousticDto).sort((left, right) => left.localeCompare(right)),
+        [
+          "createdAt",
+          "id",
+          "kind",
+          "name",
+          "status",
+          "tableCount",
+          "updatedAt",
+        ],
+      );
       assert.equal(acousticDto.tableCount, 3);
       assert.equal(typeof acousticDto.createdAt, "string");
       assert.equal(typeof acousticDto.updatedAt, "string");
@@ -269,7 +275,10 @@ test("service-area directory reads on isolated MySQL", async (context) => {
     async () => {
       for (const cookie of [adminCookie, salesCookie]) {
         const page = await json(await tableRequest("", cookie), 200);
-        assert.deepEqual(Object.keys(page).sort(), ["items", "pagination"]);
+        assert.deepEqual(
+          Object.keys(page).sort((left, right) => left.localeCompare(right)),
+          ["items", "pagination"],
+        );
         assert.equal(page.pagination.totalItems, 6);
         assert.deepEqual(
           page.items.map((table: { code: string }) => table.code),
@@ -497,36 +506,36 @@ test("service-area directory reads on isolated MySQL", async (context) => {
     }
   }
 
-  async function withPrecheckNameRace(
-    targetName: string,
+  async function withPrecheckRace(
+    model: "serviceArea" | "diningTable",
+    matches: (where: Record<string, unknown> | undefined) => boolean,
     insertWinner: () => Promise<void>,
     runLoser: () => Promise<void>,
   ) {
     let raced = false;
     await withWrappedTransaction(
       (work, tx) => {
+        const delegate = tx[model] as unknown as {
+          findUnique: (args: { where?: Record<string, unknown> }) => Promise<unknown>;
+        };
         const proxiedTx = new Proxy(tx, {
           get(target, prop, receiver) {
-            if (prop === "serviceArea") {
-              return new Proxy(target.serviceArea, {
-                get(modelTarget, modelProp, modelReceiver) {
-                  if (modelProp === "findUnique") {
-                    return async (
-                      args: Parameters<typeof target.serviceArea.findUnique>[0],
-                    ) => {
-                      const found = await target.serviceArea.findUnique(args);
-                      if (!raced && args.where?.name === targetName) {
-                        raced = true;
-                        await insertWinner();
-                      }
-                      return found;
-                    };
-                  }
+            if (prop !== model) return Reflect.get(target, prop, receiver);
+            return new Proxy(delegate, {
+              get(modelTarget, modelProp, modelReceiver) {
+                if (modelProp !== "findUnique") {
                   return Reflect.get(modelTarget, modelProp, modelReceiver);
-                },
-              });
-            }
-            return Reflect.get(target, prop, receiver);
+                }
+                return async (args: { where?: Record<string, unknown> }) => {
+                  const found = await delegate.findUnique(args);
+                  if (!raced && matches(args.where)) {
+                    raced = true;
+                    await insertWinner();
+                  }
+                  return found;
+                };
+              },
+            });
           },
         });
         return work(proxiedTx);
@@ -536,6 +545,51 @@ test("service-area directory reads on isolated MySQL", async (context) => {
         assert.equal(raced, true);
       },
     );
+  }
+
+  function recordLockOrder(tx: Transaction, lockOrder: string[]) {
+    return new Proxy(tx, {
+      get(target, prop, receiver) {
+        if (prop !== "$queryRaw") return Reflect.get(target, prop, receiver);
+        return async (strings: TemplateStringsArray, ...values: unknown[]) => {
+          const sql = strings.join("?");
+          if (sql.includes("JOIN employees")) {
+            const rows = (await target.$queryRaw(strings, ...values)) as {
+              id: number;
+            }[];
+            if (rows[0]) lockOrder.push(`employee:${rows[0].id}`);
+            return rows;
+          }
+          if (sql.includes("FROM employees")) {
+            lockOrder.push(`employee:${values[0]}`);
+          } else if (sql.includes("FROM service_areas")) {
+            lockOrder.push(`area:${values[0]}`);
+          } else if (sql.includes("FROM dining_tables")) {
+            lockOrder.push(`table:${values[0]}`);
+          }
+          return target.$queryRaw(strings, ...values);
+        };
+      },
+    });
+  }
+
+  async function assertSessionRefreshed(employeeId: number, pastIdle: Date) {
+    const session = await db.authSession.findFirstOrThrow({
+      where: { employeeId },
+      select: { updatedAt: true },
+    });
+    assert.ok(session.updatedAt.getTime() > pastIdle.getTime());
+  }
+
+  function findCreatedAudit(entityType: string, recordId: number) {
+    return db.auditLog.findFirstOrThrow({
+      where: {
+        entityType,
+        action: "RECORD_CREATED",
+        entityKey: { path: "$.id", equals: recordId },
+      },
+      include: { employee: { select: { id: true, fullName: true } } },
+    });
   }
 
   await context.test(
@@ -634,20 +688,9 @@ test("service-area directory reads on isolated MySQL", async (context) => {
       assert.equal(created.tableCount, 0);
       assert.equal("deletedAt" in created, false);
 
-      const sessionAfter = await db.authSession.findFirstOrThrow({
-        where: { employeeId: admin.id },
-        select: { updatedAt: true },
-      });
-      assert.ok(sessionAfter.updatedAt.getTime() > pastIdle.getTime());
+      await assertSessionRefreshed(admin.id, pastIdle);
 
-      const createdAudit = await db.auditLog.findFirstOrThrow({
-        where: {
-          entityType: "service_areas",
-          action: "RECORD_CREATED",
-          entityKey: { path: "$.id", equals: created.id },
-        },
-        include: { employee: { select: { id: true, fullName: true } } },
-      });
+      const createdAudit = await findCreatedAudit("service_areas", created.id);
       assert.equal(createdAudit.employeeId, admin.id);
       assert.deepEqual(createdAudit.details, {
         after: { name: "Garden Patio", kind: "REGULAR", status: "ACTIVE" },
@@ -686,8 +729,9 @@ test("service-area directory reads on isolated MySQL", async (context) => {
       }
 
       // Deterministic uniqueness race against real MariaDB: second admin inserts after first precheck passes.
-      await withPrecheckNameRace(
-        "Race Loft",
+      await withPrecheckRace(
+        "serviceArea",
+        (where) => where?.name === "Race Loft",
         async () => {
           const winner = await json(
             await mutate(
@@ -764,8 +808,9 @@ test("service-area directory reads on isolated MySQL", async (context) => {
           "AREA_NAME_EXISTS",
         );
       }
-      await withPrecheckNameRace(
-        "Patch Race Target",
+      await withPrecheckRace(
+        "serviceArea",
+        (where) => where?.name === "Patch Race Target",
         async () => {
           await json(
             await mutate(
@@ -1126,28 +1171,7 @@ test("service-area directory reads on isolated MySQL", async (context) => {
       await withWrappedTransaction(
         (work, tx) => {
           txCount += 1;
-          const proxiedTx = new Proxy(tx, {
-            get(target, prop, receiver) {
-              if (prop === "$queryRaw") {
-                return (
-                  strings: TemplateStringsArray,
-                  ...values: unknown[]
-                ) => {
-                  const sql = strings.join("?");
-                  if (sql.includes("FROM employees")) {
-                    lockOrder.push(`employee:${values[0]}`);
-                  } else if (sql.includes("FROM service_areas")) {
-                    lockOrder.push(`area:${values[0]}`);
-                  } else if (sql.includes("FROM dining_tables")) {
-                    lockOrder.push(`table:${values[0]}`);
-                  }
-                  return target.$queryRaw(strings, ...values);
-                };
-              }
-              return Reflect.get(target, prop, receiver);
-            },
-          });
-          return work(proxiedTx);
+          return work(recordLockOrder(tx, lockOrder));
         },
         async () => {
           const deactivated = await json(
@@ -1331,47 +1355,6 @@ test("service-area directory reads on isolated MySQL", async (context) => {
     });
   }
 
-  async function withPrecheckCodeRace(
-    targetCode: string,
-    insertWinner: () => Promise<void>,
-    runLoser: () => Promise<void>,
-  ) {
-    let raced = false;
-    await withWrappedTransaction(
-      (work, tx) => {
-        const proxiedTx = new Proxy(tx, {
-          get(target, prop, receiver) {
-            if (prop === "diningTable") {
-              return new Proxy(target.diningTable, {
-                get(modelTarget, modelProp, modelReceiver) {
-                  if (modelProp === "findUnique") {
-                    return async (
-                      args: Parameters<typeof target.diningTable.findUnique>[0],
-                    ) => {
-                      const found = await target.diningTable.findUnique(args);
-                      if (!raced && args.where?.code === targetCode) {
-                        raced = true;
-                        await insertWinner();
-                      }
-                      return found;
-                    };
-                  }
-                  return Reflect.get(modelTarget, modelProp, modelReceiver);
-                },
-              });
-            }
-            return Reflect.get(target, prop, receiver);
-          },
-        });
-        return work(proxiedTx);
-      },
-      async () => {
-        await runLoser();
-        assert.equal(raced, true);
-      },
-    );
-  }
-
   await context.test(
     "table mutations require tables.manage (not sales.manage, no implicit role bypass), refresh session activity, and audit creation",
     async () => {
@@ -1479,20 +1462,9 @@ test("service-area directory reads on isolated MySQL", async (context) => {
       assert.equal(created.occupancy, "VACANT");
       assert.equal("deletedAt" in created, false);
 
-      const sessionAfter = await db.authSession.findFirstOrThrow({
-        where: { employeeId: admin.id },
-        select: { updatedAt: true },
-      });
-      assert.ok(sessionAfter.updatedAt.getTime() > pastIdle.getTime());
+      await assertSessionRefreshed(admin.id, pastIdle);
 
-      const createdAudit = await db.auditLog.findFirstOrThrow({
-        where: {
-          entityType: "dining_tables",
-          action: "RECORD_CREATED",
-          entityKey: { path: "$.id", equals: created.id },
-        },
-        include: { employee: { select: { id: true, fullName: true } } },
-      });
+      const createdAudit = await findCreatedAudit("dining_tables", created.id);
       assert.equal(createdAudit.employeeId, admin.id);
       assert.deepEqual(createdAudit.details, {
         after: {
@@ -1560,8 +1532,9 @@ test("service-area directory reads on isolated MySQL", async (context) => {
         assert.equal(dup.error.code, "TABLE_CODE_EXISTS", duplicateCode);
       }
 
-      await withPrecheckCodeRace(
-        "RACE1",
+      await withPrecheckRace(
+        "diningTable",
+        (where) => where?.code === "RACE1",
         async () => {
           const winner = await json(
             await mutateTable(
@@ -1656,8 +1629,9 @@ test("service-area directory reads on isolated MySQL", async (context) => {
         );
       }
 
-      await withPrecheckCodeRace(
-        "PATCHRC",
+      await withPrecheckRace(
+        "diningTable",
+        (where) => where?.code === "PATCHRC",
         async () => {
           await json(
             await mutateTable(
@@ -2097,28 +2071,7 @@ test("service-area directory reads on isolated MySQL", async (context) => {
         await withWrappedTransaction(
           (work, tx) => {
             txCount += 1;
-            const proxiedTx = new Proxy(tx, {
-              get(target, prop, receiver) {
-                if (prop === "$queryRaw") {
-                  return (
-                    strings: TemplateStringsArray,
-                    ...values: unknown[]
-                  ) => {
-                    const sql = strings.join("?");
-                    if (sql.includes("FROM employees")) {
-                      lockOrder.push(`employee:${values[0]}`);
-                    } else if (sql.includes("FROM service_areas")) {
-                      lockOrder.push(`area:${values[0]}`);
-                    } else if (sql.includes("FROM dining_tables")) {
-                      lockOrder.push(`table:${values[0]}`);
-                    }
-                    return target.$queryRaw(strings, ...values);
-                  };
-                }
-                return Reflect.get(target, prop, receiver);
-              },
-            });
-            return work(proxiedTx);
+            return work(recordLockOrder(tx, lockOrder));
           },
           async () => {
             const moved = await json(
@@ -2264,24 +2217,8 @@ test("service-area directory reads on isolated MySQL", async (context) => {
       await withWrappedTransaction(
         (work, tx) => {
           retryTxCount += 1;
-          const proxiedTx = new Proxy(tx, {
+          const proxiedTx = new Proxy(recordLockOrder(tx, retryLockOrder), {
             get(target, prop, receiver) {
-              if (prop === "$queryRaw") {
-                return (
-                  strings: TemplateStringsArray,
-                  ...values: unknown[]
-                ) => {
-                  const sql = strings.join("?");
-                  if (sql.includes("FROM employees")) {
-                    retryLockOrder.push(`employee:${values[0]}`);
-                  } else if (sql.includes("FROM service_areas")) {
-                    retryLockOrder.push(`area:${values[0]}`);
-                  } else if (sql.includes("FROM dining_tables")) {
-                    retryLockOrder.push(`table:${values[0]}`);
-                  }
-                  return target.$queryRaw(strings, ...values);
-                };
-              }
               if (prop === "diningTable") {
                 return new Proxy(target.diningTable, {
                   get(modelTarget, modelProp, modelReceiver) {
@@ -2533,25 +2470,7 @@ test("service-area directory reads on isolated MySQL", async (context) => {
       await withWrappedTransaction(
         (work, tx) => {
           occupyTxCount += 1;
-          const proxiedTx = new Proxy(tx, {
-            get(target, prop, receiver) {
-              if (prop === "$queryRaw") {
-                return (strings: TemplateStringsArray, ...values: unknown[]) => {
-                  const sql = strings.join("?");
-                  if (sql.includes("FROM employees")) {
-                    occupyLockOrder.push(`employee:${values[0]}`);
-                  } else if (sql.includes("FROM service_areas")) {
-                    occupyLockOrder.push(`area:${values[0]}`);
-                  } else if (sql.includes("FROM dining_tables")) {
-                    occupyLockOrder.push(`table:${values[0]}`);
-                  }
-                  return target.$queryRaw(strings, ...values);
-                };
-              }
-              return Reflect.get(target, prop, receiver);
-            },
-          });
-          return work(proxiedTx);
+          return work(recordLockOrder(tx, occupyLockOrder));
         },
         async () => {
           const response = await mutateTable(
@@ -3151,25 +3070,7 @@ test("service-area directory reads on isolated MySQL", async (context) => {
       await withWrappedTransaction(
         (work, tx) => {
           releaseTxCount += 1;
-          const proxiedTx = new Proxy(tx, {
-            get(target, prop, receiver) {
-              if (prop === "$queryRaw") {
-                return (strings: TemplateStringsArray, ...values: unknown[]) => {
-                  const sql = strings.join("?");
-                  if (sql.includes("FROM employees")) {
-                    releaseLockOrder.push(`employee:${values[0]}`);
-                  } else if (sql.includes("FROM service_areas")) {
-                    releaseLockOrder.push(`area:${values[0]}`);
-                  } else if (sql.includes("FROM dining_tables")) {
-                    releaseLockOrder.push(`table:${values[0]}`);
-                  }
-                  return target.$queryRaw(strings, ...values);
-                };
-              }
-              return Reflect.get(target, prop, receiver);
-            },
-          });
-          return work(proxiedTx);
+          return work(recordLockOrder(tx, releaseLockOrder));
         },
         async () => {
           const response = await mutateTable(

@@ -14,6 +14,11 @@ import {
   patchDiningTable,
 } from '../src/modules/tables/dining-tables.schema.ts';
 import * as tablesPublic from '../src/modules/tables/tables.public.ts';
+import {
+  expectStaffSessionRequired,
+  openApiParameters,
+  openApiStaffOnlyOperations,
+} from './support/http-contract.ts';
 import { serve } from './support/http-fixture.ts';
 
 const cookie = 'cafeinn_session=' + 'a'.repeat(64);
@@ -128,7 +133,7 @@ test('authorizeAnyOf denies an empty permission list by default', async () => {
 
 test('anonymous dining-table requests require a staff session and are never cached', async (context) => {
   const base = await serve(createApp(), context);
-  for (const [method, path, body] of [
+  await expectStaffSessionRequired(base, [
     ['GET', '/api/v1/tables', undefined],
     ['GET', '/api/v1/tables/1', undefined],
     ['POST', '/api/v1/tables', { areaId: 1, code: 'A1', seats: 4 }],
@@ -136,16 +141,7 @@ test('anonymous dining-table requests require a staff session and are never cach
     ['DELETE', '/api/v1/tables/1', undefined],
     ['POST', '/api/v1/tables/1/occupy', undefined],
     ['POST', '/api/v1/tables/1/release', undefined],
-  ] as const) {
-    const response = await fetch(base + path, {
-      method,
-      headers: body ? { 'content-type': 'application/json' } : undefined,
-      body: body ? JSON.stringify(body) : undefined,
-    });
-    assert.equal(response.status, 401, `${method} ${path}`);
-    assert.equal((await response.json()).error.code, 'SESSION_REQUIRED', `${method} ${path}`);
-    assert.equal(response.headers.get('cache-control'), 'private, no-store', `${method} ${path}`);
-  }
+  ] as const);
 });
 
 test('foreign-origin dining-table requests are rejected before authentication', async (context) => {
@@ -406,12 +402,7 @@ test('OpenAPI documents dining-table paths, schemas, parameters, security, and e
   for (const status of [201, 400, 401, 403, 409, 422]) {
     assert.ok(collection.post.responses[status], `POST ${status}`);
   }
-  const parameters = Object.fromEntries(
-    collection.get.parameters.map((parameter: { name: string; schema: object }) => [
-      parameter.name,
-      parameter.schema,
-    ]),
-  );
+  const parameters = openApiParameters(collection.get);
   assert.deepEqual(Object.keys(parameters).sort(), [
     'areaId',
     'occupancy',
@@ -469,13 +460,7 @@ test('OpenAPI documents dining-table paths, schemas, parameters, security, and e
     assert.ok(collection.get.responses[status], String(status));
   }
 
-  const detail = document.paths['/api/v1/tables/{id}'];
-  assert.ok(detail?.get);
-  assert.ok(detail?.patch);
-  assert.ok(detail?.delete);
-  assert.deepEqual(detail.get.security, [{ staffCookie: [] }]);
-  assert.deepEqual(detail.patch.security, [{ staffCookie: [] }]);
-  assert.deepEqual(detail.delete.security, [{ staffCookie: [] }]);
+  const detail = openApiStaffOnlyOperations(document, '/api/v1/tables/{id}');
   const patchSchema = detail.patch.requestBody.content['application/json'].schema;
   assert.equal(patchSchema.minProperties, 1);
   assert.equal(patchSchema.additionalProperties, false);
