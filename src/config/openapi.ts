@@ -5,6 +5,7 @@ import { auditLogPaths } from './audit-logs-openapi.ts';
 import { collectionRefundPaths } from './collection-refunds-openapi.ts';
 import { operationalMetricPaths } from './operational-metrics-openapi.ts';
 import { menuPaths } from './menu-openapi.ts';
+import { eventInvitationPaths } from './event-invitations-openapi.ts';
 
 export const openApiDocument = {
   openapi: '3.0.3',
@@ -17,6 +18,7 @@ export const openApiDocument = {
   tags: [
     { name: 'Health', description: 'Service liveness.' },
     { name: 'Artists', description: 'Event artist contacts.' },
+    { name: 'Event invitations', description: 'Artist invitations, email delivery and token-bearing responses.' },
     { name: 'Audit logs', description: 'Operational audit history.' },
     { name: 'Collection and refund reports', description: 'BM27 cash movements and reconciliation.' },
     { name: 'Operational metrics', description: 'Recorded operational activity and evidence status.' },
@@ -31,6 +33,7 @@ export const openApiDocument = {
     ...collectionRefundPaths,
     ...operationalMetricPaths,
     ...menuPaths,
+    ...eventInvitationPaths,
     '/api/v1/health': {
       get: {
         tags: ['Health'],

@@ -1,0 +1,193 @@
+import { randomUUID } from 'node:crypto';
+import { ApiError } from '../../common/api-error.ts';
+import { audit } from '../../common/audit/audit.ts';
+import { EVENTS_MANAGE_PERMISSION } from '../../common/constants/permissions.constants.ts';
+import { pageResult } from '../../common/pagination.ts';
+import { transaction } from '../../database/transaction.ts';
+import { authorize } from '../auth/auth.service.ts';
+import { sendMail } from '../notifications/mail.service.ts';
+import { lockProgramContext, requireProgramArea } from '../programs/programs.public.ts';
+import type { CreateInvitationInput, InvitationListQuery } from './event-invitations.schema.ts';
+import * as repository from './event-invitations.repository.ts';
+import { assertInvitationConfiguration, createTokenSeed, deliveryMayBeClaimed, deliveryOutcomeMatches, firstResponseDecision, invitationEmail, invitationLinks, responseIsAvailable, validResponseToken, type DeliveryJournalEntry } from './invitation-security.ts';
+import { validInterval } from '../../common/utils/time-interval.ts';
+import type { InvitationStatus } from '../../generated/prisma/enums.ts';
+
+const api=(status:number,code:string,message:string)=>new ApiError(status,code,message);
+const leaseMs=90_000;
+export type DeliveryClaim={id:number;claimId:string;attempt:number;recipient:string;subject:string;context:DeliveryJournalEntry['context'];acceptSeed:string;declineSeed:string};
+function responseTime(details:unknown,createdAt?:Date) {
+  if(details&&typeof details==='object'&&!Array.isArray(details)&&'respondedAt'in details&&typeof details.respondedAt==='string')return details.respondedAt;
+  return createdAt?.toISOString()??null;
+}
+type InvitationApiRow={id:number;programId:number;artistId:number;artist?:{stageName:string};artistName?:string|null;startsAt:Date;endsAt:Date;content:string;fee:number;responseDeadline:Date;status:InvitationStatus;createdAt:Date};
+function dto(row:InvitationApiRow,journal?:DeliveryJournalEntry,response?:{createdAt:Date;details:unknown}|null,now=new Date()) {
+  const status=row.status==='PENDING'&&row.responseDeadline<=now?'EXPIRED':row.status;
+  return {id:row.id,programId:row.programId,artistId:row.artistId,artistName:row.artist?.stageName??row.artistName??'',startsAt:row.startsAt.toISOString(),endsAt:row.endsAt.toISOString(),content:row.content,fee:Number(row.fee),responseDeadline:row.responseDeadline.toISOString(),status,respondedAt:response?responseTime(response.details,response.createdAt):null,createdAt:row.createdAt.toISOString(),delivery:{status:journal?.state??'PENDING',attempts:journal?.attempt??0,lastAttemptAt:journal?.attempt?journal.changedAt:null}};
+}
+function escapeHtml(value:string){return value.replace(/[&<>"']/g,(char)=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]!));}
+export function responseHtml(message:string) {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Invitation response</title></head><body><main><h1>Artist invitation</h1><p>${escapeHtml(message)}</p></main></body></html>`;
+}
+export async function list(token:string,program:number,query:InvitationListQuery) {
+  const now=new Date();
+  return transaction(async(tx)=>{
+    await authorize(tx,token,EVENTS_MANAGE_PERMISSION);
+    const exists=await repository.programExists(tx,program);
+    if(!exists)throw api(404,'PROGRAM_NOT_FOUND','The program was not found.');
+    const {rows,totalItems}=await repository.invitationPage(tx,program,query,now);
+    const items=rows.flatMap((row)=>row.id===null?[]:[dto({id:row.id,programId:row.programId!,artistId:row.artistId!,startsAt:row.startsAt!,endsAt:row.endsAt!,content:row.content!,fee:Number(row.fee!),responseDeadline:row.responseDeadline!,status:row.status as InvitationStatus,createdAt:row.createdAt!,artistName:row.artistName},repository.parseDeliveryJournal(row.delivery),row.response?{details:row.response,createdAt:row.respondedAt??row.createdAt!}:null,now)]);
+    return pageResult(items,query,totalItems);
+  },'ReadCommitted');
+}
+export async function detail(token:string,program:number,id:number) {
+  return transaction(async(tx)=>{
+    await authorize(tx,token,EVENTS_MANAGE_PERMISSION);
+    const found=await repository.invitationDetail(tx,program,id);
+    if(!found)throw api(404,'INVITATION_NOT_FOUND','The invitation was not found in this program.');
+    return dto(found.row,found.delivery,found.response);
+  },'RepeatableRead');
+}
+export async function create(token:string,programId:number,input:CreateInvitationInput,mailer:typeof sendMail=sendMail) {
+  const result=await transaction(async(tx)=>{
+    const actor=await authorize(tx,token,EVENTS_MANAGE_PERMISSION);
+    assertInvitationConfiguration();
+    const program=await lockProgramContext(tx,programId);
+    const now=new Date();
+    if(program.status==='CANCELLED'||program.endsAt<=now)throw api(409,'PROGRAM_NOT_ELIGIBLE','Choose a future program that has not been cancelled.');
+    await requireProgramArea(tx,program.areaId);
+    await repository.lockArtist(tx,input.artistId);
+    const artist=await repository.findArtist(tx,input.artistId);
+    if(!artist||artist.deletedAt||artist.status!=='ACTIVE')throw api(422,'ARTIST_UNAVAILABLE','Choose an active artist contact.');
+    const startsAt=new Date(input.startsAt),endsAt=new Date(input.endsAt),deadline=new Date(input.responseDeadline);
+    if(!validInterval(startsAt,endsAt)||startsAt<program.startsAt||endsAt>program.endsAt||deadline<=now||deadline>startsAt)
+      throw api(422,'INVALID_INVITATION_INTERVAL','The performance must fit within one Vietnam calendar day of the program, and the response deadline must be future and no later than its start.');
+    if(await repository.duplicateProposal(tx,{programId,artistId:artist.id,startsAt,endsAt,now}))
+      throw api(409,'INVITATION_CONFLICT','An active invitation already exists for this artist and performance interval.');
+    const acceptSeed=createTokenSeed(),declineSeed=createTokenSeed();
+    const invitation=await repository.createInvitation(tx,{programId,artistId:artist.id,startsAt,endsAt,content:input.content,fee:input.fee,responseDeadline:deadline,acceptToken:acceptSeed,declineToken:declineSeed});
+    const context={artist:artist.stageName,program:program.name,startsAt:startsAt.toISOString(),endsAt:endsAt.toISOString(),content:input.content,fee:input.fee,deadline:deadline.toISOString()};
+    const journal:DeliveryJournalEntry={schema:'artist-invitation-delivery/v1',state:'PENDING',attempt:0,recipient:artist.email,subject:`Artist invitation: ${program.name}`,context,changedAt:now.toISOString()};
+    await repository.appendDeliveryJournal(tx,invitation.id,journal,actor.id);
+    await audit(tx,{employeeId:actor.id,action:'RECORD_CREATED',entityType:'ArtistInvitation',entityKey:{id:invitation.id},details:{status:'PENDING',programId,artistId:artist.id}});
+    return invitation.id;
+  });
+  await attemptDelivery(result,undefined,mailer);
+  return detail(token,programId,result);
+}
+
+async function claimDelivery(id:number,employeeId?:number):Promise<DeliveryClaim|null> {
+  return transaction(async(tx)=>{
+    const initial=await repository.findInvitation(tx,id);
+    if(!initial)throw api(404,'INVITATION_NOT_FOUND','The invitation was not found.');
+    await lockProgramContext(tx,initial.programId);
+    await repository.lockArtist(tx,initial.artistId);
+    await repository.lockInvitation(tx,id);
+    const invitation=await repository.findInvitation(tx,id);
+    if(!invitation)throw api(404,'INVITATION_NOT_FOUND','The invitation was not found.');
+    const last=await repository.latestDeliveryJournal(tx,id),now=new Date();
+    if(invitation.status!=='PENDING'||invitation.responseDeadline<=now||invitation.program.status==='CANCELLED'||invitation.program.endsAt<=now||invitation.artist.status!=='ACTIVE'||invitation.artist.deletedAt)return null;
+    if(!last||!deliveryMayBeClaimed(last,now))return null;
+    const claimId=randomUUID(),attempt=last.attempt+1;
+    const claim:DeliveryJournalEntry={...last,state:'CLAIMED',attempt,claimId,leaseExpiresAt:new Date(now.getTime()+leaseMs).toISOString(),changedAt:now.toISOString()};
+    await repository.appendDeliveryJournal(tx,id,claim,employeeId);
+    return {id,claimId,attempt,recipient:last.recipient,subject:last.subject,context:last.context,acceptSeed:invitation.acceptToken,declineSeed:invitation.declineToken};
+  });
+}
+async function completeDelivery(claim:DeliveryClaim,state:'SENT'|'FAILED',employeeId?:number) {
+  await transaction(async(tx)=>{
+    const initial=await repository.findInvitation(tx,claim.id);
+    if(!initial)return;
+    await lockProgramContext(tx,initial.programId);
+    await repository.lockArtist(tx,initial.artistId);
+    await repository.lockInvitation(tx,claim.id);
+    const latest=await repository.latestDeliveryJournal(tx,claim.id);
+    if(!deliveryOutcomeMatches(latest,claim.claimId))return;
+    const entry:DeliveryJournalEntry={schema:'artist-invitation-delivery/v1',state,attempt:claim.attempt,recipient:claim.recipient,subject:claim.subject,context:claim.context,changedAt:new Date().toISOString()};
+    await repository.appendDeliveryJournal(tx,claim.id,entry,employeeId);
+    if(state==='SENT')await audit(tx,{employeeId,action:'INVITATION_SENT',entityType:'ArtistInvitation',entityKey:{id:claim.id},details:{programId:initial.programId,deliveryStatus:'SENT',attempt:claim.attempt}});
+  });
+}
+export async function sendClaimedInvitation(claim:DeliveryClaim,mailer:typeof sendMail,persistOutcome:(state:'SENT'|'FAILED')=>Promise<void>) {
+  try {
+    const links=invitationLinks(claim.id,claim.acceptSeed,claim.declineSeed);
+    const message=invitationEmail(claim.context,links);
+    await mailer({to:claim.recipient,subject:claim.subject,text:message.text,html:message.html});
+  } catch {
+    await persistOutcome('FAILED');
+    return;
+  }
+  await persistOutcome('SENT');
+}
+async function attemptDelivery(id:number,employeeId?:number,mailer:typeof sendMail=sendMail) {
+  const claim=await claimDelivery(id,employeeId);
+  if(!claim)return;
+  await sendClaimedInvitation(claim,mailer,(state)=>completeDelivery(claim,state,employeeId));
+}
+export async function retry(token:string,program:number,id:number,mailer:typeof sendMail=sendMail) {
+  const actorId=await transaction(async(tx)=>{
+    const actor=await authorize(tx,token,EVENTS_MANAGE_PERMISSION);
+    const found=await repository.invitationDetail(tx,program,id);
+    if(!found)throw api(404,'INVITATION_NOT_FOUND','The invitation was not found in this program.');
+    if(found.delivery?.state==='SENT')throw api(409,'DELIVERY_ALREADY_SUCCEEDED','This invitation email was already delivered.');
+    return actor.id;
+  });
+  await attemptDelivery(id,actorId,mailer);
+  return detail(token,program,id);
+}
+export async function withdraw(token:string,program:number,id:number,reason:string) {
+  await transaction(async(tx)=>{
+    const actor=await authorize(tx,token,EVENTS_MANAGE_PERMISSION);
+    const current=await repository.programExists(tx,program);
+    if(!current)throw api(404,'PROGRAM_NOT_FOUND','The program was not found.');
+    await lockProgramContext(tx,program);
+    let found=await repository.findProgramInvitation(tx,program,id);
+    if(!found)throw api(404,'INVITATION_NOT_FOUND','The invitation was not found in this program.');
+    await repository.lockArtist(tx,found.artistId);
+    await repository.lockInvitation(tx,id);
+    found=await repository.findProgramInvitation(tx,program,id);
+    if(!found)throw api(404,'INVITATION_NOT_FOUND','The invitation was not found in this program.');
+    if(found.status==='PENDING'){
+      const now=new Date();
+      await repository.withdrawPending(tx,id);
+      await audit(tx,{employeeId:actor.id,action:'RECORD_UPDATED',entityType:'ArtistInvitation',entityKey:{id},details:{action:'withdrawn',reason,withdrawnAt:now.toISOString()}});
+    }
+  });
+  return detail(token,program,id);
+}
+
+export type ResponseOutcome={status:'ACCEPTED'|'DECLINED';message:string;respondedAt:string|null};
+export async function respond(id:number,action:'accept'|'decline',suppliedToken:string):Promise<ResponseOutcome> {
+  return transaction(async(tx)=>{
+    const before=await repository.findInvitation(tx,id);
+    if(!before)throw api(404,'INVITATION_NOT_FOUND','This invitation link is invalid.');
+    const seed=action==='accept'?before.acceptToken:before.declineToken;
+    if(!validResponseToken(id,action,seed,suppliedToken))throw api(404,'INVITATION_NOT_FOUND','This invitation link is invalid.');
+    await lockProgramContext(tx,before.programId);
+    await repository.lockArtist(tx,before.artistId);
+    await repository.lockInvitation(tx,id);
+    const invitation=await repository.findInvitation(tx,id);
+    if(!invitation)throw api(404,'INVITATION_NOT_FOUND','This invitation link is invalid.');
+    const recorded=await repository.responseAudit(tx,id);
+    if(invitation.status==='ACCEPTED'||invitation.status==='DECLINED'){
+      const recordedDecision=firstResponseDecision(invitation.status,action);
+      return {status:recordedDecision.status,message:`Your response was already recorded as ${recordedDecision.status.toLowerCase()}.`,respondedAt:responseTime(recorded?.details,recorded?.createdAt)};
+    }
+    const prior=firstResponseDecision('PENDING',action);
+    const now=new Date();
+    if(!responseIsAvailable({status:invitation.status,deadline:invitation.responseDeadline,programStatus:invitation.program.status,programEndsAt:invitation.program.endsAt,artistStatus:invitation.artist.status,artistDeletedAt:invitation.artist.deletedAt},now))
+      throw api(410,'INVITATION_UNAVAILABLE','This invitation has expired, been withdrawn, or is no longer available.');
+    if(action==='accept'){
+      if(await repository.hasConfirmedConflict(tx,{artistId:invitation.artistId,invitationId:id,startsAt:invitation.startsAt,endsAt:invitation.endsAt,now}))throw api(409,'ARTIST_TIME_CONFLICT','The artist already has a confirmed commitment during this time.');
+    }
+    const decision=prior.status;
+    const changed=await repository.commitResponse(tx,id,decision);
+    if(changed.count!==1){
+      const winner=await repository.findInvitation(tx,id),auditRow=await repository.responseAudit(tx,id);
+      if(winner&&(winner.status==='ACCEPTED'||winner.status==='DECLINED'))return {status:winner.status,message:`Your response was already recorded as ${winner.status.toLowerCase()}.`,respondedAt:responseTime(auditRow?.details,auditRow?.createdAt)};
+      throw api(409,'INVITATION_RESPONSE_CONFLICT','The invitation changed before your response could be recorded.');
+    }
+    await repository.appendResponseAudit(tx,{id,decision,respondedAt:now});
+    return {status:decision,message:`Your ${decision.toLowerCase()} response has been recorded.`,respondedAt:now.toISOString()};
+  },'ReadCommitted');
+}

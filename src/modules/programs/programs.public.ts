@@ -46,3 +46,8 @@ export async function assertProgramAvailability(
     throw new ApiError(409, "PROGRAM_TIME_CONFLICT");
   }
 }
+
+/** Validate the current venue area under a transaction's existing area lock. */
+export function requireProgramArea(tx:Transaction,id:number) {
+  return requireArea(tx,id);
+}

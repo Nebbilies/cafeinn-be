@@ -14,6 +14,8 @@ docker run --rm -p 127.0.0.1:1025:1025 -p 127.0.0.1:8025:8025 axllent/mailpit
 
 Set `RECOVERY_SECRET` in the backend `.env` to a per-environment key for password recovery codes. Changing it invalidates outstanding codes.
 
+Artist invitation emails use `PUBLIC_APP_ORIGIN` and `EVENT_INVITATION_SECRET`. Set the origin to the public backend origin (HTTPS in production) and use a unique random secret of at least 32 characters, such as the output of `openssl rand -hex 32`. Keep the secret stable while invitations are outstanding: rotating it invalidates their response links. Delivery attempts are journaled with the invitation in `audit_logs`; the journal retains the frozen recipient and message context but never the response URLs or bearer tokens.
+
 ```sh
 node -p "require('node:crypto').randomBytes(32).toString('hex')"
 ```
