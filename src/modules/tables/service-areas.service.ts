@@ -67,7 +67,7 @@ export function listServiceAreas(token: string, query: ServiceAreaListQuery) {
   return transaction(async (tx) => {
     await authorize(tx, token);
     return findServiceAreaPage(tx, query);
-  });
+  }, 'RepeatableRead');
 }
 
 export function serviceAreaDetail(token: string, id: number) {

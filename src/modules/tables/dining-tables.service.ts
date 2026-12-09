@@ -106,7 +106,7 @@ export function listDiningTables(token: string, query: DiningTableListQuery) {
   return transaction(async (tx) => {
     await authorizeAnyOf(tx, token, TABLE_READ_PERMISSIONS);
     return findDiningTablePage(tx, query);
-  });
+  }, 'RepeatableRead');
 }
 
 export function diningTableDetail(token: string, id: number) {
@@ -219,8 +219,9 @@ export async function updateDiningTable(
         return dto;
       });
     } catch (error) {
-      if (error instanceof StaleTableAreaSnapshotError && attempt < 4) {
-        continue;
+      if (error instanceof StaleTableAreaSnapshotError) {
+        if (attempt < 4) continue;
+        throw new ApiError(409, 'TABLE_AREA_CHANGED');
       }
       throw error;
     }

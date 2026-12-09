@@ -433,6 +433,63 @@ test("service-area directory reads on isolated MySQL", async (context) => {
   );
 
   await context.test(
+    "table pages read the count and rows from one snapshot",
+    async () => {
+      const codes = (page: { items: { code: string }[] }) =>
+        page.items.map((table) => table.code);
+      const a1 = await db.diningTable.findFirstOrThrow({
+        where: { code: "A1" },
+      });
+      let countRead = false;
+      await withWrappedTransaction(
+        (work, tx) =>
+          work(
+            new Proxy(tx, {
+              get(target, prop, receiver) {
+                if (prop !== "diningTable") {
+                  return Reflect.get(target, prop, receiver);
+                }
+                return new Proxy(target.diningTable, {
+                  get(modelTarget, modelProp, modelReceiver) {
+                    if (modelProp !== "count") {
+                      return Reflect.get(modelTarget, modelProp, modelReceiver);
+                    }
+                    return async (
+                      args: Parameters<typeof target.diningTable.count>[0],
+                    ) => {
+                      const totalItems = await modelTarget.count(args);
+                      if (!countRead) {
+                        countRead = true;
+                        await db.diningTable.update({
+                          where: { id: a1.id },
+                          data: { occupancy: "OCCUPIED" },
+                        });
+                      }
+                      return totalItems;
+                    };
+                  },
+                });
+              },
+            }),
+          ),
+        async () => {
+          const page = await json(
+            await tableRequest(`?areaId=${acoustic.id}&occupancy=VACANT`),
+            200,
+          );
+          assert.deepEqual(codes(page), ["A1", "A3"]);
+          assert.equal(page.pagination.totalItems, 2);
+        },
+      );
+      assert.equal(countRead, true);
+      await db.diningTable.update({
+        where: { id: a1.id },
+        data: { occupancy: "VACANT" },
+      });
+    },
+  );
+
+  await context.test(
     "table detail treats a soft-deleted or missing table as absent",
     async () => {
       const softDeleted = await db.diningTable.findFirstOrThrow({
@@ -503,6 +560,43 @@ test("service-area directory reads on isolated MySQL", async (context) => {
       return await run();
     } finally {
       db.$transaction = originalTransaction;
+    }
+  }
+
+  /**
+   * Wait for a coordination signal, but fail fast when the worker settles first or
+   * never signals. Without a bound, a failed worker leaves the test waiting until
+   * the runner gives up instead of reporting the underlying error.
+   */
+  async function awaitSignal(
+    signal: Promise<void>,
+    worker: Promise<unknown>,
+    label: string,
+  ) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        signal,
+        worker.then(
+          () => {
+            throw new Error(`${label} finished before reaching its lock point`);
+          },
+          (error: unknown) => {
+            throw error;
+          },
+        ),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () =>
+              reject(
+                new Error(`${label} did not reach its lock point within 5000 ms`),
+              ),
+            5_000,
+          );
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 
@@ -1221,15 +1315,18 @@ test("service-area directory reads on isolated MySQL", async (context) => {
         { isolationLevel: "ReadCommitted", timeout: 15000 },
       );
 
-      await patchWaitHook;
+      await awaitSignal(patchWaitHook, occupyPromise, "occupy transaction");
       const deactivateAttempt = mutate(
         `/${lockArea.id}`,
         "PATCH",
         { status: "INACTIVE" },
         secondAdminCookie,
       );
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      releaseOccupyTx();
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      } finally {
+        releaseOccupyTx();
+      }
       await occupyPromise;
 
       const deactivateResult = await json(await deactivateAttempt, 409);
@@ -2172,15 +2269,18 @@ test("service-area directory reads on isolated MySQL", async (context) => {
         },
         { isolationLevel: "ReadCommitted", timeout: 15000 },
       );
-      await moveReady;
+      await awaitSignal(moveReady, deactivatePromise, "area deactivation transaction");
       const blockedMovePromise = mutateTable(
         `/${moverB.id}`,
         "PATCH",
         { areaId: deactivatingArea.id },
         secondAdminCookie,
       );
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      releaseAreaTx();
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      } finally {
+        releaseAreaTx();
+      }
       await deactivatePromise;
 
       const blockedMove = await json(await blockedMovePromise, 422);
@@ -2273,6 +2373,67 @@ test("service-area directory reads on isolated MySQL", async (context) => {
         `area:${thirdArea.id}`,
         `table:${moverB.id}`,
       ]);
+    },
+  );
+
+  await context.test(
+    "table moves return 409 TABLE_AREA_CHANGED after exhausting stale area snapshots",
+    async () => {
+      const area = await json(
+        await mutate("", "POST", { name: "Stale Snapshot Area", kind: "REGULAR" }),
+        201,
+      );
+      const table = await json(
+        await mutateTable("", "POST", {
+          areaId: area.id,
+          code: "TSTALE1",
+          seats: 2,
+        }),
+        201,
+      );
+
+      let attempts = 0;
+      await withWrappedTransaction(
+        (work, tx) =>
+          work(
+            new Proxy(tx, {
+              get(target, prop, receiver) {
+                if (prop !== "diningTable") {
+                  return Reflect.get(target, prop, receiver);
+                }
+                return new Proxy(target.diningTable, {
+                  get(modelTarget, modelProp, modelReceiver) {
+                    if (modelProp !== "findFirst") {
+                      return Reflect.get(modelTarget, modelProp, modelReceiver);
+                    }
+                    return async (
+                      args: Parameters<typeof target.diningTable.findFirst>[0],
+                    ) => {
+                      if (
+                        args?.where?.id === table.id &&
+                        args?.select &&
+                        "areaId" in args.select &&
+                        Object.keys(args.select).length === 1
+                      ) {
+                        attempts += 1;
+                        return { areaId: -1 };
+                      }
+                      return modelTarget.findFirst(args);
+                    };
+                  },
+                });
+              },
+            }),
+          ),
+        async () => {
+          const body = await json(
+            await mutateTable(`/${table.id}`, "PATCH", { seats: 3 }),
+            409,
+          );
+          assert.equal(body.error.code, "TABLE_AREA_CHANGED");
+        },
+      );
+      assert.equal(attempts, 5);
     },
   );
 
@@ -3521,38 +3682,81 @@ test("service-area directory reads on isolated MySQL", async (context) => {
         { isolationLevel: "ReadCommitted", timeout: 15000 },
       );
 
-      await lockHeld;
-      const blockedReleasePromise = mutateTable(
-        `/${seamRaceA.id}/release`,
-        "POST",
-        undefined,
-        salesCookie,
-      );
-      // Give the HTTP release request a brief turn to reach the table row lock before committing the order.
-      await new Promise((resolve) => setTimeout(resolve, 150));
-      allowOrderCommit();
-
-      const [createdOrderA, releaseAfterOrderA] = await Promise.all([
-        orderFirstPromise,
-        blockedReleasePromise,
-      ]);
-      assert.equal(createdOrderA.status, "OPEN");
-      assert.equal(releaseAfterOrderA.status, 409);
-      assert.equal((await releaseAfterOrderA.json()).error.code, "TABLE_HAS_OPEN_ORDER");
-      assert.equal(
-        (await db.diningTable.findUniqueOrThrow({ where: { id: seamRaceA.id } })).occupancy,
-        "OCCUPIED",
-      );
-      assert.equal(
-        await db.auditLog.count({
-          where: {
-            entityType: "dining_tables",
-            action: "TABLE_RELEASED",
-            entityKey: { path: "$.id", equals: seamRaceA.id },
+      await awaitSignal(lockHeld, orderFirstPromise, "order transaction");
+      let signalReleaseReachedLock!: () => void;
+      const releaseReachedLock = new Promise<void>((resolve) => {
+        signalReleaseReachedLock = resolve;
+      });
+      let blockedReleasePromise: Promise<Response> | undefined;
+      try {
+        await withWrappedTransaction(
+          (work, tx) => {
+            const proxiedTx = new Proxy(tx, {
+              get(target, prop, receiver) {
+                if (prop !== "$queryRaw") return Reflect.get(target, prop, receiver);
+                return async (strings: TemplateStringsArray, ...values: unknown[]) => {
+                  if (
+                    strings.join("?").includes("FROM dining_tables") &&
+                    values[0] === seamRaceA.id
+                  ) {
+                    signalReleaseReachedLock();
+                  }
+                  return target.$queryRaw(strings, ...values);
+                };
+              },
+            });
+            return work(proxiedTx);
           },
-        }),
-        0,
-      );
+          async () => {
+            const releasePromise = mutateTable(
+              `/${seamRaceA.id}/release`,
+              "POST",
+              undefined,
+              salesCookie,
+            );
+            blockedReleasePromise = releasePromise;
+            await awaitSignal(
+              releaseReachedLock,
+              releasePromise,
+              "release request",
+            );
+            allowOrderCommit();
+          },
+        );
+
+        if (!blockedReleasePromise) {
+          throw new Error("release request was not started");
+        }
+        const [createdOrderA, releaseAfterOrderA] = await Promise.all([
+          orderFirstPromise,
+          blockedReleasePromise,
+        ]);
+        assert.equal(createdOrderA.status, "OPEN");
+        assert.equal(releaseAfterOrderA.status, 409);
+        assert.equal(
+          (await releaseAfterOrderA.json()).error.code,
+          "TABLE_HAS_OPEN_ORDER",
+        );
+        assert.equal(
+          (await db.diningTable.findUniqueOrThrow({ where: { id: seamRaceA.id } }))
+            .occupancy,
+          "OCCUPIED",
+        );
+        assert.equal(
+          await db.auditLog.count({
+            where: {
+              entityType: "dining_tables",
+              action: "TABLE_RELEASED",
+              entityKey: { path: "$.id", equals: seamRaceA.id },
+            },
+          }),
+          0,
+        );
+      } finally {
+        allowOrderCommit();
+        await orderFirstPromise.catch(() => {});
+        await blockedReleasePromise?.catch(() => {});
+      }
 
       // Case B: release acquires the table row lock first and commits VACANT while simulated order creation
       // waits on lockTableContext; once unblocked, the order seam re-occupies the table and inserts the OPEN order,
@@ -3612,26 +3816,57 @@ test("service-area directory reads on isolated MySQL", async (context) => {
             undefined,
             salesCookie,
           );
-          await releaseLocked;
-          orderAfterReleasePromise = db.$transaction(
-            async (tx) => {
-              const ctx = await lockTableContext(tx, seamRaceBFirst.id);
-              assertTableServiceable(ctx);
-              await occupyTable(tx, seamRaceBFirst.id);
-              return tx.order.create({
-                data: {
-                  createdInShiftId: shift.id,
-                  serviceType: "DINE_IN",
-                  diningTableId: seamRaceBFirst.id,
-                  status: "OPEN",
-                  totalAmount: 45000,
-                },
-              });
-            },
-            { isolationLevel: "ReadCommitted", timeout: 15000 },
-          );
-          await new Promise((resolve) => setTimeout(resolve, 150));
-          allowReleaseFinish();
+          try {
+            await awaitSignal(releaseLocked, releaseFirstPromise, "release request");
+            let signalOrderReachedLock!: () => void;
+            const orderReachedLock = new Promise<void>((resolve) => {
+              signalOrderReachedLock = resolve;
+            });
+            orderAfterReleasePromise = db.$transaction(
+              async (rawTx) => {
+                const tx = new Proxy(rawTx, {
+                  get(target, prop, receiver) {
+                    if (prop !== "$queryRaw") {
+                      return Reflect.get(target, prop, receiver);
+                    }
+                    return async (
+                      strings: TemplateStringsArray,
+                      ...values: unknown[]
+                    ) => {
+                      if (
+                        strings.join("?").includes("FROM dining_tables") &&
+                        values[0] === seamRaceBFirst.id
+                      ) {
+                        signalOrderReachedLock();
+                      }
+                      return target.$queryRaw(strings, ...values);
+                    };
+                  },
+                });
+                const ctx = await lockTableContext(tx, seamRaceBFirst.id);
+                assertTableServiceable(ctx);
+                await occupyTable(tx, seamRaceBFirst.id);
+                return tx.order.create({
+                  data: {
+                    createdInShiftId: shift.id,
+                    serviceType: "DINE_IN",
+                    diningTableId: seamRaceBFirst.id,
+                    status: "OPEN",
+                    totalAmount: 45000,
+                  },
+                });
+              },
+              { isolationLevel: "ReadCommitted", timeout: 15000 },
+            );
+            await awaitSignal(
+              orderReachedLock,
+              orderAfterReleasePromise,
+              "order transaction",
+            );
+          } finally {
+            allowReleaseFinish();
+            await releaseFirstPromise.catch(() => {});
+          }
           const releaseFirstRes = await releaseFirstPromise;
           assert.equal(releaseFirstRes.status, 204);
         },
