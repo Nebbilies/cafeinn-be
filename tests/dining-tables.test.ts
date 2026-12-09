@@ -15,6 +15,7 @@ import {
 } from '../src/modules/tables/dining-tables.schema.ts';
 import * as tablesPublic from '../src/modules/tables/tables.public.ts';
 import {
+  expectForeignOriginRejected,
   expectStaffSessionRequired,
   openApiParameters,
   openApiStaffOnlyOperations,
@@ -146,28 +147,13 @@ test('anonymous dining-table requests require a staff session and are never cach
 
 test('foreign-origin dining-table requests are rejected before authentication', async (context) => {
   const base = await serve(createApp(), context);
-  const headerCases: Record<string, string>[] = [
-    { Origin: 'https://outside.example' },
-    { 'Sec-Fetch-Site': 'cross-site' },
-    { Origin: 'https://outside.example', 'content-type': 'application/json' },
-  ];
-  for (const [method, path] of [
+  await expectForeignOriginRejected(base, [
     ['POST', '/api/v1/tables'],
     ['PATCH', '/api/v1/tables/1'],
     ['DELETE', '/api/v1/tables/1'],
     ['POST', '/api/v1/tables/1/occupy'],
     ['POST', '/api/v1/tables/1/release'],
-  ] as const) {
-    for (const headers of headerCases) {
-      const response = await fetch(base + path, {
-        method,
-        headers,
-        body: headers['content-type'] ? JSON.stringify({}) : undefined,
-      });
-      assert.equal(response.status, 403, `${method} ${path}`);
-      assert.equal((await response.json()).error.code, 'ORIGIN_REJECTED', `${method} ${path}`);
-    }
-  }
+  ]);
 });
 
 test('dining-table list rejects invalid pagination, filter, search, and sort parameters before storage access', async (context) => {

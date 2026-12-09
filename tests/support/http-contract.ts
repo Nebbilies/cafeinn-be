@@ -19,6 +19,28 @@ export async function expectStaffSessionRequired(
   }
 }
 
+export async function expectForeignOriginRejected(
+  base: string,
+  cases: readonly (readonly [method: string, path: string])[],
+) {
+  const headerCases: Record<string, string>[] = [
+    { Origin: 'https://outside.example' },
+    { 'Sec-Fetch-Site': 'cross-site' },
+    { Origin: 'https://outside.example', 'content-type': 'application/json' },
+  ];
+  for (const [method, path] of cases) {
+    for (const headers of headerCases) {
+      const response = await fetch(base + path, {
+        method,
+        headers,
+        body: headers['content-type'] ? JSON.stringify({}) : undefined,
+      });
+      assert.equal(response.status, 403, `${method} ${path}`);
+      assert.equal((await response.json()).error.code, 'ORIGIN_REJECTED', `${method} ${path}`);
+    }
+  }
+}
+
 export async function expectInvalidQueries(
   base: string,
   path: string,

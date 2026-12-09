@@ -7,6 +7,7 @@ import {
   serviceAreaOrderBy,
 } from '../src/modules/tables/service-areas.repository.ts';
 import {
+  expectForeignOriginRejected,
   expectInvalidQueries,
   expectStaffSessionRequired,
   openApiParameters,
@@ -27,26 +28,11 @@ test('anonymous area requests require a staff session and are never cached', asy
 
 test('area mutating endpoints reject foreign origins before authentication and validation', async (context) => {
   const base = await serve(createApp(), context);
-  const headerCases: Record<string, string>[] = [
-    { Origin: 'https://outside.example' },
-    { 'Sec-Fetch-Site': 'cross-site' },
-    { Origin: 'https://outside.example', 'content-type': 'application/json' },
-  ];
-  for (const [method, path] of [
+  await expectForeignOriginRejected(base, [
     ['POST', '/api/v1/areas'],
     ['PATCH', '/api/v1/areas/1'],
     ['DELETE', '/api/v1/areas/1'],
-  ] as const) {
-    for (const headers of headerCases) {
-      const response = await fetch(base + path, {
-        method,
-        headers,
-        body: headers['content-type'] ? JSON.stringify({}) : undefined,
-      });
-      assert.equal(response.status, 403, `${method} ${path}`);
-      assert.equal((await response.json()).error.code, 'ORIGIN_REJECTED', `${method} ${path}`);
-    }
-  }
+  ]);
 });
 
 test('area list rejects invalid pagination, filter, and sort parameters before storage access', async (context) => {
