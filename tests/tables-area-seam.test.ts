@@ -61,22 +61,23 @@ test("requireAcousticArea allows active non-deleted acoustic areas and rejects m
 });
 
 test("lockAreas locks unique area IDs in ascending numeric order on the caller transaction", async () => {
-  const lockedIds: number[] = [];
+  const lockedIds: number[][] = [];
   const queries: string[] = [];
   const tx = {
     $queryRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
       queries.push(strings.join("?"));
-      lockedIds.push(values[0] as number);
+      lockedIds.push((values[0] as { values: number[] }).values);
       return [];
     },
   } as unknown as Transaction;
 
   await lockAreas(tx, [10, 2, 10, 1]);
-  assert.deepEqual(lockedIds, [1, 2, 10]);
-  assert.equal(queries.length, 3);
-  for (const query of queries) {
-    assert.match(query, /SELECT id FROM service_areas WHERE id = \? FOR UPDATE/);
-  }
+  assert.equal(queries.length, 1);
+  assert.equal(
+    queries[0],
+    "SELECT id FROM service_areas WHERE id IN (?) ORDER BY id FOR UPDATE",
+  );
+  assert.deepEqual(lockedIds[0], [1, 2, 10]);
 
   lockedIds.length = 0;
   await lockAreas(tx, []);
@@ -100,7 +101,9 @@ test("lockProgramContext locks unique areas ascending before locking the program
     $queryRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
       const sql = strings.join("?");
       if (sql.includes("FROM service_areas")) {
-        operations.push(`lockArea:${values[0]}`);
+        for (const areaId of (values[0] as { values: number[] }).values) {
+          operations.push(`lockArea:${areaId}`);
+        }
       } else if (sql.includes("FROM programs")) {
         operations.push(`lockProgram:${values[0]}`);
       }

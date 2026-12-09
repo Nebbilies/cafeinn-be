@@ -49,7 +49,7 @@ export async function lockTableContext(
 ): Promise<LockedTableContext> {
   await lockDiningTable(tx, tableId);
   const table = await findDiningTableContext(tx, tableId);
-  if (!table || table.deletedAt !== null) {
+  if (table?.deletedAt !== null) {
     throw new ApiError(404, "TABLE_NOT_FOUND");
   }
   return table;
@@ -88,7 +88,7 @@ export async function occupyTable(
   tableId: number,
 ): Promise<void> {
   const table = await findDiningTableContext(tx, tableId);
-  if (!table || table.deletedAt !== null) {
+  if (table?.deletedAt !== null) {
     throw new ApiError(404, "TABLE_NOT_FOUND");
   }
   if (table.occupancy !== "OCCUPIED") {

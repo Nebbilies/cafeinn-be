@@ -58,7 +58,7 @@ function diningTableAuditState(table: {
 
 async function assertTargetAreaAvailable(tx: Transaction, areaId: number) {
   const area = await findArea(tx, areaId);
-  if (!area || area.deletedAt !== null || area.status !== 'ACTIVE') {
+  if (area?.deletedAt !== null || area?.status !== 'ACTIVE') {
     throw new ApiError(422, 'AREA_UNAVAILABLE');
   }
 }
@@ -153,12 +153,15 @@ export function createDiningTable(
   });
 }
 
-export async function updateDiningTable(
+export function updateDiningTable(
   token: string,
   id: number,
   input: PatchDiningTableInput,
-) {
-  for (let attempt = 0; ; attempt += 1) {
+): Promise<ReturnType<typeof diningTableDto>> {
+  const MAX_ATTEMPTS = 5;
+  async function attempt(
+    attemptNumber: number,
+  ): Promise<ReturnType<typeof diningTableDto>> {
     try {
       return await transaction(async (tx) => {
         const actor = await authorize(tx, token, TABLES_MANAGE_PERMISSION);
@@ -219,13 +222,14 @@ export async function updateDiningTable(
         return dto;
       });
     } catch (error) {
-      if (error instanceof StaleTableAreaSnapshotError) {
-        if (attempt < 4) continue;
+      if (!(error instanceof StaleTableAreaSnapshotError)) throw error;
+      if (attemptNumber + 1 >= MAX_ATTEMPTS) {
         throw new ApiError(409, 'TABLE_AREA_CHANGED');
       }
-      throw error;
+      return attempt(attemptNumber + 1);
     }
   }
+  return attempt(0);
 }
 
 export function deleteDiningTable(token: string, id: number) {

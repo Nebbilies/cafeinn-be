@@ -18,6 +18,40 @@ import { tablesTestDatabaseUrl } from "./support/tables-test-database.ts";
 const target = tablesTestDatabaseUrl(process.env.TABLES_TEST_DATABASE_URL);
 process.env.DATABASE_URL = target;
 
+/** A `Prisma.join` interpolation arrives as one value wrapping the joined list. */
+function lockIds(value: unknown): unknown[] {
+  const joined = value as { values?: unknown[] } | undefined;
+  return Array.isArray(joined?.values) ? joined.values : [value];
+}
+
+function recordLockOrder(tx: Transaction, lockOrder: string[]) {
+  return new Proxy(tx, {
+    get(target, prop, receiver) {
+      if (prop !== "$queryRaw") return Reflect.get(target, prop, receiver);
+      return async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const sql = strings.join("?");
+        if (sql.includes("JOIN employees")) {
+          const rows = (await target.$queryRaw(strings, ...values)) as {
+            id: number;
+          }[];
+          if (rows[0]) lockOrder.push(`employee:${rows[0].id}`);
+          return rows;
+        }
+        if (sql.includes("FROM employees")) {
+          lockOrder.push(`employee:${values[0]}`);
+        } else if (sql.includes("FROM service_areas")) {
+          for (const areaId of lockIds(values[0])) lockOrder.push(`area:${areaId}`);
+        } else if (sql.includes("FROM dining_tables") && sql.includes("area_id")) {
+          lockOrder.push(`tableArea:${values[0]}`);
+        } else if (sql.includes("FROM dining_tables")) {
+          for (const tableId of lockIds(values[0])) lockOrder.push(`table:${tableId}`);
+        }
+        return target.$queryRaw(strings, ...values);
+      };
+    },
+  });
+}
+
 test("service-area directory reads on isolated MySQL", async (context) => {
   const db = getPrisma();
   context.after(disconnectDatabase);
@@ -273,7 +307,7 @@ test("service-area directory reads on isolated MySQL", async (context) => {
   await context.test(
     "table reads accept tables.manage or sales.manage and return flat directory DTOs",
     async () => {
-      for (const cookie of [adminCookie, salesCookie]) {
+      await Promise.all([adminCookie, salesCookie].map(async (cookie) => {
         const page = await json(await tableRequest("", cookie), 200);
         assert.deepEqual(
           Object.keys(page).sort((left, right) => left.localeCompare(right)),
@@ -324,7 +358,7 @@ test("service-area directory reads on isolated MySQL", async (context) => {
           page.items.every((table: { code: string }) => table.code !== "A9"),
           "soft-deleted tables are excluded",
         );
-      }
+      }));
 
       const detail = await json(
         await tableRequest(`/${(await db.diningTable.findFirstOrThrow({
@@ -641,32 +675,6 @@ test("service-area directory reads on isolated MySQL", async (context) => {
     );
   }
 
-  function recordLockOrder(tx: Transaction, lockOrder: string[]) {
-    return new Proxy(tx, {
-      get(target, prop, receiver) {
-        if (prop !== "$queryRaw") return Reflect.get(target, prop, receiver);
-        return async (strings: TemplateStringsArray, ...values: unknown[]) => {
-          const sql = strings.join("?");
-          if (sql.includes("JOIN employees")) {
-            const rows = (await target.$queryRaw(strings, ...values)) as {
-              id: number;
-            }[];
-            if (rows[0]) lockOrder.push(`employee:${rows[0].id}`);
-            return rows;
-          }
-          if (sql.includes("FROM employees")) {
-            lockOrder.push(`employee:${values[0]}`);
-          } else if (sql.includes("FROM service_areas")) {
-            lockOrder.push(`area:${values[0]}`);
-          } else if (sql.includes("FROM dining_tables")) {
-            lockOrder.push(`table:${values[0]}`);
-          }
-          return target.$queryRaw(strings, ...values);
-        };
-      },
-    });
-  }
-
   async function assertSessionRefreshed(employeeId: number, pastIdle: Date) {
     const session = await db.authSession.findFirstOrThrow({
       where: { employeeId },
@@ -689,7 +697,8 @@ test("service-area directory reads on isolated MySQL", async (context) => {
   await context.test(
     "area mutations require tables.manage without an implicit role bypass and refresh session activity",
     async () => {
-      for (const unauthorizedCookie of [eventCookie, salesCookie]) {
+      await Promise.all(
+        [eventCookie, salesCookie].map(async (unauthorizedCookie) => {
         assert.equal(
           (
             await json(
@@ -727,7 +736,7 @@ test("service-area directory reads on isolated MySQL", async (context) => {
           ).error.code,
           "FORBIDDEN",
         );
-      }
+      }));
 
       // Remove tables.manage from ADMIN role temporarily to verify there is no implicit role bypass.
       await db.rolePermission.delete({
@@ -809,18 +818,20 @@ test("service-area directory reads on isolated MySQL", async (context) => {
       assert.equal(inactiveStage.kind, "ACOUSTIC");
       assert.equal(inactiveStage.status, "INACTIVE");
 
-      for (const duplicateName of [
-        "Garden Patio",
-        "garden patio",
-        "Removed Zone",
-        "removed zone",
-      ]) {
-        const dup = await json(
-          await mutate("", "POST", { name: duplicateName, kind: "REGULAR" }),
-          409,
-        );
-        assert.equal(dup.error.code, "AREA_NAME_EXISTS", duplicateName);
-      }
+      await Promise.all(
+        [
+          "Garden Patio",
+          "garden patio",
+          "Removed Zone",
+          "removed zone",
+        ].map(async (duplicateName) => {
+          const dup = await json(
+            await mutate("", "POST", { name: duplicateName, kind: "REGULAR" }),
+            409,
+          );
+          assert.equal(dup.error.code, "AREA_NAME_EXISTS", duplicateName);
+        }),
+      );
 
       // Deterministic uniqueness race against real MariaDB: second admin inserts after first precheck passes.
       await withPrecheckRace(
@@ -891,17 +902,19 @@ test("service-area directory reads on isolated MySQL", async (context) => {
       assert.equal(converted.kind, "ACOUSTIC");
 
       // Duplicate rename precheck (live + soft-deleted) and DB race on PATCH.
-      for (const takenName of ["acoustic hall", "Removed Zone"]) {
-        assert.equal(
-          (
-            await json(
-              await mutate(`/${zone.id}`, "PATCH", { name: takenName }),
-              409,
-            )
-          ).error.code,
-          "AREA_NAME_EXISTS",
-        );
-      }
+      await Promise.all(
+        ["acoustic hall", "Removed Zone"].map(async (takenName) => {
+          assert.equal(
+            (
+              await json(
+                await mutate(`/${zone.id}`, "PATCH", { name: takenName }),
+                409,
+              )
+            ).error.code,
+            "AREA_NAME_EXISTS",
+          );
+        }),
+      );
       await withPrecheckRace(
         "serviceArea",
         (where) => where?.name === "Patch Race Target",
@@ -1250,7 +1263,7 @@ test("service-area directory reads on isolated MySQL", async (context) => {
           occupancy: "VACANT",
         },
       });
-      const t2 = await db.diningTable.create({
+      await db.diningTable.create({
         data: {
           areaId: lockArea.id,
           code: "L2",
@@ -1280,8 +1293,7 @@ test("service-area directory reads on isolated MySQL", async (context) => {
       assert.deepEqual(lockOrder, [
         `employee:${admin.id}`,
         `area:${lockArea.id}`,
-        `table:${t1.id}`,
-        `table:${t2.id}`,
+        `tableArea:${lockArea.id}`,
       ]);
 
       await json(
@@ -1459,7 +1471,8 @@ test("service-area directory reads on isolated MySQL", async (context) => {
   await context.test(
     "table mutations require tables.manage (not sales.manage, no implicit role bypass), refresh session activity, and audit creation",
     async () => {
-      for (const unauthorizedCookie of [eventCookie, salesCookie]) {
+      await Promise.all(
+        [eventCookie, salesCookie].map(async (unauthorizedCookie) => {
         assert.equal(
           (
             await json(
@@ -1497,7 +1510,7 @@ test("service-area directory reads on isolated MySQL", async (context) => {
           ).error.code,
           "FORBIDDEN",
         );
-      }
+      }));
 
       // Remove tables.manage from ADMIN role temporarily to verify there is no implicit role bypass.
       await db.rolePermission.delete({
@@ -1598,40 +1611,42 @@ test("service-area directory reads on isolated MySQL", async (context) => {
       assert.equal(inactiveTable.status, "INACTIVE");
       assert.equal(inactiveTable.occupancy, "VACANT");
 
-      for (const [index, badAreaId] of [
-        inactive.id,
-        removed.id,
-        2147483647,
-      ].entries()) {
-        for (const status of ["ACTIVE", "INACTIVE"] as const) {
-          const unavailable = await json(
-            await mutateTable("", "POST", {
-              areaId: badAreaId,
-              code: `BAD${index}${status[0]}`,
-              seats: 2,
-              status,
+      await Promise.all(
+        [inactive.id, removed.id, 2147483647].map(async (badAreaId, index) => {
+          await Promise.all(
+            (["ACTIVE", "INACTIVE"] as const).map(async (status) => {
+              const unavailable = await json(
+                await mutateTable("", "POST", {
+                  areaId: badAreaId,
+                  code: `BAD${index}${status[0]}`,
+                  seats: 2,
+                  status,
+                }),
+                422,
+              );
+              assert.equal(
+                unavailable.error.code,
+                "AREA_UNAVAILABLE",
+                `${badAreaId} ${status}`,
+              );
             }),
-            422,
           );
-          assert.equal(
-            unavailable.error.code,
-            "AREA_UNAVAILABLE",
-            `${badAreaId} ${status}`,
-          );
-        }
-      }
+        }),
+      );
 
-      for (const duplicateCode of ["t05-a1", "  A1  ", "A9", "  a9  "]) {
-        const dup = await json(
-          await mutateTable("", "POST", {
-            areaId: acoustic.id,
-            code: duplicateCode,
-            seats: 4,
-          }),
-          409,
-        );
-        assert.equal(dup.error.code, "TABLE_CODE_EXISTS", duplicateCode);
-      }
+      await Promise.all(
+        ["t05-a1", "  A1  ", "A9", "  a9  "].map(async (duplicateCode) => {
+          const dup = await json(
+            await mutateTable("", "POST", {
+              areaId: acoustic.id,
+              code: duplicateCode,
+              seats: 4,
+            }),
+            409,
+          );
+          assert.equal(dup.error.code, "TABLE_CODE_EXISTS", duplicateCode);
+        }),
+      );
 
       await withPrecheckRace(
         "diningTable",
@@ -1716,19 +1731,21 @@ test("service-area directory reads on isolated MySQL", async (context) => {
       );
       assert.equal(selfCode.code, "T05U2");
 
-      for (const takenCode of ["a1", "A9"]) {
-        assert.equal(
-          (
-            await json(
-              await mutateTable(`/${editable.id}`, "PATCH", {
-                code: takenCode,
-              }),
-              409,
-            )
-          ).error.code,
-          "TABLE_CODE_EXISTS",
-        );
-      }
+      await Promise.all(
+        ["a1", "A9"].map(async (takenCode) => {
+          assert.equal(
+            (
+              await json(
+                await mutateTable(`/${editable.id}`, "PATCH", {
+                  code: takenCode,
+                }),
+                409,
+              )
+            ).error.code,
+            "TABLE_CODE_EXISTS",
+          );
+        }),
+      );
 
       await withPrecheckRace(
         "diningTable",
@@ -1769,41 +1786,45 @@ test("service-area directory reads on isolated MySQL", async (context) => {
         where: { id: editable.id },
         data: { occupancy: "OCCUPIED" },
       });
-      for (const patchBody of [
-        { seats: 10 },
-        { areaId: regular.id },
-        { status: "INACTIVE" },
-      ]) {
-        assert.equal(
-          (
-            await json(
-              await mutateTable(`/${editable.id}`, "PATCH", patchBody),
-              409,
-            )
-          ).error.code,
-          "TABLE_OCCUPIED",
-        );
-      }
+      await Promise.all(
+        [
+          { seats: 10 },
+          { areaId: regular.id },
+          { status: "INACTIVE" },
+        ].map(async (patchBody) => {
+          assert.equal(
+            (
+              await json(
+                await mutateTable(`/${editable.id}`, "PATCH", patchBody),
+                409,
+              )
+            ).error.code,
+            "TABLE_OCCUPIED",
+          );
+        }),
+      );
 
       await db.diningTable.update({
         where: { id: editable.id },
         data: { occupancy: "VACANT" },
       });
-      for (const patchBody of [
-        { seats: 10 },
-        { areaId: regular.id },
-        { status: "INACTIVE" },
-      ]) {
-        assert.equal(
-          (
-            await json(
-              await mutateTable(`/${editable.id}`, "PATCH", patchBody),
-              409,
-            )
-          ).error.code,
-          "TABLE_HAS_OPEN_ORDER",
-        );
-      }
+      await Promise.all(
+        [
+          { seats: 10 },
+          { areaId: regular.id },
+          { status: "INACTIVE" },
+        ].map(async (patchBody) => {
+          assert.equal(
+            (
+              await json(
+                await mutateTable(`/${editable.id}`, "PATCH", patchBody),
+                409,
+              )
+            ).error.code,
+            "TABLE_HAS_OPEN_ORDER",
+          );
+        }),
+      );
 
       await db.order.update({
         where: { id: openOrder.id },
@@ -1857,19 +1878,21 @@ test("service-area directory reads on isolated MySQL", async (context) => {
       );
 
       // Target area availability on moves and activations.
-      for (const badAreaId of [inactive.id, removed.id, 2147483647]) {
-        assert.equal(
-          (
-            await json(
-              await mutateTable(`/${editable.id}`, "PATCH", {
-                areaId: badAreaId,
-              }),
-              422,
-            )
-          ).error.code,
-          "AREA_UNAVAILABLE",
-        );
-      }
+      await Promise.all(
+        [inactive.id, removed.id, 2147483647].map(async (badAreaId) => {
+          assert.equal(
+            (
+              await json(
+                await mutateTable(`/${editable.id}`, "PATCH", {
+                  areaId: badAreaId,
+                }),
+                422,
+              )
+            ).error.code,
+            "AREA_UNAVAILABLE",
+          );
+        }),
+      );
 
       const tempArea = await json(
         await mutate("", "POST", { name: "Temp Active Area", kind: "REGULAR" }),
@@ -2418,7 +2441,7 @@ test("service-area directory reads on isolated MySQL", async (context) => {
                     if (modelProp !== "findFirst") {
                       return Reflect.get(modelTarget, modelProp, modelReceiver);
                     }
-                    return async (
+                    return (
                       args: Parameters<typeof target.diningTable.findFirst>[0],
                     ) => {
                       if (
@@ -2566,49 +2589,53 @@ test("service-area directory reads on isolated MySQL", async (context) => {
       );
 
       // Missing and soft-deleted tables return 404 TABLE_NOT_FOUND.
-      for (const missingId of [2147483647, deletedTable.id]) {
-        assert.equal(
-          (
-            await json(
-              await mutateTable(`/${missingId}/occupy`, "POST", undefined, salesCookie),
-              404,
-            )
-          ).error.code,
-          "TABLE_NOT_FOUND",
-        );
-      }
+      await Promise.all(
+        [2147483647, deletedTable.id].map(async (missingId) => {
+          assert.equal(
+            (
+              await json(
+                await mutateTable(`/${missingId}/occupy`, "POST", undefined, salesCookie),
+                404,
+              )
+            ).error.code,
+            "TABLE_NOT_FOUND",
+          );
+        }),
+      );
 
       // Already OCCUPIED live tables always return 409 TABLE_OCCUPIED regardless of table or area status and write no audit.
-      for (const occupiedId of [
-        occupiedInactiveTable.id,
-        occupiedInInactiveArea.id,
-        occupiedInDeletedArea.id,
-      ]) {
-        const beforeAudits = await db.auditLog.count({
-          where: {
-            entityType: "dining_tables",
-            action: "RECORD_UPDATED",
-            entityKey: { path: "$.id", equals: occupiedId },
-          },
-        });
-        assert.equal(
-          (
-            await json(
-              await mutateTable(`/${occupiedId}/occupy`, "POST", undefined, salesCookie),
-              409,
-            )
-          ).error.code,
-          "TABLE_OCCUPIED",
-        );
-        const afterAudits = await db.auditLog.count({
-          where: {
-            entityType: "dining_tables",
-            action: "RECORD_UPDATED",
-            entityKey: { path: "$.id", equals: occupiedId },
-          },
-        });
-        assert.equal(afterAudits, beforeAudits);
-      }
+      await Promise.all(
+        [
+          occupiedInactiveTable.id,
+          occupiedInInactiveArea.id,
+          occupiedInDeletedArea.id,
+        ].map(async (occupiedId) => {
+          const beforeAudits = await db.auditLog.count({
+            where: {
+              entityType: "dining_tables",
+              action: "RECORD_UPDATED",
+              entityKey: { path: "$.id", equals: occupiedId },
+            },
+          });
+          assert.equal(
+            (
+              await json(
+                await mutateTable(`/${occupiedId}/occupy`, "POST", undefined, salesCookie),
+                409,
+              )
+            ).error.code,
+            "TABLE_OCCUPIED",
+          );
+          const afterAudits = await db.auditLog.count({
+            where: {
+              entityType: "dining_tables",
+              action: "RECORD_UPDATED",
+              entityKey: { path: "$.id", equals: occupiedId },
+            },
+          });
+          assert.equal(afterAudits, beforeAudits);
+        }),
+      );
 
       // Unserviceable vacant tables return 422 TABLE_UNAVAILABLE or 422 AREA_UNAVAILABLE without changing occupancy or auditing.
       assert.equal(
@@ -2620,22 +2647,24 @@ test("service-area directory reads on isolated MySQL", async (context) => {
         ).error.code,
         "TABLE_UNAVAILABLE",
       );
-      for (const areaBlockedTable of [vacantInInactiveArea, vacantInDeletedArea]) {
-        assert.equal(
-          (
-            await json(
-              await mutateTable(
-                `/${areaBlockedTable.id}/occupy`,
-                "POST",
-                undefined,
-                salesCookie,
-              ),
-              422,
-            )
-          ).error.code,
-          "AREA_UNAVAILABLE",
-        );
-      }
+      await Promise.all(
+        [vacantInInactiveArea, vacantInDeletedArea].map(async (areaBlockedTable) => {
+          assert.equal(
+            (
+              await json(
+                await mutateTable(
+                  `/${areaBlockedTable.id}/occupy`,
+                  "POST",
+                  undefined,
+                  salesCookie,
+                ),
+                422,
+              )
+            ).error.code,
+            "AREA_UNAVAILABLE",
+          );
+        }),
+      );
 
       // Happy path with sales.manage: locks only employee then dining table, returns 204, updates occupancy, and writes RECORD_UPDATED audit.
       const occupyLockOrder: string[] = [];
@@ -2889,20 +2918,22 @@ test("service-area directory reads on isolated MySQL", async (context) => {
       );
 
       // Missing and soft-deleted tables fail lockTableContext with 404 TABLE_NOT_FOUND.
-      for (const badId of [2147483647, seamDeletedTable.id]) {
-        await db.$transaction(
-          async (tx) => {
-            await assert.rejects(
-              () => lockTableContext(tx, badId),
-              (error) =>
-                error instanceof ApiError &&
-                error.status === 404 &&
-                error.code === "TABLE_NOT_FOUND",
-            );
-          },
-          { isolationLevel: "ReadCommitted", timeout: 15000 },
-        );
-      }
+      await Promise.all(
+        [2147483647, seamDeletedTable.id].map(async (badId) => {
+          await db.$transaction(
+            async (tx) => {
+              await assert.rejects(
+                () => lockTableContext(tx, badId),
+                (error) =>
+                  error instanceof ApiError &&
+                  error.status === 404 &&
+                  error.code === "TABLE_NOT_FOUND",
+              );
+            },
+            { isolationLevel: "ReadCommitted", timeout: 15000 },
+          );
+        }),
+      );
 
       // Unserviceable table/area fail assertTableServiceable with 422.
       await db.$transaction(
@@ -3015,17 +3046,19 @@ test("service-area directory reads on isolated MySQL", async (context) => {
       assert.equal(afterForbiddenIdle.updatedAt.getTime(), beforeForbiddenIdle.getTime());
 
       // Missing and soft-deleted tables return 404 TABLE_NOT_FOUND.
-      for (const missingId of [2147483647, deletedTable.id]) {
-        assert.equal(
-          (
-            await json(
-              await mutateTable(`/${missingId}/release`, "POST", undefined, salesCookie),
-              404,
-            )
-          ).error.code,
-          "TABLE_NOT_FOUND",
-        );
-      }
+      await Promise.all(
+        [2147483647, deletedTable.id].map(async (missingId) => {
+          assert.equal(
+            (
+              await json(
+                await mutateTable(`/${missingId}/release`, "POST", undefined, salesCookie),
+                404,
+              )
+            ).error.code,
+            "TABLE_NOT_FOUND",
+          );
+        }),
+      );
 
       // Vacant table without orders returns 409 TABLE_NOT_OCCUPIED.
       const plainVacant = await json(
@@ -3384,7 +3417,7 @@ test("service-area directory reads on isolated MySQL", async (context) => {
         204,
       );
       const paidShift = await db.cashierShift.create({
-        data: { employeeId: admin.id, openedAt: new Date(Date.now() - 3600_000) },
+        data: { employeeId: admin.id, openedAt: new Date(Date.now() - 3_600_000) },
       });
       const paidOrder = await db.order.create({
         data: {
@@ -3525,22 +3558,24 @@ test("service-area directory reads on isolated MySQL", async (context) => {
           occupancy: "OCCUPIED",
         },
       });
-      for (const inconsistent of [
-        inactiveOccupied,
-        occupiedInInactiveArea,
-        occupiedInDeletedArea,
-      ]) {
-        assert.equal(
-          (await mutateTable(`/${inconsistent.id}/release`, "POST", undefined, salesCookie))
-            .status,
-          204,
-        );
-        assert.equal(
-          (await db.diningTable.findUniqueOrThrow({ where: { id: inconsistent.id } }))
-            .occupancy,
-          "VACANT",
-        );
-      }
+      await Promise.all(
+        [
+          inactiveOccupied,
+          occupiedInInactiveArea,
+          occupiedInDeletedArea,
+        ].map(async (inconsistent) => {
+          assert.equal(
+            (await mutateTable(`/${inconsistent.id}/release`, "POST", undefined, salesCookie))
+              .status,
+            204,
+          );
+          assert.equal(
+            (await db.diningTable.findUniqueOrThrow({ where: { id: inconsistent.id } }))
+              .occupancy,
+            "VACANT",
+          );
+        }),
+      );
 
       // Transaction atomicity: if writing the TABLE_RELEASED audit fails, occupancy rolls back to OCCUPIED.
       const rollbackTable = await json(
@@ -3564,7 +3599,7 @@ test("service-area directory reads on isolated MySQL", async (context) => {
                 return new Proxy(target.auditLog, {
                   get(modelTarget, modelProp, modelReceiver) {
                     if (modelProp === "create") {
-                      return async () => {
+                      return () => {
                         throw new Error("Simulated audit failure");
                       };
                     }
@@ -3706,7 +3741,7 @@ test("service-area directory reads on isolated MySQL", async (context) => {
             const proxiedTx = new Proxy(tx, {
               get(target, prop, receiver) {
                 if (prop !== "$queryRaw") return Reflect.get(target, prop, receiver);
-                return async (strings: TemplateStringsArray, ...values: unknown[]) => {
+                return (strings: TemplateStringsArray, ...values: unknown[]) => {
                   if (
                     strings.join("?").includes("FROM dining_tables") &&
                     values[0] === seamRaceA.id
@@ -3843,7 +3878,7 @@ test("service-area directory reads on isolated MySQL", async (context) => {
                     if (prop !== "$queryRaw") {
                       return Reflect.get(target, prop, receiver);
                     }
-                    return async (
+                    return (
                       strings: TemplateStringsArray,
                       ...values: unknown[]
                     ) => {

@@ -12,7 +12,7 @@ export function isolatedTestDatabaseUrl(
       `${environmentVariable} must select an isolated migrated local test database.`,
     );
   }
-  const escapedPrefix = databasePrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const escapedPrefix = databasePrefix.replace(/\W/g, "\\$&");
   try {
     const url = new URL(value);
     if (
@@ -21,7 +21,7 @@ export function isolatedTestDatabaseUrl(
       !new RegExp(`^/${escapedPrefix}[a-z0-9_]+$`).test(url.pathname) ||
       url.search !== "" ||
       url.hash !== ""
-    ) throw new Error();
+    ) throw new Error("Database URL is not an isolated loopback test database.");
     return value;
   } catch {
     // Never include a credential-bearing URL or parser error in test-runner output.

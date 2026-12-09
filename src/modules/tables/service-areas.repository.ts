@@ -1,4 +1,4 @@
-import type { Prisma } from '../../generated/prisma/client.ts';
+import { Prisma } from '../../generated/prisma/client.ts';
 import type { Transaction } from '../../database/transaction.ts';
 import { pageOffset, pageResult } from '../../common/pagination.ts';
 import { escapeLike } from '../../common/utils/escape-like.ts';
@@ -78,14 +78,8 @@ export function createServiceAreaRecord(
  * Call only after holding the employee lock and the service-area lock.
  */
 export async function lockLiveAreaTables(tx: Transaction, areaId: number) {
-  const tables = await tx.diningTable.findMany({
-    where: { areaId, deletedAt: null },
-    select: { id: true },
-    orderBy: { id: 'asc' },
-  });
-  for (const table of tables) {
-    await tx.$queryRaw`SELECT id FROM dining_tables WHERE id = ${table.id} FOR UPDATE`;
-  }
+  // One ordered statement locks every live table in the area, same rows as the filter.
+  await tx.$queryRaw`SELECT id FROM dining_tables WHERE area_id = ${areaId} AND deleted_at IS NULL ORDER BY id FOR UPDATE`;
 }
 
 export function countOccupiedLiveAreaTables(tx: Transaction, areaId: number) {

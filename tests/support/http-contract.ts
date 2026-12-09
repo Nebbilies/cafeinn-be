@@ -6,17 +6,19 @@ export async function expectStaffSessionRequired(
   base: string,
   cases: readonly StaffRequestCase[],
 ) {
-  for (const [method, path, body] of cases) {
-    const label = `${method} ${path}`;
-    const response = await fetch(base + path, {
-      method,
-      headers: body ? { 'content-type': 'application/json' } : undefined,
-      body: body ? JSON.stringify(body) : undefined,
-    });
-    assert.equal(response.status, 401, label);
-    assert.equal((await response.json()).error.code, 'SESSION_REQUIRED', label);
-    assert.equal(response.headers.get('cache-control'), 'private, no-store', label);
-  }
+  await Promise.all(
+    cases.map(async ([method, path, body]) => {
+      const label = `${method} ${path}`;
+      const response = await fetch(base + path, {
+        method,
+        headers: body ? { 'content-type': 'application/json' } : undefined,
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      assert.equal(response.status, 401, label);
+      assert.equal((await response.json()).error.code, 'SESSION_REQUIRED', label);
+      assert.equal(response.headers.get('cache-control'), 'private, no-store', label);
+    }),
+  );
 }
 
 export async function expectForeignOriginRejected(
@@ -28,17 +30,21 @@ export async function expectForeignOriginRejected(
     { 'Sec-Fetch-Site': 'cross-site' },
     { Origin: 'https://outside.example', 'content-type': 'application/json' },
   ];
-  for (const [method, path] of cases) {
-    for (const headers of headerCases) {
-      const response = await fetch(base + path, {
-        method,
-        headers,
-        body: headers['content-type'] ? JSON.stringify({}) : undefined,
-      });
-      assert.equal(response.status, 403, `${method} ${path}`);
-      assert.equal((await response.json()).error.code, 'ORIGIN_REJECTED', `${method} ${path}`);
-    }
-  }
+  await Promise.all(
+    cases.map(async ([method, path]) => {
+      await Promise.all(
+        headerCases.map(async (headers) => {
+          const response = await fetch(base + path, {
+            method,
+            headers,
+            body: headers['content-type'] ? JSON.stringify({}) : undefined,
+          });
+          assert.equal(response.status, 403, `${method} ${path}`);
+          assert.equal((await response.json()).error.code, 'ORIGIN_REJECTED', `${method} ${path}`);
+        }),
+      );
+    }),
+  );
 }
 
 export async function expectInvalidQueries(
@@ -47,14 +53,16 @@ export async function expectInvalidQueries(
   queries: readonly string[],
   cookie?: string,
 ) {
-  for (const query of queries) {
-    const label = `${path}?${query}`;
-    const response = await fetch(`${base}${path}?${query}`, {
-      headers: cookie ? { cookie } : undefined,
-    });
-    assert.equal(response.status, 400, label);
-    assert.equal((await response.json()).error.code, 'INVALID_INPUT', label);
-  }
+  await Promise.all(
+    queries.map(async (query) => {
+      const label = `${path}?${query}`;
+      const response = await fetch(`${base}${path}?${query}`, {
+        headers: cookie ? { cookie } : undefined,
+      });
+      assert.equal(response.status, 400, label);
+      assert.equal((await response.json()).error.code, 'INVALID_INPUT', label);
+    }),
+  );
 }
 
 export function openApiParameters(operation: {
