@@ -55,7 +55,7 @@ Use a deterministic generator and one reference date. Default to the current Vie
 
 Derive totals from the graph. Successful collections, completed refunds, pending refund reservations, cash balances, source fees, and reports cannot be unrelated random amounts. Keep no more than one open service order per current table/rental and one open shift. Place open orders in the current demo context rather than leaving them spread across historical closed shifts.
 
-The password format is not yet an application authentication contract. Reuse an authentication helper if one has appeared since planning; otherwise use built-in scrypt with a documented algorithm/salt/digest format and random salts. Use the user-selected fixed demo password `cafeinn@123`, hashed separately for each employee, and the 10 usernames/role combinations in the seed design. Do not require a separate `SEED_PASSWORD` variable. Do not log it or claim existing login APIs can consume that format. In dry-run mode, use clearly non-persistable placeholder hash values and never create live credentials.
+Read `DEMO_SEED_PASSWORD` when creating the 10 demo employee accounts. Use the application's authentication helper to hash it separately for each account and keep it out of logs. Dry runs use non-persistable placeholder hashes, and completed seed reruns leave existing accounts intact.
 
 ## Step 3: validate the generated dataset
 
@@ -65,7 +65,7 @@ Use the generated Prisma types, compiler/linter, and CLI dry-run to check the pr
 
 ## Step 4: transactional persistence and repeat runs
 
-Use one Prisma interactive transaction with an explicitly sufficient timeout. Produce the dataset and password hashes before opening the transaction so the write transaction contains database work only.
+Produce and validate the dataset before opening one Prisma interactive transaction with an explicitly sufficient timeout. Hash passwords after the marker and empty-target checks pass for an initial population, before inserting employee accounts.
 
 1. Look for the versioned `DEMO_SEED_V1` marker in `system_settings` inside the transaction. A matching completed seed returns a no-op summary and does not overwrite manually modified fixture rows.
 2. Without that marker, verify all application tables are empty, including settings/authentication/history tables. Refuse an occupied or incompatible target without deleting or modifying it.
@@ -83,7 +83,7 @@ A repeat run with the matching marker uses the marker's original reference date;
 
 Support real population and `--dry-run`, plus an optional reference date. Parse arguments with the platform API; reject unknown/invalid values before creating a client. Dry-run must not load a database client or inspect the real database.
 
-Write mode requires a valid `DATABASE_URL` and the compatible migrated target. The confirmed fixed demo credential removes the need for a seed-password environment input. Keep normal application startup/liveness independent of these seed-only inputs. A matching completed-marker rerun should not require changing existing password hashes.
+Write mode requires a valid `DATABASE_URL` and a compatible migrated target. Initial population requires a non-blank `DEMO_SEED_PASSWORD` of at most 256 characters. A rerun with a matching completed seed marker can omit `DEMO_SEED_PASSWORD` and preserves existing password hashes. Keep normal application startup and liveness independent of these seed-only inputs.
 
 Always disconnect in a finally block after real-mode access. Print model/scenario counts and whether the result was created, unchanged, or rejected. Error output must not include the URL, credentials, passwords, hash material, or raw connection errors containing those values.
 

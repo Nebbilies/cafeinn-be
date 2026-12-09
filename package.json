@@ -11,6 +11,7 @@
   "scripts": {
     "prepare": "node .husky/install.mjs",
     "db:seed": "npm run db:generate && node prisma/seed.ts",
+    "db:seed:upgrade-profit": "npm run db:generate && node prisma/upgrade-demo-profit.ts",
     "dev": "node --watch src/server.ts",
     "start": "node dist/server.js",
     "build": "npm run db:generate && tsc -p tsconfig.build.json",

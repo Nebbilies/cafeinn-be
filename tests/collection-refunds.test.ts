@@ -114,7 +114,7 @@ test('BM27 exports matching movements with evidence status and one audit event',
   };
   const refund = { ...sale, kind: 'REFUND', orderId: 55, amount: '15000' } as const;
   const query = context.mock.fn(async (sql: Prisma.Sql | TemplateStringsArray) => {
-    if (!('sql' in sql)) return []; // Staff row lock uses a tagged template.
+    if (!('sql' in sql)) return [{ id: session.employeeId }]; // Session staff lock uses a tagged template.
     if (sql.sql.includes('1 AS missing')) return [{ missing: 1 }];
     return [refund];
   });

@@ -948,6 +948,9 @@ model ExpenseEntry {
   documentNumber  String?         @map("document_number") @db.VarChar(50)
   allocationBasis String?         @map("allocation_basis") @db.VarChar(255)
   description     String          @db.VarChar(255)
+  sourceCode      String?         @unique @map("source_code") @db.VarChar(100)
+  revision        Int             @default(1) @db.UnsignedInt
+  voidedAt        DateTime?       @map("voided_at") @db.Timestamp(3)
   createdAt       DateTime        @default(now()) @map("created_at") @db.Timestamp(3)
   updatedAt       DateTime        @default(now()) @updatedAt @map("updated_at") @db.Timestamp(3)
 
@@ -973,7 +976,7 @@ model ProfitReport {
   profitReportLines ProfitReportLine[] @relation("ProfitReportLine_reportId")
 
   @@index([reviewerId])
-  @@index([fromDate, toDate, version])
+  @@unique([fromDate, toDate, version])
   @@map("profit_reports")
 }
 
