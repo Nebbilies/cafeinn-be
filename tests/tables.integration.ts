@@ -1315,22 +1315,26 @@ test("service-area directory reads on isolated MySQL", async (context) => {
         { isolationLevel: "ReadCommitted", timeout: 15000 },
       );
 
-      await awaitSignal(patchWaitHook, occupyPromise, "occupy transaction");
-      const deactivateAttempt = mutate(
-        `/${lockArea.id}`,
-        "PATCH",
-        { status: "INACTIVE" },
-        secondAdminCookie,
-      );
+      let deactivateAttempt: Promise<Response> | undefined;
       try {
+        await awaitSignal(patchWaitHook, occupyPromise, "occupy transaction");
+        deactivateAttempt = mutate(
+          `/${lockArea.id}`,
+          "PATCH",
+          { status: "INACTIVE" },
+          secondAdminCookie,
+        );
         await new Promise((resolve) => setTimeout(resolve, 50));
+        releaseOccupyTx();
+        await occupyPromise;
+
+        const deactivateResult = await json(await deactivateAttempt, 409);
+        assert.equal(deactivateResult.error.code, "AREA_HAS_OCCUPIED_TABLES");
       } finally {
         releaseOccupyTx();
+        await occupyPromise.catch(() => {});
+        await deactivateAttempt?.catch(() => {});
       }
-      await occupyPromise;
-
-      const deactivateResult = await json(await deactivateAttempt, 409);
-      assert.equal(deactivateResult.error.code, "AREA_HAS_OCCUPIED_TABLES");
 
       await db.diningTable.update({
         where: { id: t1.id },
@@ -2269,22 +2273,30 @@ test("service-area directory reads on isolated MySQL", async (context) => {
         },
         { isolationLevel: "ReadCommitted", timeout: 15000 },
       );
-      await awaitSignal(moveReady, deactivatePromise, "area deactivation transaction");
-      const blockedMovePromise = mutateTable(
-        `/${moverB.id}`,
-        "PATCH",
-        { areaId: deactivatingArea.id },
-        secondAdminCookie,
-      );
+      let blockedMovePromise: Promise<Response> | undefined;
       try {
+        await awaitSignal(
+          moveReady,
+          deactivatePromise,
+          "area deactivation transaction",
+        );
+        blockedMovePromise = mutateTable(
+          `/${moverB.id}`,
+          "PATCH",
+          { areaId: deactivatingArea.id },
+          secondAdminCookie,
+        );
         await new Promise((resolve) => setTimeout(resolve, 50));
+        releaseAreaTx();
+        await deactivatePromise;
+
+        const blockedMove = await json(await blockedMovePromise, 422);
+        assert.equal(blockedMove.error.code, "AREA_UNAVAILABLE");
       } finally {
         releaseAreaTx();
+        await deactivatePromise.catch(() => {});
+        await blockedMovePromise?.catch(() => {});
       }
-      await deactivatePromise;
-
-      const blockedMove = await json(await blockedMovePromise, 422);
-      assert.equal(blockedMove.error.code, "AREA_UNAVAILABLE");
 
       // Concurrent table creation vs area deletion on the same target area cannot both succeed.
       const createRaceArea = await json(
@@ -3682,13 +3694,13 @@ test("service-area directory reads on isolated MySQL", async (context) => {
         { isolationLevel: "ReadCommitted", timeout: 15000 },
       );
 
-      await awaitSignal(lockHeld, orderFirstPromise, "order transaction");
       let signalReleaseReachedLock!: () => void;
       const releaseReachedLock = new Promise<void>((resolve) => {
         signalReleaseReachedLock = resolve;
       });
       let blockedReleasePromise: Promise<Response> | undefined;
       try {
+        await awaitSignal(lockHeld, orderFirstPromise, "order transaction");
         await withWrappedTransaction(
           (work, tx) => {
             const proxiedTx = new Proxy(tx, {
@@ -3784,7 +3796,9 @@ test("service-area directory reads on isolated MySQL", async (context) => {
       });
       let pausedRelease = false;
 
-      let orderAfterReleasePromise!: Promise<{ id: number; status: string }>;
+      let orderAfterReleasePromise:
+        | Promise<{ id: number; status: string }>
+        | undefined;
       await withWrappedTransaction(
         (work, tx) => {
           const proxiedTx = new Proxy(tx, {
@@ -3866,11 +3880,15 @@ test("service-area directory reads on isolated MySQL", async (context) => {
           } finally {
             allowReleaseFinish();
             await releaseFirstPromise.catch(() => {});
+            await orderAfterReleasePromise?.catch(() => {});
           }
           const releaseFirstRes = await releaseFirstPromise;
           assert.equal(releaseFirstRes.status, 204);
         },
       );
+      if (!orderAfterReleasePromise) {
+        throw new Error("order transaction was not started");
+      }
       const createdOrderBFirst = await orderAfterReleasePromise;
       assert.equal(createdOrderBFirst.status, "OPEN");
       assert.equal(
