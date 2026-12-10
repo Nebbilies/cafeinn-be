@@ -6,10 +6,8 @@ import { pageResult } from "../../common/pagination.ts";
 import { transaction, type Transaction } from "../../database/transaction.ts";
 import { authorize } from "../auth/auth.service.ts";
 import { sendMail } from "../notifications/mail.service.ts";
-import {
-  lockProgramContext,
-  requireProgramArea,
-} from "../programs/programs.public.ts";
+import { lockProgramContext } from "../programs/programs.public.ts";
+import { requireAcousticArea } from "../tables/tables.public.ts";
 import type {
   CreateInvitationInput,
   DeliveryAttempt,
@@ -233,7 +231,7 @@ export async function create(
         "PROGRAM_NOT_ELIGIBLE",
         "Choose a future program that has not been cancelled.",
       );
-    await requireProgramArea(tx, program.areaId);
+    await requireAcousticArea(tx, program.areaId);
     await repository.lockArtist(tx, input.artistId);
     const artist = await repository.findArtist(tx, input.artistId);
     if (!artist || artist.deletedAt || artist.status !== "ACTIVE")
