@@ -1,0 +1,336 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createApp } from '../src/app.ts';
+import { ApiError } from '../src/common/api-error.ts';
+import {
+  type MaintenanceNotificationFailure,
+  notifyMaintenanceCustomers,
+} from '../src/modules/rooms/rooms-notifier.ts';
+import { resolveEffectiveRoundingMinutes } from '../src/modules/rooms/rooms.public.ts';
+import {
+  buildStudyRoomWhere,
+  studyRoomDto,
+  studyRoomOrderBy,
+} from '../src/modules/rooms/rooms.repository.ts';
+import {
+  enterMaintenanceBody,
+  parseRoundingMinutesSetting,
+} from '../src/modules/rooms/rooms.schema.ts';
+import {
+  expectForeignOriginRejected,
+  expectInvalidQueries,
+  expectStaffSessionRequired,
+  openApiParameters,
+  openApiStaffOnlyOperations,
+} from './support/http-contract.ts';
+import { serve } from './support/http-fixture.ts';
+
+const VALID_COOKIE = 'cafeinn_session=' + 'b'.repeat(64);
+
+test('anonymous room requests require a staff session and set private no-store', async (context) => {
+  const base = await serve(createApp(), context);
+  await expectStaffSessionRequired(base, [
+    ['GET', '/api/v1/rooms', undefined],
+    ['GET', '/api/v1/rooms/1', undefined],
+    [
+      'POST',
+      '/api/v1/rooms',
+      {
+        code: 'R101',
+        name: 'Quiet Study',
+        capacity: 4,
+        hourlyRate: 50_000,
+        minimumDurationMinutes: 60,
+      },
+    ],
+    ['PATCH', '/api/v1/rooms/1', { name: 'Updated' }],
+    ['DELETE', '/api/v1/rooms/1', undefined],
+    [
+      'GET',
+      '/api/v1/rooms/1/maintenance-impact?windowStart=2026-12-20T10:00:00.000Z&windowEnd=2026-12-20T12:00:00.000Z',
+      undefined,
+    ],
+    [
+      'POST',
+      '/api/v1/rooms/1/enter-maintenance',
+      {
+        windowStart: '2026-12-20T10:00:00.000Z',
+        windowEnd: '2026-12-20T12:00:00.000Z',
+        resolutions: [],
+      },
+    ],
+    ['POST', '/api/v1/rooms/1/exit-maintenance', undefined],
+  ] as const);
+});
+
+test('room mutating endpoints reject foreign origins before authentication and validation', async (context) => {
+  const base = await serve(createApp(), context);
+  await expectForeignOriginRejected(base, [
+    ['POST', '/api/v1/rooms'],
+    ['PATCH', '/api/v1/rooms/1'],
+    ['DELETE', '/api/v1/rooms/1'],
+    ['POST', '/api/v1/rooms/1/enter-maintenance'],
+    ['POST', '/api/v1/rooms/1/exit-maintenance'],
+  ]);
+});
+
+test('room list and maintenance-impact reject invalid query parameters before storage access', async (context) => {
+  const base = await serve(createApp(), context);
+  await expectInvalidQueries(
+    base,
+    '/api/v1/rooms',
+    [
+      'page=0',
+      'pageSize=51',
+      'status=INACTIVE',
+      'sort=createdAt.asc',
+      `search=${'a'.repeat(51)}`,
+      'unknown=1',
+    ],
+    VALID_COOKIE,
+  );
+  await expectInvalidQueries(
+    base,
+    '/api/v1/rooms/1/maintenance-impact',
+    [
+      '',
+      'windowStart=2026-12-20T10:00:00.000Z',
+      'windowStart=not-a-date&windowEnd=2026-12-20T12:00:00.000Z',
+      'windowStart=2026-12-20T12:00:00.000Z&windowEnd=2026-12-20T12:00:00.000Z',
+      'windowStart=2026-12-20T14:00:00.000Z&windowEnd=2026-12-20T12:00:00.000Z',
+      'windowStart=2026-12-20T10:00:00.000Z&windowEnd=2026-12-20T12:00:00.000Z&extra=1',
+    ],
+    VALID_COOKIE,
+  );
+});
+
+test('room create, patch, and enter-maintenance reject invalid bodies before storage access', async (context) => {
+  const base = await serve(createApp(), context);
+  for (const body of [
+    {},
+    { code: '  ', name: 'A', capacity: 2, hourlyRate: 10, minimumDurationMinutes: 30 },
+    { code: 'A'.repeat(11), name: 'A', capacity: 2, hourlyRate: 10, minimumDurationMinutes: 30 },
+    { code: 'R1', name: 'A', capacity: 0, hourlyRate: 10, minimumDurationMinutes: 30 },
+    { code: 'R1', name: 'A', capacity: 256, hourlyRate: 10, minimumDurationMinutes: 30 },
+    { code: 'R1', name: 'A', capacity: 2, hourlyRate: -1, minimumDurationMinutes: 30 },
+    { code: 'R1', name: 'A', capacity: 2, hourlyRate: 10, minimumDurationMinutes: 0 },
+    { code: 'R1', name: 'A', capacity: 2, hourlyRate: 10, minimumDurationMinutes: 65_536 },
+    { code: 'R1', name: 'A', capacity: 2, hourlyRate: 10, minimumDurationMinutes: 30, extra: 1 },
+  ]) {
+    const res = await fetch(`${base}/api/v1/rooms`, {
+      method: 'POST',
+      headers: { cookie: VALID_COOKIE, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error.code, 'INVALID_INPUT');
+  }
+
+  for (const body of [{}, { status: 'MAINTENANCE' }, { extra: true }]) {
+    const res = await fetch(`${base}/api/v1/rooms/1`, {
+      method: 'PATCH',
+      headers: { cookie: VALID_COOKIE, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error.code, 'INVALID_INPUT');
+  }
+
+  // Transfer to source room itself is rejected before DB access
+  const selfTransfer = await fetch(`${base}/api/v1/rooms/7/enter-maintenance`, {
+    method: 'POST',
+    headers: { cookie: VALID_COOKIE, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      windowStart: '2026-12-20T10:00:00.000Z',
+      windowEnd: '2026-12-20T12:00:00.000Z',
+      resolutions: [{ bookingId: 1, action: 'TRANSFER', targetRoomId: 7 }],
+    }),
+  });
+  assert.equal(selfTransfer.status, 400);
+  assert.equal((await selfTransfer.json()).error.code, 'INVALID_INPUT');
+
+  // Duplicate booking IDs in resolutions are rejected
+  assert.equal(
+    enterMaintenanceBody.safeParse({
+      windowStart: '2026-12-20T10:00:00.000Z',
+      windowEnd: '2026-12-20T12:00:00.000Z',
+      resolutions: [
+        { bookingId: 5, action: 'CANCEL', reason: 'Maintenance' },
+        { bookingId: 5, action: 'CANCEL', reason: 'Duplicate' },
+      ],
+    }).success,
+    false,
+  );
+
+  // Unknown room subpath falls through to shared 404 NOT_FOUND
+  const unknown = await fetch(`${base}/api/v1/rooms/1/unknown-action`, {
+    headers: { cookie: VALID_COOKIE },
+  });
+  assert.equal(unknown.status, 404);
+  assert.equal((await unknown.json()).error.code, 'NOT_FOUND');
+});
+
+test('room DTO excludes deletedAt, LIKE search escapes wildcards, and sort appends id tie-breaker', () => {
+  const now = new Date('2026-12-10T00:00:00.000Z');
+  const dto = studyRoomDto({
+    id: 3,
+    code: 'R101',
+    name: 'Focus Pod',
+    capacity: 6,
+    hourlyRate: 80_000,
+    minimumDurationMinutes: 60,
+    status: 'ACTIVE',
+    createdAt: now,
+    updatedAt: now,
+    deletedAt: null,
+  });
+  assert.deepEqual(Object.keys(dto).sort((a, b) => a.localeCompare(b)), [
+    'capacity',
+    'code',
+    'createdAt',
+    'hourlyRate',
+    'id',
+    'minimumDurationMinutes',
+    'name',
+    'status',
+    'updatedAt',
+  ]);
+  assert.deepEqual(buildStudyRoomWhere({ search: '50%_\\', status: 'ACTIVE' }), {
+    deletedAt: null,
+    status: 'ACTIVE',
+    OR: [
+      { code: { contains: '50\\%\\_\\\\' } },
+      { name: { contains: '50\\%\\_\\\\' } },
+    ],
+  });
+  assert.deepEqual(studyRoomOrderBy('hourlyRate.desc'), [
+    { hourlyRate: 'desc' },
+    { id: 'asc' },
+  ]);
+});
+
+test('rounding policy parser and precedence enforce positive uint16 and 15-minute fallback', () => {
+  assert.equal(parseRoundingMinutesSetting(' 30 '), 30);
+  assert.equal(
+    resolveEffectiveRoundingMinutes({ globalValue: null, roomValue: null }),
+    15,
+  );
+  assert.equal(
+    resolveEffectiveRoundingMinutes({ globalValue: '30', roomValue: null }),
+    30,
+  );
+  assert.equal(
+    resolveEffectiveRoundingMinutes({ globalValue: '30', roomValue: '10' }),
+    10,
+  );
+  for (const invalid of ['0', '-5', '15.5', 'abc', '65536', '']) {
+    assert.throws(
+      () => parseRoundingMinutesSetting(invalid),
+      (error) =>
+        error instanceof ApiError &&
+        error.status === 500 &&
+        error.code === 'ROOM_POLICY_INVALID',
+    );
+  }
+});
+
+test('maintenance notifier deduplicates by email, skips missing email, and logs per-recipient failures', async () => {
+  const sent: { to: string; subject: string; text: string }[] = [];
+  const failures: MaintenanceNotificationFailure[] = [];
+  const start = new Date('2026-12-20T10:00:00.000Z');
+  const end = new Date('2026-12-20T12:00:00.000Z');
+
+  await notifyMaintenanceCustomers(
+    4,
+    [
+      {
+        kind: 'TRANSFER',
+        bookingId: 11,
+        recipient: 'Alice@Example.com',
+        sourceRoomCode: 'R1',
+        sourceRoomName: 'Room One',
+        targetRoomCode: 'R2',
+        targetRoomName: 'Room Two',
+        expectedCheckinAt: start,
+        expectedCheckoutAt: end,
+      },
+      {
+        kind: 'CANCEL',
+        bookingId: 12,
+        recipient: 'alice@example.com',
+        sourceRoomCode: 'R1',
+        sourceRoomName: 'Room One',
+        reason: 'Electrical work',
+        expectedCheckinAt: start,
+        expectedCheckoutAt: end,
+      },
+      {
+        kind: 'CANCEL',
+        bookingId: 13,
+        recipient: null,
+        sourceRoomCode: 'R1',
+        sourceRoomName: 'Room One',
+        reason: 'Walk-in phone only',
+        expectedCheckinAt: start,
+        expectedCheckoutAt: end,
+      },
+      {
+        kind: 'CANCEL',
+        bookingId: 14,
+        recipient: 'fail@example.com',
+        sourceRoomCode: 'R1',
+        sourceRoomName: 'Room One',
+        reason: 'Plumbing',
+        expectedCheckinAt: start,
+        expectedCheckoutAt: end,
+      },
+    ],
+    async (mail) => {
+      if (mail.to === 'fail@example.com') throw new TypeError('SMTP offline');
+      sent.push(mail);
+    },
+    (failure) => failures.push(failure),
+  );
+
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]?.to, 'Alice@Example.com');
+  assert.match(sent[0]?.text ?? '', /R1.*R2/);
+  assert.match(sent[0]?.text ?? '', /Electrical work/);
+
+  assert.deepEqual(failures, [
+    {
+      roomId: 4,
+      bookingIds: [14],
+      recipient: 'fail@example.com',
+      resolution: 'CANCEL',
+      errorClass: 'TypeError',
+    },
+  ]);
+});
+
+test('OpenAPI documents all study-room endpoints with staff cookie security and parameters', async (context) => {
+  const base = await serve(createApp(), context);
+  const docsResponse = await fetch(`${base}/api-docs.json`);
+  assert.equal(docsResponse.status, 200);
+  const document = await docsResponse.json();
+
+  assert.ok(document.paths['/api/v1/rooms']?.get);
+  assert.ok(document.paths['/api/v1/rooms']?.post);
+  openApiStaffOnlyOperations(document, '/api/v1/rooms/{id}');
+  assert.ok(document.paths['/api/v1/rooms/{id}/maintenance-impact']?.get);
+  assert.ok(document.paths['/api/v1/rooms/{id}/enter-maintenance']?.post);
+  assert.ok(document.paths['/api/v1/rooms/{id}/exit-maintenance']?.post);
+
+  const listParams = openApiParameters(document.paths['/api/v1/rooms'].get);
+  assert.ok(listParams.search);
+  assert.ok(listParams.status);
+  assert.ok(listParams.sort);
+
+  const enterDescription: string =
+    document.paths['/api/v1/rooms/{id}/enter-maintenance'].post.description;
+  assert.match(enterDescription, /after commit/i);
+  assert.match(enterDescription, /204/);
+
+  const uiResponse = await fetch(`${base}/api-docs/`);
+  assert.equal(uiResponse.status, 200);
+});

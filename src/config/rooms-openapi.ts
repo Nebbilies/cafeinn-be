@@ -1,0 +1,280 @@
+import { z } from 'zod';
+import {
+  paginatedResponse,
+  paginationParameters,
+} from '../common/pagination.ts';
+import {
+  MAX_DURATION_MINUTES,
+  MAX_HOURLY_RATE,
+  MAX_ROOM_CAPACITY,
+  MAX_ROOM_ID,
+  MIN_DURATION_MINUTES,
+  MIN_HOURLY_RATE,
+  MIN_ROOM_CAPACITY,
+  ROOM_STATUSES,
+  ROOMS_MANAGE_PERMISSION,
+} from '../modules/rooms/rooms.constants.ts';
+import {
+  createStudyRoom,
+  enterMaintenanceBody,
+  maintenanceWindowParameters,
+  patchStudyRoom,
+  roomListParameters,
+} from '../modules/rooms/rooms.schema.ts';
+
+const roomOutput = z.object({
+  id: z.int(),
+  code: z.string(),
+  name: z.string(),
+  capacity: z.int().min(MIN_ROOM_CAPACITY).max(MAX_ROOM_CAPACITY),
+  hourlyRate: z.int().min(MIN_HOURLY_RATE).max(MAX_HOURLY_RATE),
+  minimumDurationMinutes: z
+    .int()
+    .min(MIN_DURATION_MINUTES)
+    .max(MAX_DURATION_MINUTES),
+  status: z.enum(ROOM_STATUSES),
+  createdAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+});
+
+const maintenanceImpactOutput = z.object({
+  room: z.object({
+    id: z.int(),
+    code: z.string(),
+    name: z.string(),
+    status: z.enum(ROOM_STATUSES),
+  }),
+  windowStart: z.iso.datetime(),
+  windowEnd: z.iso.datetime(),
+  bookings: z.array(
+    z.object({
+      id: z.int(),
+      contactName: z.string(),
+      guestCount: z.int().min(1).max(MAX_ROOM_CAPACITY),
+      expectedCheckinAt: z.iso.datetime(),
+      expectedCheckoutAt: z.iso.datetime(),
+    }),
+  ),
+  rentals: z.array(
+    z.object({
+      id: z.int(),
+      contactName: z.string(),
+      guestCount: z.int().min(1).max(MAX_ROOM_CAPACITY),
+      checkedInAt: z.iso.datetime(),
+      expectedCheckoutAt: z.iso.datetime(),
+    }),
+  ),
+});
+
+const error = z.object({
+  error: z.object({ code: z.string(), message: z.string() }),
+});
+
+const roomListQueryDescriptions = {
+  page: 'One-based page number.',
+  pageSize: 'Number of study rooms per page.',
+  search: 'Partial study-room code or name.',
+  status: 'Filter by room status (ACTIVE or MAINTENANCE).',
+  sort: 'Sort by ID, code, name, or hourly rate. Equal values are ordered by ascending room ID.',
+};
+
+const maintenanceWindowDescriptions = {
+  windowStart: 'Inclusive maintenance window start timestamp (ISO 8601).',
+  windowEnd: 'Inclusive maintenance window end timestamp (ISO 8601).',
+};
+
+function content(schema: z.ZodType, io: 'input' | 'output' = 'output') {
+  return {
+    'application/json': {
+      schema: z.toJSONSchema(schema, { target: 'openapi-3.0', io }),
+    },
+  };
+}
+
+function queryParameters(
+  fields: Record<string, z.ZodType>,
+  descriptions: Record<string, string>,
+  requiredNames: readonly string[] = [],
+) {
+  return Object.entries(fields).map(([name, schema]) => ({
+    in: 'query',
+    name,
+    required: requiredNames.includes(name),
+    description: descriptions[name],
+    schema: z.toJSONSchema(schema, { target: 'openapi-3.0', io: 'input' }),
+  }));
+}
+
+const roomIdParameter = {
+  in: 'path',
+  name: 'id',
+  required: true,
+  description: 'Study room ID.',
+  schema: { type: 'integer', minimum: 1, maximum: MAX_ROOM_ID },
+};
+
+const roomErrorDescriptions: Record<number, string> = {
+  400: 'Invalid input, query parameters, or identifier.',
+  401: 'Authentication session required or expired.',
+  403: `Origin rejected or missing ${ROOMS_MANAGE_PERMISSION} permission.`,
+  404: 'Study room not found.',
+  409: 'Duplicate room code, active rental, future booking, outstanding charge, or invalid maintenance state.',
+  422: 'Target study room is unavailable or in maintenance.',
+};
+
+function errorResponses(
+  codes: readonly number[],
+  descriptions: Record<number, string> = roomErrorDescriptions,
+) {
+  return Object.fromEntries(
+    codes.map((code) => [
+      String(code),
+      {
+        description: descriptions[code] ?? 'Request error.',
+        content: content(error),
+      },
+    ]),
+  );
+}
+
+export const roomPaths = {
+  '/api/v1/rooms': {
+    get: {
+      tags: ['Rooms'],
+      summary: 'List study rooms',
+      description:
+        'Returns paginated live study rooms with optional code-or-name search, status filter, and allowlisted sorting. Accessible to any authenticated staff member.',
+      security: [{ staffCookie: [] }],
+      parameters: queryParameters(
+        { ...paginationParameters, ...roomListParameters },
+        roomListQueryDescriptions,
+      ),
+      responses: {
+        '200': {
+          description: 'Paginated study-room directory.',
+          content: content(paginatedResponse(roomOutput)),
+        },
+        ...errorResponses([400, 401]),
+      },
+    },
+    post: {
+      tags: ['Rooms'],
+      summary: 'Create study room',
+      description: `Creates a study room with a unique code across live and soft-deleted rooms. Requires ${ROOMS_MANAGE_PERMISSION}.`,
+      security: [{ staffCookie: [] }],
+      requestBody: {
+        required: true,
+        content: content(createStudyRoom, 'input'),
+      },
+      responses: {
+        '201': {
+          description: 'Created study room.',
+          content: content(roomOutput),
+        },
+        ...errorResponses([400, 401, 403, 409]),
+      },
+    },
+  },
+  '/api/v1/rooms/{id}': {
+    get: {
+      tags: ['Rooms'],
+      summary: 'Get study room detail',
+      description:
+        'Returns one live study room with its current rate, minimum duration, and status. Accessible to any authenticated staff member.',
+      security: [{ staffCookie: [] }],
+      parameters: [roomIdParameter],
+      responses: {
+        '200': {
+          description: 'Study room detail.',
+          content: content(roomOutput),
+        },
+        ...errorResponses([400, 401, 404]),
+      },
+    },
+    patch: {
+      tags: ['Rooms'],
+      summary: 'Update study room',
+      description: `Updates code, name, capacity, hourly rate, or minimum duration. Status changes require the maintenance endpoints. Never rewrites rental snapshots. Requires ${ROOMS_MANAGE_PERMISSION}.`,
+      security: [{ staffCookie: [] }],
+      parameters: [roomIdParameter],
+      requestBody: {
+        required: true,
+        content: content(patchStudyRoom.meta({ minProperties: 1 }), 'input'),
+      },
+      responses: {
+        '200': {
+          description: 'Updated study room.',
+          content: content(roomOutput),
+        },
+        ...errorResponses([400, 401, 403, 404, 409]),
+      },
+    },
+    delete: {
+      tags: ['Rooms'],
+      summary: 'Soft-delete study room',
+      description: `Soft-deletes a study room and sets its status to MAINTENANCE while reserving its code and preserving history. Refused while future bookings, active rentals, or outstanding rental charges exist. Requires ${ROOMS_MANAGE_PERMISSION}.`,
+      security: [{ staffCookie: [] }],
+      parameters: [roomIdParameter],
+      responses: {
+        '204': { description: 'Study room soft-deleted.' },
+        ...errorResponses([400, 401, 403, 404, 409]),
+      },
+    },
+  },
+  '/api/v1/rooms/{id}/maintenance-impact': {
+    get: {
+      tags: ['Rooms'],
+      summary: 'Preview room maintenance impact',
+      description: `Lists every HELD booking and active rental overlapping the inclusive maintenance window without mutating data. Requires ${ROOMS_MANAGE_PERMISSION}.`,
+      security: [{ staffCookie: [] }],
+      parameters: [
+        roomIdParameter,
+        ...queryParameters(
+          maintenanceWindowParameters,
+          maintenanceWindowDescriptions,
+          ['windowStart', 'windowEnd'],
+        ),
+      ],
+      responses: {
+        '200': {
+          description: 'Affected bookings and active rentals.',
+          content: content(maintenanceImpactOutput),
+        },
+        ...errorResponses([400, 401, 403, 404]),
+      },
+    },
+  },
+  '/api/v1/rooms/{id}/enter-maintenance': {
+    post: {
+      tags: ['Rooms'],
+      summary: 'Enter study room maintenance',
+      description: `Commits a maintenance window with exactly one TRANSFER or CANCEL resolution per overlapping HELD booking in one transaction, and refuses while an active rental overlaps. Customer notification emails are sent after commit; a delivery failure is logged and does not change the 204 response or roll back committed state. Requires ${ROOMS_MANAGE_PERMISSION}.`,
+      security: [{ staffCookie: [] }],
+      parameters: [roomIdParameter],
+      requestBody: {
+        required: true,
+        content: content(enterMaintenanceBody, 'input'),
+      },
+      responses: {
+        '204': {
+          description:
+            'Room moved to MAINTENANCE and affected bookings resolved.',
+        },
+        ...errorResponses([400, 401, 403, 404, 409, 422]),
+      },
+    },
+  },
+  '/api/v1/rooms/{id}/exit-maintenance': {
+    post: {
+      tags: ['Rooms'],
+      summary: 'Exit study room maintenance',
+      description: `Returns a study room from MAINTENANCE to ACTIVE without altering bookings or rentals. Requires ${ROOMS_MANAGE_PERMISSION}.`,
+      security: [{ staffCookie: [] }],
+      parameters: [roomIdParameter],
+      responses: {
+        '204': { description: 'Room returned to ACTIVE.' },
+        ...errorResponses([400, 401, 403, 404, 409]),
+      },
+    },
+  },
+};

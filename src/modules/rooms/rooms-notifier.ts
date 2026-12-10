@@ -1,0 +1,106 @@
+import { sendMail } from '../notifications/mail.service.ts';
+
+export type MailSender = typeof sendMail;
+
+export type MaintenanceNotificationItem =
+  | {
+      kind: 'TRANSFER';
+      bookingId: number;
+      recipient: string | null;
+      sourceRoomCode: string;
+      sourceRoomName: string;
+      targetRoomCode: string;
+      targetRoomName: string;
+      expectedCheckinAt: Date;
+      expectedCheckoutAt: Date;
+    }
+  | {
+      kind: 'CANCEL';
+      bookingId: number;
+      recipient: string | null;
+      sourceRoomCode: string;
+      sourceRoomName: string;
+      reason: string;
+      expectedCheckinAt: Date;
+      expectedCheckoutAt: Date;
+    };
+
+export type MaintenanceNotificationFailure = {
+  roomId: number;
+  bookingIds: number[];
+  recipient: string;
+  resolution: 'TRANSFER' | 'CANCEL' | 'MIXED';
+  errorClass: string;
+};
+
+function formatInterval(start: Date, end: Date): string {
+  return `${start.toISOString()} to ${end.toISOString()}`;
+}
+
+function summarizeResolution(
+  items: readonly MaintenanceNotificationItem[],
+): 'TRANSFER' | 'CANCEL' | 'MIXED' {
+  const kinds = new Set(items.map((item) => item.kind));
+  if (kinds.size > 1) return 'MIXED';
+  return items[0]?.kind ?? 'CANCEL';
+}
+
+function buildMessage(
+  items: readonly MaintenanceNotificationItem[],
+): { subject: string; text: string } {
+  const resolution = summarizeResolution(items);
+  const subject =
+    resolution === 'TRANSFER'
+      ? 'Study room booking transferred due to maintenance'
+      : resolution === 'CANCEL'
+        ? 'Study room booking cancelled due to maintenance'
+        : 'Study room booking updates due to maintenance';
+
+  const lines = items.map((item) => {
+    const interval = formatInterval(
+      item.expectedCheckinAt,
+      item.expectedCheckoutAt,
+    );
+    if (item.kind === 'TRANSFER') {
+      return `Booking #${item.bookingId} (${interval}): moved from ${item.sourceRoomCode} (${item.sourceRoomName}) to ${item.targetRoomCode} (${item.targetRoomName}).`;
+    }
+    return `Booking #${item.bookingId} (${interval}): cancelled for ${item.sourceRoomCode} (${item.sourceRoomName}). Reason: ${item.reason}`;
+  });
+
+  return { subject, text: lines.join('\n') };
+}
+
+/** Sends one post-commit email per distinct non-empty recipient; failures are logged and never thrown. */
+export async function notifyMaintenanceCustomers(
+  roomId: number,
+  items: readonly MaintenanceNotificationItem[],
+  sender: MailSender = sendMail,
+  logFailure: (failure: MaintenanceNotificationFailure) => void = (failure) => {
+    console.error(JSON.stringify({ event: 'maintenance_notification_failed', ...failure }));
+  },
+): Promise<void> {
+  const grouped = new Map<string, { recipient: string; items: MaintenanceNotificationItem[] }>();
+  for (const item of items) {
+    const trimmed = item.recipient?.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    const existing = grouped.get(key);
+    if (existing) existing.items.push(item);
+    else grouped.set(key, { recipient: trimmed, items: [item] });
+  }
+
+  for (const { recipient, items: recipientItems } of grouped.values()) {
+    const message = buildMessage(recipientItems);
+    try {
+      await sender({ to: recipient, subject: message.subject, text: message.text });
+    } catch (error) {
+      logFailure({
+        roomId,
+        bookingIds: recipientItems.map((entry) => entry.bookingId),
+        recipient,
+        resolution: summarizeResolution(recipientItems),
+        errorClass: error instanceof Error ? error.name : 'UnknownError',
+      });
+    }
+  }
+}

@@ -1,0 +1,122 @@
+import { ApiError } from '../../common/api-error.ts';
+import { audit } from '../../common/audit/audit.ts';
+import type { Transaction } from '../../database/transaction.ts';
+import { ROOM_BOOKING_ENTITY_TYPE } from './bookings.constants.ts';
+import {
+  cancelRoomBookingRecord,
+  findRoomBookingForMaintenance,
+  listOverlappingHeldBookingRows,
+  lockRoomBookings,
+  type MaintenanceBookingRow,
+  updateRoomBookingRoomRecord,
+} from './bookings.repository.ts';
+import { maintenanceCancellationReason } from './bookings.schema.ts';
+
+export type HeldBookingMaintenanceSummary = {
+  id: number;
+  roomId: number;
+  contactName: string;
+  email: string | null;
+  guestCount: number;
+  expectedCheckinAt: Date;
+  expectedCheckoutAt: Date;
+};
+
+function toMaintenanceSummary(
+  row: MaintenanceBookingRow,
+): HeldBookingMaintenanceSummary {
+  return {
+    id: row.id,
+    roomId: row.roomId,
+    contactName: row.contactName,
+    email: row.email,
+    guestCount: row.guestCount,
+    expectedCheckinAt: row.expectedCheckinAt,
+    expectedCheckoutAt: row.expectedCheckoutAt,
+  };
+}
+
+/** Lists HELD bookings for a room overlapping the inclusive window `windowStart..windowEnd`. */
+export async function listOverlappingHeldBookings(
+  tx: Transaction,
+  roomId: number,
+  windowStart: Date,
+  windowEnd: Date,
+): Promise<HeldBookingMaintenanceSummary[]> {
+  const rows = await listOverlappingHeldBookingRows(
+    tx,
+    roomId,
+    windowStart,
+    windowEnd,
+  );
+  return rows.map(toMaintenanceSummary);
+}
+
+/** Locks the requested room bookings in ascending, deduplicated ID order inside the caller transaction. */
+export function lockBookings(
+  tx: Transaction,
+  ids: readonly number[],
+): Promise<void> {
+  return lockRoomBookings(tx, ids);
+}
+
+/** Transfers a HELD booking to another room during maintenance and writes a RECORD_UPDATED audit. */
+export async function transferHeldBookingForMaintenance(
+  tx: Transaction,
+  input: {
+    bookingId: number;
+    targetRoomId: number;
+    actorId: number;
+  },
+): Promise<HeldBookingMaintenanceSummary> {
+  const booking = await findRoomBookingForMaintenance(tx, input.bookingId);
+  if (!booking || booking.status !== 'HELD') {
+    throw new ApiError(409, 'BOOKING_NOT_RESOLVABLE');
+  }
+  const previousRoomId = booking.roomId;
+  const updated = await updateRoomBookingRoomRecord(
+    tx,
+    booking.id,
+    input.targetRoomId,
+  );
+  await audit(tx, {
+    employeeId: input.actorId,
+    action: 'RECORD_UPDATED',
+    entityType: ROOM_BOOKING_ENTITY_TYPE,
+    entityKey: { id: booking.id },
+    details: {
+      before: { roomId: previousRoomId },
+      after: { roomId: input.targetRoomId },
+    },
+  });
+  return toMaintenanceSummary(updated);
+}
+
+/** Cancels a HELD booking during maintenance with a mandatory trimmed reason and writes BOOKING_CANCELLED. */
+export async function cancelHeldBookingForMaintenance(
+  tx: Transaction,
+  input: {
+    bookingId: number;
+    reason: string;
+    actorId: number;
+  },
+): Promise<HeldBookingMaintenanceSummary> {
+  const reason = maintenanceCancellationReason.parse(input.reason);
+  const booking = await findRoomBookingForMaintenance(tx, input.bookingId);
+  if (!booking || booking.status !== 'HELD') {
+    throw new ApiError(409, 'BOOKING_NOT_RESOLVABLE');
+  }
+  const updated = await cancelRoomBookingRecord(tx, booking.id);
+  await audit(tx, {
+    employeeId: input.actorId,
+    action: 'BOOKING_CANCELLED',
+    entityType: ROOM_BOOKING_ENTITY_TYPE,
+    entityKey: { id: booking.id },
+    details: {
+      before: { status: 'HELD' },
+      after: { status: 'CANCELLED' },
+      reason,
+    },
+  });
+  return toMaintenanceSummary(updated);
+}
