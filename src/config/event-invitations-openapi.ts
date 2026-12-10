@@ -150,6 +150,7 @@ export const eventInvitationPaths = {
     post: operation("Withdraw an unanswered invitation", {
       operationId: "withdrawProgramInvitation",
       invitation: true,
+      description: "An expired or answered invitation returns 409 INVITATION_NOT_PENDING. A repeated withdrawal returns the existing SUPERSEDED invitation.",
       input: withdrawInvitation,
       errors: [409],
     }),
@@ -170,7 +171,7 @@ export const eventInvitationPaths = {
       operationId: "previewArtistInvitationResponse",
       summary: "Preview an artist's selected response",
       description:
-        "Displays a confirmation form for a pending invitation or the first recorded decision. This operation is read-only.",
+        "Displays the invitation terms and a confirmation form for a pending invitation, or the first recorded decision. This operation is read-only.",
       parameters: [
         ...responseParams,
         {

@@ -9,7 +9,7 @@ import mariadb from "mariadb";
 import { createDatabaseOptions } from "../src/database/connection-options.ts";
 import { programTestDatabaseUrl } from "./support/program-test-database.ts";
 import { withRollbackTrigger } from "./support/rollback-trigger.ts";
-import { appendDeliveryJournal, commitResponse, deliveryHistory, invitationPage, parseDeliveryAttempts } from "../src/modules/event-invitations/event-invitations.repository.ts";
+import { appendDeliveryJournal, deliveryHistory, invitationPage, parseDeliveryAttempts, updateUnexpiredPendingInvitation } from "../src/modules/event-invitations/event-invitations.repository.ts";
 import { listInvitations, type DeliveryJournalEntry } from "../src/modules/event-invitations/event-invitations.schema.ts";
 import { createTokenSeed } from "../src/modules/event-invitations/utils/invitation-links.ts";
 import { invitationDeliveryState } from "../src/modules/event-invitations/utils/invitation-state.ts";
@@ -901,9 +901,10 @@ test("program contracts, transactions and concurrent writes on isolated MySQL", 
     await db.$transaction(async (tx) => {
       await tx.$executeRaw`UPDATE artist_invitations SET response_deadline = CURRENT_TIMESTAMP(3) WHERE id = ${expired.id}`;
       await tx.$executeRaw`UPDATE artist_invitations SET response_deadline = CURRENT_TIMESTAMP(3) + INTERVAL 1 HOUR WHERE id = ${pending.id}`;
-      assert.equal(await commitResponse(tx, expired.id, "ACCEPTED"), 0);
-      assert.equal(await commitResponse(tx, pending.id, "DECLINED"), 1);
-      assert.equal(await commitResponse(tx, pending.id, "ACCEPTED"), 0);
+      assert.equal(await updateUnexpiredPendingInvitation(tx, expired.id, "SUPERSEDED"), 0);
+      assert.equal(await updateUnexpiredPendingInvitation(tx, expired.id, "ACCEPTED"), 0);
+      assert.equal(await updateUnexpiredPendingInvitation(tx, pending.id, "DECLINED"), 1);
+      assert.equal(await updateUnexpiredPendingInvitation(tx, pending.id, "ACCEPTED"), 0);
     });
   });
 

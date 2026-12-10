@@ -67,6 +67,7 @@ export const invitationDtoSchema = z
   .object({
     id: z.number().int().positive(),
     programId: z.number().int().positive(),
+    title: z.string().min(1).describe("Invitation title generated from the program name."),
     artistId: z.number().int().positive(),
     artistName: z.string(),
     startsAt: z.iso.datetime(),
@@ -80,6 +81,7 @@ export const invitationDtoSchema = z
       "The latest invitation could not be read after email processing. Status and response time come from the earlier snapshot. Reload the invitation for the current values.",
     ),
     createdAt: z.iso.datetime(),
+    updatedAt: z.iso.datetime().describe("Last update of the invitation record, independent of mail delivery attempts."),
     delivery: z.object({
       status: deliveryStatus.describe(
         "SENT means the SMTP relay accepted at least one attempt. UNKNOWN means a previous attempt may have been accepted and resending requires confirmation.",

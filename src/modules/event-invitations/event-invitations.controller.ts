@@ -72,11 +72,10 @@ export async function previewResponse(req: Request, res: Response) {
   const id = invitationId.parse(req.params.invitationId);
   const action = choice.parse(req.params.choice);
   const token = responseBearer.parse(req.query.token);
-  const recorded = await service.previewResponse(id, action, token);
-  const html =
-    recorded === null
-      ? confirmationHtml(id, action, token)
-      : responseHtml(recorded);
+  const preview = await service.previewResponse(id, action, token);
+  const html = preview.kind === "confirmation"
+    ? confirmationHtml(id, action, token, preview.context)
+    : responseHtml(preview.message);
   res.status(200).type("html").send(html);
 }
 

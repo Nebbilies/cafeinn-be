@@ -67,6 +67,8 @@ test('delivery retries reuse frozen context and links, recording failure without
   assert.match(sent[0]?.html??'',/Decline invitation/);
   assert.match(sent[0]?.html??'',/Songs &lt;and&gt; stories/);
   assert.match(sent[0]?.text ?? '', /Performance fee: 0 VND/);
+  assert.match(sent[0]?.text ?? '', /Performance: .*19:00.*20:00/);
+  assert.match(sent[0]?.text ?? '', /Respond by: .*18:00/);
   assert.match(sent[0]?.html ?? '', /<dt>Performance fee<\/dt><dd>0 VND<\/dd>/);
   const acceptLink=/ACCEPT: (https:\/\/\S+)/.exec(sent[0]?.text??'')?.[1];
   const declineLink=/DECLINE: (https:\/\/\S+)/.exec(sent[0]?.text??'')?.[1];
@@ -339,7 +341,7 @@ test('listing uses the same post-authorization time for its expiry filter and DT
   useInvitationClock(context, beforeDeadline.toISOString());
   const row = {
     totalItems: 1n, id: 42, programId: 2, artistId: 7, startsAt: deadline, endsAt: deadline,
-    content: 'Set', fee: 0, responseDeadline: deadline, status: 'PENDING', createdAt: deadline,
+    content: 'Set', fee: 0, responseDeadline: deadline, status: 'PENDING', createdAt: beforeDeadline, updatedAt: deadline,
   };
   const { controls } = mockInvitationDatabase(context, 'PENDING', deadline.toISOString(), true, [row]);
   context.after(disconnectDatabase);
@@ -348,6 +350,8 @@ test('listing uses the same post-authorization time for its expiry filter and DT
 
   const result = await listInvitationService(staffToken, 2, listInvitations.parse({ status: 'EXPIRED' }));
   assert.equal(result.items[0]?.status, 'EXPIRED');
+  assert.equal(result.items[0]?.title, 'Artist invitation: Acoustic night');
+  assert.equal(result.items[0]?.updatedAt, deadline.toISOString());
   assert.equal(result.pagination.totalItems, 1);
 
   context.mock.timers.setTime(beforeDeadline.getTime());
@@ -386,6 +390,8 @@ test('actual invitation service preserves PENDING after SMTP failure and retries
   assert.equal(created.status,'PENDING');
   assert.equal(created.delivery.status,'FAILED');
   assert.equal(created.delivery.attempts,1);
+  assert.equal(created.title, messages[0]?.subject);
+  assert.equal(created.updatedAt, (state.invitation?.updatedAt as Date).toISOString());
   assert.ok(!JSON.stringify(state.audit.map((entry)=>entry.details)).includes('token='));
   const retried=await retryInvitationService(staffToken,2,42,{ mailer });
   assert.equal(retried.status,'PENDING');
@@ -699,6 +705,28 @@ test('withdrawal rolls back its status change and audit if the response cannot b
   assert.equal(withdrawn.status, 'SUPERSEDED');
   assert.equal(transaction.mock.callCount(), 2);
   assert.equal(state.audit.length, 1);
+  const repeated = await withdrawInvitationService(staffToken, 2, 42, 'Lineup changed');
+  assert.equal(repeated.status, 'SUPERSEDED');
+  assert.equal(state.audit.length, 1);
+});
+
+test('withdrawal at the database deadline leaves the invitation expired and writes no audit', async (context) => {
+  const deadline = '2030-01-01T11:00:00.000Z';
+  useInvitationClock(context, '2030-01-01T10:59:59.900Z');
+  const { state, controls } = mockInvitationDatabase(context, 'PENDING', deadline, true);
+  context.after(disconnectDatabase);
+  controls.databaseResponseNow = new Date(deadline);
+  const base = await serve(createApp(), context);
+
+  const response = await fetch(`${base}/api/v1/programs/2/invitations/42/withdraw`, {
+    method: 'POST',
+    headers: { cookie: `cafeinn_session=${staffToken}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ reason: 'Lineup changed' }),
+  });
+  assert.equal(response.status, 409);
+  assert.equal((await response.json()).error.code, 'INVITATION_NOT_PENDING');
+  assert.equal(state.invitation?.status, 'PENDING');
+  assert.equal(state.audit.length, 0);
 });
 
 test('SMTP outcome is recorded when the preflight commit fails after submission starts', async (context) => {
@@ -809,6 +837,11 @@ test('email link previews stay read-only and only a confirmed POST records the f
     assert.ok(html.includes(`<form method="post" action="/invitation-response/42/${choice}">`));
     assert.ok(html.includes(`name="token" value="${token}"`));
     assert.match(html, /Confirm your selected response/);
+    assert.match(html, /Artist invitation: Acoustic night/);
+    assert.match(html, /Acoustic set/);
+    assert.match(html, /19:30.*20:30/);
+    assert.match(html, /Performance fee<\/dt><dd>0 VND/);
+    assert.match(html, /Respond by<\/dt><dd>.*18:00/);
     assert.equal(state.invitation?.status, 'PENDING');
     assert.equal(state.audit.length, 0);
   }
@@ -906,6 +939,12 @@ test('Swagger lists every invitation endpoint with declared path parameters and 
   assert.ok(pathNames.includes('/api/v1/programs/{programId}/invitations'));
   const response = paths['/invitation-response/{invitationId}/{choice}'];
   const retry = paths['/api/v1/programs/{programId}/invitations/{invitationId}/retry-email'].post;
+  const created = paths['/api/v1/programs/{programId}/invitations'].post.responses[201] as {
+    content: { 'application/json': { schema: { required: string[] } } };
+  };
+  const requiredFields = created.content['application/json'].schema.required;
+  assert.ok(requiredFields.includes('title'));
+  assert.ok(requiredFields.includes('updatedAt'));
   assert.ok(retry.responses[503]);
   assert.match(retry.description, /SUPERSEDED/);
   assert.match(response.get.description, /read-only/);

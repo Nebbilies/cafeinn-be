@@ -32,7 +32,7 @@ import {
   invitationLinks,
   validResponseToken,
 } from "./utils/invitation-links.ts";
-import { invitationEmail } from "./utils/invitation-messages.ts";
+import { invitationEmail, invitationTitle } from "./utils/invitation-messages.ts";
 import {
   confirmedMailFailure,
   deliveryMayBeClaimed,
@@ -79,6 +79,7 @@ function responseTime(details: unknown, createdAt?: Date) {
 type InvitationApiRow = {
   id: number;
   programId: number;
+  programName: string;
   artistId: number;
   artist?: { stageName: string };
   artistName?: string | null;
@@ -89,7 +90,24 @@ type InvitationApiRow = {
   responseDeadline: Date;
   status: InvitationStatus;
   createdAt: Date;
+  updatedAt: Date;
 };
+
+function invitationContext(
+  row: Pick<InvitationApiRow, "startsAt" | "endsAt" | "content" | "fee" | "responseDeadline">,
+  artist: string,
+  program: string,
+): DeliveryJournalEntry["context"] {
+  return {
+    artist,
+    program,
+    startsAt: row.startsAt.toISOString(),
+    endsAt: row.endsAt.toISOString(),
+    content: row.content,
+    fee: row.fee,
+    deadline: row.responseDeadline.toISOString(),
+  };
+}
 
 function deliveryDto(history: ReadonlyMap<number, DeliveryAttempt>, now = new Date()) {
   const { latest, status } = invitationDeliveryState(history, now);
@@ -113,6 +131,7 @@ function dto(
   return {
     id: row.id,
     programId: row.programId,
+    title: invitationTitle(row.programName),
     artistId: row.artistId,
     artistName: row.artist?.stageName ?? row.artistName ?? "",
     startsAt: row.startsAt.toISOString(),
@@ -125,6 +144,7 @@ function dto(
       ? responseTime(response.details, response.createdAt)
       : null,
     createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
     delivery: deliveryDto(history, now),
   };
 }
@@ -160,8 +180,8 @@ export async function list(
 ) {
   return transaction(async (tx) => {
     await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
-    const exists = await repository.programExists(tx, program);
-    if (!exists)
+    const programSummary = await repository.findProgramSummary(tx, program);
+    if (!programSummary)
       throw api(404, "PROGRAM_NOT_FOUND", "The program was not found.");
     const now = new Date();
     const { rows, totalItems } = await repository.invitationPage(
@@ -178,6 +198,7 @@ export async function list(
               {
                 id: row.id,
                 programId: row.programId!,
+                programName: programSummary.name,
                 artistId: row.artistId!,
                 startsAt: row.startsAt!,
                 endsAt: row.endsAt!,
@@ -186,6 +207,7 @@ export async function list(
                 responseDeadline: row.responseDeadline!,
                 status: row.status as InvitationStatus,
                 createdAt: row.createdAt!,
+                updatedAt: row.updatedAt!,
                 artistName: row.artistName,
               },
               repository.parseDeliveryAttempts(row.delivery),
@@ -206,7 +228,11 @@ async function readInvitation(tx: Transaction, program: number, id: number) {
   const found = await repository.invitationDetail(tx, program, id);
   if (!found)
     throw api(404, "INVITATION_NOT_FOUND", "The invitation was not found in this program.");
-  return dto(found.row, found.delivery, found.response);
+  return dto(
+    { ...found.row, programName: found.row.program.name },
+    found.delivery,
+    found.response,
+  );
 }
 
 export async function detail(token: string, program: number, id: number) {
@@ -277,22 +303,13 @@ export async function create(
       acceptToken: acceptSeed,
       declineToken: declineSeed,
     });
-    const context = {
-      artist: artist.stageName,
-      program: program.name,
-      startsAt: startsAt.toISOString(),
-      endsAt: endsAt.toISOString(),
-      content: input.content,
-      fee: input.fee,
-      deadline: deadline.toISOString(),
-    };
     const journal: DeliveryJournalEntry = {
       schema: INVITATION_DELIVERY_SCHEMA,
       state: "PENDING",
       attempt: 0,
       recipient: artist.email,
-      subject: `Artist invitation: ${program.name}`,
-      context,
+      subject: invitationTitle(program.name),
+      context: invitationContext(invitation, artist.stageName, program.name),
       changedAt: createdAt.toISOString(),
     };
     await repository.appendDeliveryJournal(
@@ -309,7 +326,10 @@ export async function create(
       details: { status: "PENDING", programId, artistId: artist.id },
     });
     return {
-      invitation: dto({ ...invitation, artistName: artist.stageName }, new Map([[0, journal]])),
+      invitation: dto(
+        { ...invitation, artistName: artist.stageName, programName: program.name },
+        new Map([[0, journal]]),
+      ),
       actorId: actor.id,
     };
   });
@@ -533,7 +553,7 @@ export async function withdraw(
 ) {
   return transaction(async (tx) => {
     const actor = await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
-    const current = await repository.programExists(tx, program);
+    const current = await repository.findProgramSummary(tx, program);
     if (!current)
       throw api(404, "PROGRAM_NOT_FOUND", "The program was not found.");
     await lockProgramContext(tx, program);
@@ -553,21 +573,23 @@ export async function withdraw(
         "INVITATION_NOT_FOUND",
         "The invitation was not found in this program.",
       );
-    if (found.status === "PENDING") {
-      const now = new Date();
-      await repository.withdrawPending(tx, id);
-      await audit(tx, {
-        employeeId: actor.id,
-        action: "RECORD_UPDATED",
-        entityType: INVITATION_ENTITY,
-        entityKey: { id },
-        details: {
-          action: "withdrawn",
-          reason,
-          withdrawnAt: now.toISOString(),
-        },
-      });
-    }
+    if (found.status === "SUPERSEDED") return readInvitation(tx, program, id);
+    const updated = found.status === "PENDING"
+      ? await repository.updateUnexpiredPendingInvitation(tx, id, "SUPERSEDED")
+      : 0;
+    if (updated !== 1)
+      throw api(409, "INVITATION_NOT_PENDING", "Only an unanswered invitation before its deadline can be withdrawn.");
+    await audit(tx, {
+      employeeId: actor.id,
+      action: "RECORD_UPDATED",
+      entityType: INVITATION_ENTITY,
+      entityKey: { id },
+      details: {
+        action: "withdrawn",
+        reason,
+        withdrawnAt: new Date().toISOString(),
+      },
+    });
     return readInvitation(tx, program, id);
   });
 }
@@ -629,10 +651,13 @@ export async function previewResponse(
       token,
     );
     if (invitation.status === "ACCEPTED" || invitation.status === "DECLINED") {
-      return recordedResponseMessage(invitation.status);
+      return { kind: "recorded" as const, message: recordedResponseMessage(invitation.status) };
     }
     requireAvailableResponse(invitation, new Date());
-    return null;
+    return {
+      kind: "confirmation" as const,
+      context: invitationContext(invitation, invitation.artist.stageName, invitation.program.name),
+    };
   });
 }
 
@@ -686,7 +711,7 @@ export async function respond(
         );
     }
     const decision = prior.status;
-    const changed = await repository.commitResponse(tx, id, decision);
+    const changed = await repository.updateUnexpiredPendingInvitation(tx, id, decision);
     if (changed !== 1) {
       const winner = await repository.findInvitation(tx, id);
       if (

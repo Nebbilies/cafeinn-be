@@ -23,19 +23,13 @@ export async function findProgramInvitation(
 export async function findArtist(tx: Transaction, id: number) {
   return tx.artist.findUnique({ where: { id } });
 }
-export async function programExists(tx: Transaction, id: number) {
-  return tx.program.findUnique({ where: { id }, select: { id: true } });
+export async function findProgramSummary(tx: Transaction, id: number) {
+  return tx.program.findUnique({ where: { id }, select: { id: true, name: true } });
 }
-export async function withdrawPending(tx: Transaction, id: number) {
-  return tx.artistInvitation.updateMany({
-    where: { id, status: "PENDING" },
-    data: { status: "SUPERSEDED" },
-  });
-}
-export async function commitResponse(
+export async function updateUnexpiredPendingInvitation(
   tx: Transaction,
   id: number,
-  status: "ACCEPTED" | "DECLINED",
+  status: "ACCEPTED" | "DECLINED" | "SUPERSEDED",
 ) {
   return tx.$executeRaw`
     UPDATE artist_invitations

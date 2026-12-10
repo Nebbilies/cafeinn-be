@@ -13,16 +13,40 @@ function escapeHtml(value: string) {
   return value.replace(/[&<>"']/g, (character) => htmlEntities[character]);
 }
 
+const vietnamTime = new Intl.DateTimeFormat("vi-VN", {
+  timeZone: "Asia/Ho_Chi_Minh",
+  dateStyle: "short",
+  timeStyle: "short",
+});
+
+export function invitationTitle(programName: string) {
+  return `Artist invitation: ${programName}`;
+}
+
+function invitationDetails(input: DeliveryJournalEntry["context"]) {
+  const starts = vietnamTime.format(new Date(input.startsAt));
+  const ends = vietnamTime.format(new Date(input.endsAt));
+  const deadline = vietnamTime.format(new Date(input.deadline));
+  return [
+    ["Program", input.program],
+    ["Performance", `${starts} to ${ends} (Vietnam time)`],
+    ["Content", input.content],
+    ["Performance fee", `${input.fee} VND`],
+    ["Respond by", `${deadline} (Vietnam time)`],
+  ] as const;
+}
+
+function detailsHtml(details: ReturnType<typeof invitationDetails>) {
+  return details
+    .map(([label, value]) => `<dt>${label}</dt><dd>${escapeHtml(value)}</dd>`)
+    .join("");
+}
+
 export function invitationEmail(
   input: DeliveryJournalEntry["context"],
   links: { accept: string; decline: string },
 ) {
-  const details = [
-    ["Performance", `${input.startsAt} to ${input.endsAt}`],
-    ["Content", input.content],
-    ["Performance fee", `${input.fee} VND`],
-    ["Respond by", input.deadline],
-  ];
+  const details = invitationDetails(input);
   const text = [
     `Hello ${input.artist},`,
     "",
@@ -32,24 +56,22 @@ export function invitationEmail(
     `ACCEPT: ${links.accept}`,
     `DECLINE: ${links.decline}`,
   ].join("\n");
-  const terms = details
-    .map(([label, value]) => `<dt>${label}</dt><dd>${escapeHtml(value)}</dd>`)
-    .join("");
   const html = `<!doctype html><html lang="en"><body><main>
-<h1>Artist invitation</h1>
+<h1>${escapeHtml(invitationTitle(input.program))}</h1>
 <p>Hello ${escapeHtml(input.artist)},</p>
 <p>You are invited to ${escapeHtml(input.program)}.</p>
-<dl>${terms}</dl>
+<dl>${detailsHtml(details)}</dl>
 <p><a href="${escapeHtml(links.accept)}" style="display:inline-block;padding:12px 20px;background:#176b43;color:#fff;text-decoration:none;border-radius:4px">Accept invitation</a></p>
 <p><a href="${escapeHtml(links.decline)}" style="display:inline-block;padding:12px 20px;background:#555;color:#fff;text-decoration:none;border-radius:4px">Decline invitation</a></p>
 </main></body></html>`;
   return { text, html };
 }
 
-function invitationPage(body: string) {
+function invitationPage(body: string, title = "Artist invitation") {
+  const heading = escapeHtml(title);
   return `<!doctype html><html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Invitation response</title></head>
-<body><main><h1>Artist invitation</h1>${body}</main></body></html>`;
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${heading}</title></head>
+<body><main><h1>${heading}</h1>${body}</main></body></html>`;
 }
 
 export function responseHtml(message: string) {
@@ -60,12 +82,14 @@ export function confirmationHtml(
   id: number,
   choice: InvitationChoice,
   token: string,
+  input: DeliveryJournalEntry["context"],
 ) {
   const label =
     choice === "accept" ? "Accept invitation" : "Decline invitation";
   return invitationPage(`<p>Confirm your selected response.</p>
+<dl>${detailsHtml(invitationDetails(input))}</dl>
 <form method="post" action="/invitation-response/${id}/${choice}">
 <input type="hidden" name="token" value="${escapeHtml(token)}">
 <button type="submit">${label}</button>
-</form>`);
+</form>`, invitationTitle(input.program));
 }
