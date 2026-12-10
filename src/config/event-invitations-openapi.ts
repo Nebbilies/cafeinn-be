@@ -1,54 +1,193 @@
-import {z} from 'zod';
-import {createInvitation,invitationDtoSchema,invitationId,listInvitations,programId,responseBearer,withdrawInvitation} from '../modules/event-invitations/event-invitations.schema.ts';
+﻿import { z } from "zod";
+import { EVENTS_MANAGE_PERMISSION } from "../common/constants/permissions.constants.ts";
+import { paginationParameters } from "../common/pagination.ts";
+import {
+  choice,
+  createInvitation,
+  invitationDtoSchema,
+  invitationId,
+  invitationListParameters,
+  invitationPageSchema,
+  programId,
+  responseBearer,
+  withdrawInvitation,
+} from "../modules/event-invitations/event-invitations.schema.ts";
 
-const staff=[{staffCookie:[]}];
-const json=(schema:unknown)=>({'application/json':{schema}});
-const input=(schema:z.ZodType)=>z.toJSONSchema(schema,{target:'openapi-3.0',io:'input'});
-const output=(schema:z.ZodType)=>z.toJSONSchema(schema,{target:'openapi-3.0',io:'output'});
-const errorSchema={type:'object',required:['error'],properties:{error:{type:'object',required:['code','message'],properties:{code:{type:'string'},message:{type:'string',minLength:1}}}}};
-const commonErrors={
-  '400':{description:'Invalid input',content:json(errorSchema)},
-  '401':{description:'An active staff session is required',content:json(errorSchema)},
-  '403':{description:'Permission or origin rejected',content:json(errorSchema)},
-  '404':{description:'Program or invitation not found',content:json(errorSchema)},
-  '409':{description:'A conflicting invitation or state prevents the operation',content:json(errorSchema)},
-  '422':{description:'The artist or interval is not eligible',content:json(errorSchema)},
-};
-const programParam={name:'programId',in:'path',required:true,schema:input(programId)};
-const invitationParam={name:'invitationId',in:'path',required:true,schema:input(invitationId)};
-const staffBody=(schema:z.ZodType)=>({required:true,content:json(input(schema))});
-const staffSuccess=(schema:z.ZodType,description:string,status='200')=>({[status]:{description,content:json(output(schema))},...commonErrors});
-const invitationResponse={
-  tags:['Event invitations'],operationId:'respondToArtistInvitation',summary:'Record an artist response from its email link',
-  description:'A valid first GET records the selected response immediately. Repeated visits through either valid link show the first recorded decision. HEAD is explicitly read-only.',
-  parameters:[invitationParam,{name:'choice',in:'path',required:true,schema:{type:'string',enum:['accept','decline']}},{name:'token',in:'query',required:true,schema:input(responseBearer)}],
-  responses:{
-    '200':{description:'Safe HTML confirmation page',content:{'text/html':{schema:{type:'string'}}}},
-    '400':{description:'Malformed link; no invitation change',content:{'text/html':{schema:{type:'string'}}}},
-    '404':{description:'Invalid link; no invitation change',content:{'text/html':{schema:{type:'string'}}}},
-    '409':{description:'The artist has a conflicting confirmed commitment; invitation remains pending',content:{'text/html':{schema:{type:'string'}}}},
-    '410':{description:'Expired, withdrawn, inactive, or cancelled invitation; no response write',content:{'text/html':{schema:{type:'string'}}}},
-    '429':{description:'Link visit rate limit reached',content:{'text/html':{schema:{type:'string'}}}},
-    '500':{description:'Safe generic result; no internal details',content:{'text/html':{schema:{type:'string'}}}},
-  },
+const tags = ["Event invitations"];
+const error = z.object({
+  error: z.object({ code: z.string(), message: z.string().min(1) }),
+});
+const staffErrors = {
+  400: "Invalid input or query parameters.",
+  401: "Staff session required or expired.",
+  403: "Origin rejected or missing event management permission.",
+  404: "Program or invitation not found.",
+  409: "The invitation or program state conflicts with this operation.",
+  422: "The artist, venue area, or performance interval is ineligible.",
+  500: "Unexpected application error.",
+  503: "Invitation link configuration is unavailable.",
 };
 
-export const eventInvitationPaths={
-  '/api/v1/programs/{programId}/invitations':{
-    get:{tags:['Event invitations'],operationId:'listProgramInvitations',summary:'List program invitations',security:staff,parameters:[programParam,...Object.entries(input(listInvitations).properties??{}).map(([name,schema])=>({name,in:'query',required:false,schema}))],responses:staffSuccess(z.object({items:z.array(invitationDtoSchema),pagination:z.object({page:z.number().int().positive(),pageSize:z.number().int().min(1).max(50),totalItems:z.number().int().nonnegative(),totalPages:z.number().int().nonnegative()})}), 'Paginated invitations')},
-    post:{tags:['Event invitations'],operationId:'createProgramInvitation',summary:'Invite an artist',security:staff,parameters:[programParam],requestBody:staffBody(createInvitation),responses:staffSuccess(invitationDtoSchema,'Invitation committed and delivery attempted','201')},
+function schemaFor(schema: z.ZodType, io: "input" | "output") {
+  return z.toJSONSchema(schema, { target: "openapi-3.0", io });
+}
+
+function content(schema: z.ZodType, io: "input" | "output" = "output") {
+  return { "application/json": { schema: schemaFor(schema, io) } };
+}
+
+function pathParameter(name: string, schema: z.ZodType) {
+  return {
+    name,
+    in: "path",
+    required: true,
+    schema: schemaFor(schema, "input"),
+  };
+}
+
+const programParam = pathParameter("programId", programId);
+const invitationParam = pathParameter("invitationId", invitationId);
+const responseParams = [invitationParam, pathParameter("choice", choice)];
+
+function operation(
+  summary: string,
+  options: {
+    operationId: string;
+    invitation?: boolean;
+    query?: Record<string, z.ZodType>;
+    input?: z.ZodType;
+    output?: z.ZodType;
+    status?: number;
+    errors?: (keyof typeof staffErrors)[];
   },
-  '/api/v1/programs/{programId}/invitations/{invitationId}':{
-    get:{tags:['Event invitations'],operationId:'getProgramInvitation',summary:'Get invitation and delivery status',security:staff,parameters:[programParam,invitationParam],responses:staffSuccess(invitationDtoSchema,'Invitation detail')},
+) {
+  const parameters = [programParam];
+  if (options.invitation) parameters.push(invitationParam);
+  for (const [name, schema] of Object.entries(options.query ?? {})) {
+    parameters.push({
+      name,
+      in: "query",
+      required: false,
+      schema: schemaFor(schema, "input"),
+    });
+  }
+  const responses: Record<number, unknown> = {
+    [options.status ?? 200]: {
+      description: summary,
+      content: content(options.output ?? invitationDtoSchema),
+    },
+  };
+  for (const status of [
+    400,
+    401,
+    403,
+    404,
+    500,
+    ...(options.errors ?? []),
+  ] as const) {
+    responses[status] = {
+      description: staffErrors[status],
+      content: content(error),
+    };
+  }
+  return {
+    tags,
+    summary,
+    operationId: options.operationId,
+    description: `Requires ${EVENTS_MANAGE_PERMISSION}.`,
+    security: [{ staffCookie: [] }],
+    parameters,
+    ...(options.input && {
+      requestBody: { required: true, content: content(options.input, "input") },
+    }),
+    responses,
+  };
+}
+
+function htmlResponse(description: string) {
+  return {
+    description,
+    content: { "text/html": { schema: { type: "string" } } },
+  };
+}
+
+export const eventInvitationPaths = {
+  "/api/v1/programs/{programId}/invitations": {
+    get: operation("List program invitations", {
+      operationId: "listProgramInvitations",
+      query: { ...paginationParameters, ...invitationListParameters },
+      output: invitationPageSchema,
+    }),
+    post: operation("Create an invitation and attempt email delivery", {
+      operationId: "createProgramInvitation",
+      input: createInvitation,
+      status: 201,
+      errors: [409, 422, 503],
+    }),
   },
-  '/api/v1/programs/{programId}/invitations/{invitationId}/withdraw':{
-    post:{tags:['Event invitations'],operationId:'withdrawProgramInvitation',summary:'Withdraw an unanswered invitation',security:staff,parameters:[programParam,invitationParam],requestBody:staffBody(withdrawInvitation),responses:staffSuccess(invitationDtoSchema,'Current invitation state')},
+  "/api/v1/programs/{programId}/invitations/{invitationId}": {
+    get: operation("View the invitation and its delivery status", {
+      operationId: "getProgramInvitation",
+      invitation: true,
+    }),
   },
-  '/api/v1/programs/{programId}/invitations/{invitationId}/retry-email':{
-    post:{tags:['Event invitations'],operationId:'retryProgramInvitationEmail',summary:'Retry delivery for the same invitation',security:staff,parameters:[programParam,invitationParam],responses:{...staffSuccess(invitationDtoSchema,'Current invitation and delivery state'),'503':{description:'Delivery system unavailable',content:json(errorSchema)}}},
+  "/api/v1/programs/{programId}/invitations/{invitationId}/withdraw": {
+    post: operation("Withdraw an unanswered invitation", {
+      operationId: "withdrawProgramInvitation",
+      invitation: true,
+      input: withdrawInvitation,
+      errors: [409],
+    }),
   },
-  '/invitation-response/{invitationId}/{choice}':{
-    get:invitationResponse,
-    head:{tags:['Event invitations'],operationId:'headArtistInvitationResponse',summary:'Read-only link probe',parameters:[invitationParam,{name:'choice',in:'path',required:true,schema:{type:'string',enum:['accept','decline']}},{name:'token',in:'query',required:true,schema:input(responseBearer)}],responses:{'200':{description:'No invitation response is written.'},'400':{description:'Malformed link; no invitation response is written'}}},
+  "/api/v1/programs/{programId}/invitations/{invitationId}/retry-email": {
+    post: operation("Retry email delivery for the same invitation", {
+      operationId: "retryProgramInvitationEmail",
+      invitation: true,
+      errors: [409],
+    }),
+  },
+  "/invitation-response/{invitationId}/{choice}": {
+    get: {
+      tags,
+      operationId: "respondToArtistInvitation",
+      summary: "Record an artist response from its email link",
+      description:
+        "A valid first GET records the selected response. Subsequent visits through either valid link show that decision.",
+      parameters: [
+        ...responseParams,
+        {
+          name: "token",
+          in: "query",
+          required: true,
+          schema: schemaFor(responseBearer, "input"),
+        },
+      ],
+      responses: {
+        200: htmlResponse("Invitation response confirmation."),
+        400: htmlResponse("Malformed invitation link."),
+        404: htmlResponse("Invalid link or program not found."),
+        409: htmlResponse(
+          "The artist has a conflicting commitment or the program changed.",
+        ),
+        410: htmlResponse(
+          "The invitation has expired, been withdrawn, or is unavailable.",
+        ),
+        429: htmlResponse("Link visit rate limit reached."),
+        500: htmlResponse("Unexpected application error."),
+        503: htmlResponse("Invitation link configuration is unavailable."),
+      },
+    },
+    head: {
+      tags,
+      operationId: "headArtistInvitationResponse",
+      summary: "Probe an invitation response URL",
+      parameters: responseParams,
+      responses: {
+        200: {
+          description:
+            "A probe does not validate the token or record an invitation response.",
+        },
+      },
+    },
   },
 };

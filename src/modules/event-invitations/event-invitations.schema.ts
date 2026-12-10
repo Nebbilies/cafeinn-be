@@ -1,37 +1,102 @@
-import { z } from 'zod';
-import { instant } from '../../common/schemas/instant.schema.ts';
-import { paginationQuery } from '../../common/pagination.ts';
-import { MAX_SIGNED_INT } from '../../common/constants/database-limits.constants.ts';
-import { positiveIntId } from '../../common/schemas/positive-int-id.schema.ts';
+import { z } from "zod";
+import { instant } from "../../common/schemas/instant.schema.ts";
+import { paginatedResponse, paginationQuery } from "../../common/pagination.ts";
+import {
+  MAX_SIGNED_INT,
+  MAX_UNSIGNED_INT,
+} from "../../common/constants/database-limits.constants.ts";
+import { positiveIntId } from "../../common/schemas/positive-int-id.schema.ts";
+import { InvitationStatus } from "../../generated/prisma/enums.ts";
+import {
+  INVITATION_CHOICES,
+  INVITATION_DELIVERY_SCHEMA,
+  INVITATION_DELIVERY_STATES,
+  INVITATION_TOKEN_PATTERN,
+  MAX_INVITATION_CONTENT_LENGTH,
+  MAX_WITHDRAW_REASON_LENGTH,
+} from "./constants/event-invitations.constants.ts";
 
 export const programId = positiveIntId.transform(Number);
 export const invitationId = positiveIntId.transform(Number);
-export const choice = z.enum(['accept', 'decline']);
-export const responseBearer = z.string().regex(/^[a-f0-9]{64}$/);
-export const createInvitation = z.object({
-  artistId: z.number().int().min(1).max(MAX_SIGNED_INT),
-  startsAt: instant,
-  endsAt: instant,
-  content: z.string().trim().min(1).max(10000),
-  fee: z.number().int().min(0).max(4_294_967_295),
-  responseDeadline: instant,
-}).strict().refine((input) => Date.parse(input.startsAt) < Date.parse(input.endsAt), {
-  message: 'Performance end must be later than its start.', path: ['endsAt'],
-});
-export const withdrawInvitation = z.object({reason:z.string().trim().min(1).max(255)}).strict();
-export const listInvitations = paginationQuery.safeExtend({
+export const choice = z.enum(INVITATION_CHOICES);
+export const responseBearer = z.string().regex(INVITATION_TOKEN_PATTERN);
+const invitationStatus = z.enum(InvitationStatus);
+const deliveryStatus = z.enum(INVITATION_DELIVERY_STATES);
+export const createInvitation = z
+  .object({
+    artistId: z.number().int().min(1).max(MAX_SIGNED_INT),
+    startsAt: instant,
+    endsAt: instant,
+    content: z.string().trim().min(1).max(MAX_INVITATION_CONTENT_LENGTH),
+    fee: z.number().int().min(0).max(MAX_UNSIGNED_INT)
+      .describe("Proposed artist performance fee in whole VND. Zero denotes an unpaid performance."),
+    responseDeadline: instant,
+  })
+  .strict()
+  .refine((input) => Date.parse(input.startsAt) < Date.parse(input.endsAt), {
+    message: "Performance end must be later than its start.",
+    path: ["endsAt"],
+  });
+export const withdrawInvitation = z
+  .object({ reason: z.string().trim().min(1).max(MAX_WITHDRAW_REASON_LENGTH) })
+  .strict();
+export const invitationListParameters = {
   artistId: positiveIntId.transform(Number).optional(),
-  status: z.enum(['PENDING','ACCEPTED','DECLINED','EXPIRED','SUPERSEDED']).optional(),
+  status: invitationStatus.optional(),
   startsAfter: instant.optional(),
   endsBefore: instant.optional(),
+};
+export const listInvitations = paginationQuery.safeExtend(invitationListParameters).strict();
+export const invitationDtoSchema = z
+  .object({
+    id: z.number().int().positive(),
+    programId: z.number().int().positive(),
+    artistId: z.number().int().positive(),
+    artistName: z.string(),
+    startsAt: z.iso.datetime(),
+    endsAt: z.iso.datetime(),
+    content: z.string(),
+    fee: z.number().int().nonnegative(),
+    responseDeadline: z.iso.datetime(),
+    status: invitationStatus,
+    respondedAt: z.iso.datetime().nullable(),
+    createdAt: z.iso.datetime(),
+    delivery: z.object({
+      status: deliveryStatus.describe("SENT means accepted by the SMTP relay. Inbox delivery is unconfirmed."),
+      attempts: z.number().int().nonnegative(),
+      lastAttemptAt: z.iso.datetime().nullable(),
+    }),
+  })
+  .strict();
+export const invitationPageSchema = paginatedResponse(invitationDtoSchema);
+export const responseOutputSchema = z
+  .object({
+    status: z.enum(["ACCEPTED", "DECLINED"]),
+    message: z.string().min(1),
+    respondedAt: z.iso.datetime().nullable(),
+  })
+  .strict();
+export const deliveryJournalSchema = z.object({
+  schema: z.literal(INVITATION_DELIVERY_SCHEMA),
+  state: deliveryStatus,
+  attempt: z.int().nonnegative(),
+  claimId: z.uuid().optional(),
+  leaseExpiresAt: z.iso.datetime({ offset: true }).optional(),
+  recipient: z.email(),
+  subject: z.string().min(1).max(255),
+  context: z.object({
+    artist: z.string(),
+    program: z.string(),
+    startsAt: z.string(),
+    endsAt: z.string(),
+    content: z.string(),
+    fee: z.int().nonnegative(),
+    deadline: z.string(),
+  }),
+  changedAt: z.iso.datetime({ offset: true }),
 }).strict();
-export const invitationDtoSchema=z.object({
-  id:z.number().int().positive(),programId:z.number().int().positive(),artistId:z.number().int().positive(),artistName:z.string(),
-  startsAt:z.iso.datetime(),endsAt:z.iso.datetime(),content:z.string(),fee:z.number().int().nonnegative(),responseDeadline:z.iso.datetime(),
-  status:z.enum(['PENDING','ACCEPTED','DECLINED','EXPIRED','SUPERSEDED']),respondedAt:z.iso.datetime().nullable(),createdAt:z.iso.datetime(),
-  delivery:z.object({status:z.enum(['PENDING','CLAIMED','SENT','FAILED']),attempts:z.number().int().nonnegative(),lastAttemptAt:z.iso.datetime().nullable()}),
-}).strict();
-export const invitationPageSchema=z.object({items:z.array(invitationDtoSchema),pagination:z.object({page:z.number().int().positive(),pageSize:z.number().int().min(1).max(50),totalItems:z.number().int().nonnegative(),totalPages:z.number().int().nonnegative()}).strict()}).strict();
-export const responseOutputSchema=z.object({status:z.enum(['ACCEPTED','DECLINED']),message:z.string().min(1),respondedAt:z.iso.datetime().nullable()}).strict();
+
+export type DeliveryJournalEntry = z.infer<typeof deliveryJournalSchema>;
+export type ResponseOutcome = z.infer<typeof responseOutputSchema>;
 export type CreateInvitationInput = z.infer<typeof createInvitation>;
 export type InvitationListQuery = z.infer<typeof listInvitations>;

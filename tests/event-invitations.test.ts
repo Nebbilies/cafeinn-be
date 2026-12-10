@@ -4,8 +4,10 @@ import {createApp} from '../src/app.ts';
 import {pageResult} from '../src/common/pagination.ts';
 import {serve} from './support/http-fixture.ts';
 import {createInvitation,listInvitations} from '../src/modules/event-invitations/event-invitations.schema.ts';
-import {deliveryMayBeClaimed,firstResponseDecision,responseIsAvailable,responseToken,validResponseToken} from '../src/modules/event-invitations/invitation-security.ts';
-import {responseHtml,sendClaimedInvitation,type DeliveryClaim,create as createInvitationService,list as listInvitationService,respond as respondToInvitation,retry as retryInvitationService} from '../src/modules/event-invitations/event-invitations.service.ts';
+import {responseToken,validResponseToken} from '../src/modules/event-invitations/utils/invitation-links.ts';
+import {responseHtml} from '../src/modules/event-invitations/utils/invitation-messages.ts';
+import {deliveryMayBeClaimed,firstResponseDecision,responseIsAvailable} from '../src/modules/event-invitations/utils/invitation-state.ts';
+import {sendClaimedInvitation,type DeliveryClaim,create as createInvitationService,list as listInvitationService,respond as respondToInvitation,retry as retryInvitationService} from '../src/modules/event-invitations/event-invitations.service.ts';
 import type {sendMail} from '../src/modules/notifications/mail.service.ts';
 import {openApiDocument} from '../src/config/openapi.ts';
 import {disconnectDatabase,getPrisma} from '../src/database/prisma.ts';
@@ -54,6 +56,8 @@ test('delivery retries reuse frozen context and links, recording failure without
   assert.match(sent[0]?.html??'',/Accept invitation/);
   assert.match(sent[0]?.html??'',/Decline invitation/);
   assert.match(sent[0]?.html??'',/Songs &lt;and&gt; stories/);
+  assert.match(sent[0]?.text ?? '', /Performance fee: 0 VND/);
+  assert.match(sent[0]?.html ?? '', /<dt>Performance fee<\/dt><dd>0 VND<\/dd>/);
   const acceptLink=/ACCEPT: (https:\/\/\S+)/.exec(sent[0]?.text??'')?.[1];
   const declineLink=/DECLINE: (https:\/\/\S+)/.exec(sent[0]?.text??'')?.[1];
   assert.ok(acceptLink?.startsWith('https://events.example/invitation-response/42/accept?token='));
@@ -104,6 +108,18 @@ test('public result HTML escapes messages; HEAD and malformed links stay databas
   assert.equal(body.error.code,'INVALID_INPUT');
   assert.ok(body.error.message.length>0);
   assert.notEqual(body.error.message,body.error.code);
+  const foreignOrigin = await fetch(`${base}/api/v1/programs/5/invitations`, {
+    method: 'POST', headers: { origin: 'https://foreign.example' },
+  });
+  assert.equal(foreignOrigin.status, 403);
+  assert.deepEqual(await foreignOrigin.json(), {
+    error: { code: 'ORIGIN_REJECTED', message: 'This request came from an untrusted website.' },
+  });
+  const legacy = await fetch(`${base}/api/v1/programs/5`);
+  assert.equal(legacy.status, 401);
+  assert.deepEqual(await legacy.json(), {
+    error: { code: 'SESSION_REQUIRED', message: 'SESSION_REQUIRED' },
+  });
   const spec=await fetch(`${base}/api-docs.json`);
   assert.equal(spec.status,200);
   assert.ok((await spec.json()).paths['/invitation-response/{invitationId}/{choice}']);

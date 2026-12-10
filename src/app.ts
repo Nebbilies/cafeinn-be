@@ -16,6 +16,7 @@ import { localPortalOrigin } from './config/env.ts';
 import { programsRoutes, recurringBatchRoutes } from './modules/programs/programs.routes.ts';
 import { menuRoutes } from './modules/menu/menu.routes.ts';
 import { invitationResponseRoutes, invitationStaffRoutes } from './modules/event-invitations/event-invitations.routes.ts';
+import { invitationStaffErrorHandler } from './modules/event-invitations/event-invitations.errors.ts';
 
 export function createApp({ corsOrigin = localPortalOrigin, trustedProxyIp }: {corsOrigin?:string;trustedProxyIp?:string} = {}) {
   const app = express();
@@ -73,7 +74,7 @@ export function createApp({ corsOrigin = localPortalOrigin, trustedProxyIp }: {c
   app.use('/api/v1/collection-refund-reports', collectionRefundRoutes);
   app.use('/api/v1/reports', operationalMetricsRoutes);
   app.use('/invitation-response', invitationResponseRoutes);
-  app.use('/api/v1/programs/:programId/invitations', invitationStaffRoutes);
+  app.use('/api/v1/programs/:programId/invitations', invitationStaffRoutes, invitationStaffErrorHandler);
   app.use('/api/v1/programs', programsRoutes);
   app.use('/api/v1/recurring-batches', recurringBatchRoutes);
   app.use('/api/v1/menu', menuRoutes);
