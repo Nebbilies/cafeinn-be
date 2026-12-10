@@ -8,6 +8,7 @@ import {
   invitationId,
   invitationListParameters,
   invitationPageSchema,
+  invitationResponseSubmission,
   programId,
   responseBearer,
   withdrawInvitation,
@@ -111,6 +112,17 @@ function htmlResponse(description: string) {
   };
 }
 
+const invitationLinkErrors = {
+  400: htmlResponse("Malformed invitation link or confirmation form."),
+  404: htmlResponse("Invalid invitation link or program not found."),
+  410: htmlResponse(
+    "The invitation has expired, been withdrawn, or is unavailable.",
+  ),
+  429: htmlResponse("Link visit rate limit reached."),
+  500: htmlResponse("Unexpected application error."),
+  503: htmlResponse("Invitation link configuration is unavailable."),
+};
+
 export const eventInvitationPaths = {
   "/api/v1/programs/{programId}/invitations": {
     get: operation("List program invitations", {
@@ -149,10 +161,10 @@ export const eventInvitationPaths = {
   "/invitation-response/{invitationId}/{choice}": {
     get: {
       tags,
-      operationId: "respondToArtistInvitation",
-      summary: "Record an artist response from its email link",
+      operationId: "previewArtistInvitationResponse",
+      summary: "Preview an artist's selected response",
       description:
-        "A valid first GET records the selected response. Subsequent visits through either valid link show that decision.",
+        "Displays a confirmation form for a pending invitation or the first recorded decision. This operation is read-only.",
       parameters: [
         ...responseParams,
         {
@@ -163,18 +175,33 @@ export const eventInvitationPaths = {
         },
       ],
       responses: {
-        200: htmlResponse("Invitation response confirmation."),
-        400: htmlResponse("Malformed invitation link."),
-        404: htmlResponse("Invalid link or program not found."),
+        200: htmlResponse("Confirmation form or previously recorded decision."),
+        ...invitationLinkErrors,
+      },
+    },
+    post: {
+      tags,
+      operationId: "respondToArtistInvitation",
+      summary: "Record the artist's confirmed response",
+      description:
+        "Records the first valid decision. Later submissions through either valid link show the recorded decision.",
+      parameters: responseParams,
+      requestBody: {
+        required: true,
+        content: {
+          "application/x-www-form-urlencoded": {
+            schema: schemaFor(invitationResponseSubmission, "input"),
+          },
+        },
+      },
+      responses: {
+        200: htmlResponse("The recorded invitation decision."),
+        ...invitationLinkErrors,
         409: htmlResponse(
           "The artist has a conflicting commitment or the program changed.",
         ),
-        410: htmlResponse(
-          "The invitation has expired, been withdrawn, or is unavailable.",
-        ),
-        429: htmlResponse("Link visit rate limit reached."),
-        500: htmlResponse("Unexpected application error."),
-        503: htmlResponse("Invitation link configuration is unavailable."),
+        413: htmlResponse("The confirmation form is too large."),
+        415: htmlResponse("Submit the confirmation as a URL-encoded form."),
       },
     },
     head: {

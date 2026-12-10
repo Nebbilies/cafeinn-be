@@ -20,6 +20,9 @@ export const programId = positiveIntId.transform(Number);
 export const invitationId = positiveIntId.transform(Number);
 export const choice = z.enum(INVITATION_CHOICES);
 export const responseBearer = z.string().regex(INVITATION_TOKEN_PATTERN);
+export const invitationResponseSubmission = z
+  .object({ token: responseBearer })
+  .strict();
 const invitationStatus = z.enum(InvitationStatus);
 const deliveryStatus = z.enum(INVITATION_DELIVERY_STATES);
 export const createInvitation = z
@@ -28,8 +31,14 @@ export const createInvitation = z
     startsAt: instant,
     endsAt: instant,
     content: z.string().trim().min(1).max(MAX_INVITATION_CONTENT_LENGTH),
-    fee: z.number().int().min(0).max(MAX_UNSIGNED_INT)
-      .describe("Proposed artist performance fee in whole VND. Zero denotes an unpaid performance."),
+    fee: z
+      .number()
+      .int()
+      .min(0)
+      .max(MAX_UNSIGNED_INT)
+      .describe(
+        "Proposed artist performance fee in whole VND. Zero denotes an unpaid performance.",
+      ),
     responseDeadline: instant,
   })
   .strict()
@@ -46,7 +55,9 @@ export const invitationListParameters = {
   startsAfter: instant.optional(),
   endsBefore: instant.optional(),
 };
-export const listInvitations = paginationQuery.safeExtend(invitationListParameters).strict();
+export const listInvitations = paginationQuery
+  .safeExtend(invitationListParameters)
+  .strict();
 export const invitationDtoSchema = z
   .object({
     id: z.number().int().positive(),
@@ -62,7 +73,9 @@ export const invitationDtoSchema = z
     respondedAt: z.iso.datetime().nullable(),
     createdAt: z.iso.datetime(),
     delivery: z.object({
-      status: deliveryStatus.describe("SENT means accepted by the SMTP relay. Inbox delivery is unconfirmed."),
+      status: deliveryStatus.describe(
+        "SENT means accepted by the SMTP relay. Inbox delivery is unconfirmed.",
+      ),
       attempts: z.number().int().nonnegative(),
       lastAttemptAt: z.iso.datetime().nullable(),
     }),
@@ -76,25 +89,27 @@ export const responseOutputSchema = z
     respondedAt: z.iso.datetime().nullable(),
   })
   .strict();
-export const deliveryJournalSchema = z.object({
-  schema: z.literal(INVITATION_DELIVERY_SCHEMA),
-  state: deliveryStatus,
-  attempt: z.int().nonnegative(),
-  claimId: z.uuid().optional(),
-  leaseExpiresAt: z.iso.datetime({ offset: true }).optional(),
-  recipient: z.email(),
-  subject: z.string().min(1).max(255),
-  context: z.object({
-    artist: z.string(),
-    program: z.string(),
-    startsAt: z.string(),
-    endsAt: z.string(),
-    content: z.string(),
-    fee: z.int().nonnegative(),
-    deadline: z.string(),
-  }),
-  changedAt: z.iso.datetime({ offset: true }),
-}).strict();
+export const deliveryJournalSchema = z
+  .object({
+    schema: z.literal(INVITATION_DELIVERY_SCHEMA),
+    state: deliveryStatus,
+    attempt: z.int().nonnegative(),
+    claimId: z.uuid().optional(),
+    leaseExpiresAt: z.iso.datetime({ offset: true }).optional(),
+    recipient: z.email(),
+    subject: z.string().min(1).max(255),
+    context: z.object({
+      artist: z.string(),
+      program: z.string(),
+      startsAt: z.string(),
+      endsAt: z.string(),
+      content: z.string(),
+      fee: z.int().nonnegative(),
+      deadline: z.string(),
+    }),
+    changedAt: z.iso.datetime({ offset: true }),
+  })
+  .strict();
 
 export type DeliveryJournalEntry = z.infer<typeof deliveryJournalSchema>;
 export type ResponseOutcome = z.infer<typeof responseOutputSchema>;

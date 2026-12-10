@@ -16,6 +16,8 @@ Set `RECOVERY_SECRET` in the backend `.env` to a per-environment key for passwor
 
 Artist invitation emails use `PUBLIC_APP_ORIGIN` and `EVENT_INVITATION_SECRET`. Set the origin to the public backend origin (HTTPS in production) and use a unique random secret of at least 32 characters, such as the output of `openssl rand -hex 32`. The backend uses this key to derive each response token from its stored random seed, invitation ID and choice, so an email retry can regenerate the same links. Keep the key stable while invitations are outstanding. Rotating it invalidates existing links. `RECOVERY_SECRET` serves password recovery independently.
 
+The accept and decline links open a read-only confirmation page. The artist submits the displayed choice to record it. Both links then show the first recorded decision.
+
 The invitation's `SENT` status records SMTP acceptance. Inbox delivery may be delayed, filtered, or fail after acceptance. Check the recipient address, spam folder and mail provider's delivery or bounce logs if the artist reports a missing email. The resend endpoint retries failed attempts for the existing invitation. The delivery journal in `audit_logs` retains the recipient and original message context without response URLs or bearer tokens. [SMTP delivery and failure reports](https://datatracker.ietf.org/doc/html/rfc5321#section-6.1)
 
 ```sh

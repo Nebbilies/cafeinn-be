@@ -296,7 +296,9 @@ async function claimDelivery(
       state: "CLAIMED",
       attempt,
       claimId,
-      leaseExpiresAt: new Date(now.getTime() + INVITATION_DELIVERY_LEASE_MS).toISOString(),
+      leaseExpiresAt: new Date(
+        now.getTime() + INVITATION_DELIVERY_LEASE_MS,
+      ).toISOString(),
       changedAt: now.toISOString(),
     };
     await repository.appendDeliveryJournal(tx, id, claim, employeeId);
@@ -457,15 +459,70 @@ export async function withdraw(
   return detail(token, program, id);
 }
 
-function canUseInvitation(invitation: NonNullable<Awaited<ReturnType<typeof repository.findInvitation>>>, now: Date) {
-  return responseIsAvailable({
-    status: invitation.status,
-    deadline: invitation.responseDeadline,
-    programStatus: invitation.program.status,
-    programEndsAt: invitation.program.endsAt,
-    artistStatus: invitation.artist.status,
-    artistDeletedAt: invitation.artist.deletedAt,
-  }, now);
+type FoundInvitation = NonNullable<
+  Awaited<ReturnType<typeof repository.findInvitation>>
+>;
+
+function canUseInvitation(invitation: FoundInvitation, now: Date) {
+  return responseIsAvailable(
+    {
+      status: invitation.status,
+      deadline: invitation.responseDeadline,
+      programStatus: invitation.program.status,
+      programEndsAt: invitation.program.endsAt,
+      artistStatus: invitation.artist.status,
+      artistDeletedAt: invitation.artist.deletedAt,
+    },
+    now,
+  );
+}
+
+function requireValidResponseLink(
+  invitation: FoundInvitation | null,
+  id: number,
+  action: InvitationChoice,
+  suppliedToken: string,
+) {
+  if (invitation) {
+    const seed =
+      action === "accept" ? invitation.acceptToken : invitation.declineToken;
+    if (validResponseToken(id, action, seed, suppliedToken)) return invitation;
+  }
+  throw api(404, "INVITATION_NOT_FOUND", "This invitation link is invalid.");
+}
+
+function requireAvailableResponse(invitation: FoundInvitation, now: Date) {
+  if (!canUseInvitation(invitation, now)) {
+    throw api(
+      410,
+      "INVITATION_UNAVAILABLE",
+      "This invitation has expired, been withdrawn, or is no longer available.",
+    );
+  }
+}
+
+function recordedResponseMessage(status: "ACCEPTED" | "DECLINED") {
+  return `Your response was already recorded as ${status.toLowerCase()}.`;
+}
+
+export async function previewResponse(
+  id: number,
+  action: InvitationChoice,
+  token: string,
+) {
+  return transaction(async (tx) => {
+    const invitation = requireValidResponseLink(
+      await repository.findInvitation(tx, id),
+      id,
+      action,
+      token,
+    );
+    if (invitation.status === "ACCEPTED" || invitation.status === "DECLINED") {
+      return recordedResponseMessage(invitation.status);
+    }
+    requireAvailableResponse(invitation, new Date());
+    return null;
+  });
 }
 
 export async function respond(
@@ -474,47 +531,32 @@ export async function respond(
   suppliedToken: string,
 ): Promise<ResponseOutcome> {
   return transaction(async (tx) => {
-    const before = await repository.findInvitation(tx, id);
-    if (!before)
-      throw api(
-        404,
-        "INVITATION_NOT_FOUND",
-        "This invitation link is invalid.",
-      );
-    const seed = action === "accept" ? before.acceptToken : before.declineToken;
-    if (!validResponseToken(id, action, seed, suppliedToken))
-      throw api(
-        404,
-        "INVITATION_NOT_FOUND",
-        "This invitation link is invalid.",
-      );
+    const before = requireValidResponseLink(
+      await repository.findInvitation(tx, id),
+      id,
+      action,
+      suppliedToken,
+    );
     await lockProgramContext(tx, before.programId);
     await repository.lockArtist(tx, before.artistId);
     await repository.lockInvitation(tx, id);
-    const invitation = await repository.findInvitation(tx, id);
-    if (!invitation)
-      throw api(
-        404,
-        "INVITATION_NOT_FOUND",
-        "This invitation link is invalid.",
-      );
-    const recorded = await repository.responseAudit(tx, id);
+    const invitation = requireValidResponseLink(
+      await repository.findInvitation(tx, id),
+      id,
+      action,
+      suppliedToken,
+    );
     if (invitation.status === "ACCEPTED" || invitation.status === "DECLINED") {
-      const recordedDecision = firstResponseDecision(invitation.status, action);
+      const recorded = await repository.responseAudit(tx, id);
       return {
-        status: recordedDecision.status,
-        message: `Your response was already recorded as ${recordedDecision.status.toLowerCase()}.`,
+        status: invitation.status,
+        message: recordedResponseMessage(invitation.status),
         respondedAt: responseTime(recorded?.details, recorded?.createdAt),
       };
     }
     const prior = firstResponseDecision("PENDING", action);
     const now = new Date();
-    if (!canUseInvitation(invitation, now))
-      throw api(
-        410,
-        "INVITATION_UNAVAILABLE",
-        "This invitation has expired, been withdrawn, or is no longer available.",
-      );
+    requireAvailableResponse(invitation, now);
     if (action === "accept") {
       if (
         await repository.hasConfirmedConflict(tx, {
@@ -542,7 +584,7 @@ export async function respond(
       )
         return {
           status: winner.status,
-          message: `Your response was already recorded as ${winner.status.toLowerCase()}.`,
+          message: recordedResponseMessage(winner.status),
           respondedAt: responseTime(auditRow?.details, auditRow?.createdAt),
         };
       throw api(

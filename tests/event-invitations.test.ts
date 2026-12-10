@@ -7,7 +7,7 @@ import {createInvitation,listInvitations} from '../src/modules/event-invitations
 import {responseToken,validResponseToken} from '../src/modules/event-invitations/utils/invitation-links.ts';
 import {responseHtml} from '../src/modules/event-invitations/utils/invitation-messages.ts';
 import {deliveryMayBeClaimed,firstResponseDecision,responseIsAvailable} from '../src/modules/event-invitations/utils/invitation-state.ts';
-import {sendClaimedInvitation,type DeliveryClaim,create as createInvitationService,list as listInvitationService,respond as respondToInvitation,retry as retryInvitationService} from '../src/modules/event-invitations/event-invitations.service.ts';
+import {sendClaimedInvitation,type DeliveryClaim,create as createInvitationService,list as listInvitationService,retry as retryInvitationService} from '../src/modules/event-invitations/event-invitations.service.ts';
 import type {sendMail} from '../src/modules/notifications/mail.service.ts';
 import {openApiDocument} from '../src/config/openapi.ts';
 import {disconnectDatabase,getPrisma} from '../src/database/prisma.ts';
@@ -197,25 +197,71 @@ test('actual invitation service preserves PENDING after SMTP failure and retries
   assert.equal(state.audit.filter((entry)=>entry.action==='INVITATION_SENT').length,1);
 });
 
-test('actual response service records one first choice; invalid and expired links write no response audit',async(context)=>{
-  process.env.EVENT_INVITATION_SECRET='e'.repeat(64);
-  const {state}=mockInvitationDatabase(context,'PENDING','2030-01-01T11:00:00.000Z',true);
+test('email link previews stay read-only and only a confirmed POST records the first choice', async (context) => {
+  process.env.EVENT_INVITATION_SECRET = 'e'.repeat(64);
+  process.env.PUBLIC_APP_ORIGIN = 'https://events.example';
+  const { state } = mockInvitationDatabase(context, 'PENDING', '2030-01-01T11:00:00.000Z', true);
   context.after(disconnectDatabase);
-  const accept=responseToken(42,'accept','1'.repeat(64));
-  const decline=responseToken(42,'decline','2'.repeat(64));
-  const first=await respondToInvitation(42,'accept',accept);
-  const opposite=await respondToInvitation(42,'decline',decline);
-  assert.equal(first.status,'ACCEPTED');
-  assert.equal(opposite.status,'ACCEPTED');
-  assert.equal(state.audit.filter((entry)=>entry.action==='INVITATION_RESPONDED').length,1);
+  const accept = responseToken(42, 'accept', '1'.repeat(64));
+  const decline = responseToken(42, 'decline', '2'.repeat(64));
+  const base = `${await serve(createApp(), context)}/invitation-response/42`;
+  const acceptLink = `${base}/accept?token=${accept}`;
+  const declineLink = `${base}/decline?token=${decline}`;
+  const post = (choice: 'accept' | 'decline', token: string) => fetch(`${base}/${choice}`, {
+    method: 'POST', body: new URLSearchParams({ token }),
+  });
 
-  state.invitation={id:42,programId:2,artistId:7,startsAt:new Date('2030-01-01T12:30:00Z'),endsAt:new Date('2030-01-01T13:30:00Z'),content:'Acoustic set',fee:0,responseDeadline:new Date('2020-01-01T11:00:00Z'),acceptToken:'1'.repeat(64),declineToken:'2'.repeat(64),status:'PENDING',createdAt:new Date(),updatedAt:new Date()};
-  await assert.rejects(()=>respondToInvitation(42,'accept',accept),(error:unknown)=>error instanceof Error&&error.message.includes('expired'));
-  assert.equal(state.invitation.status,'PENDING');
-  assert.equal(state.audit.filter((entry)=>entry.action==='INVITATION_RESPONDED').length,1);
-  await assert.rejects(()=>respondToInvitation(42,'accept','a'.repeat(64)),(error:unknown)=>error instanceof Error&&error.message.includes('invalid'));
-  assert.equal(state.invitation.status,'PENDING');
-  assert.equal(state.audit.filter((entry)=>entry.action==='INVITATION_RESPONDED').length,1);
+  for (const [link, choice, token] of [[declineLink, 'decline', decline], [acceptLink, 'accept', accept]]) {
+    const preview = await fetch(link);
+    assert.equal(preview.status, 200);
+    const html = await preview.text();
+    assert.ok(html.includes(`<form method="post" action="/invitation-response/42/${choice}">`));
+    assert.ok(html.includes(`name="token" value="${token}"`));
+    assert.match(html, /Confirm your selected response/);
+    assert.equal(state.invitation?.status, 'PENDING');
+    assert.equal(state.audit.length, 0);
+  }
+
+  const wrongChoice = await post('decline', accept);
+  assert.equal(wrongChoice.status, 404);
+  assert.match(await wrongChoice.text(), /invalid/);
+  const queryOnly = await fetch(acceptLink, {
+    method: 'POST', body: new URLSearchParams({ unexpected: 'field' }),
+  });
+  assert.equal(queryOnly.status, 400);
+  assert.equal(state.invitation?.status, 'PENDING');
+  assert.equal(state.audit.length, 0);
+
+  const confirmed = await post('accept', accept);
+  assert.equal(confirmed.status, 200);
+  assert.match(await confirmed.text(), /accepted response has been recorded/);
+  for (const result of [await fetch(declineLink), await post('decline', decline)]) {
+    assert.equal(result.status, 200);
+    const html = await result.text();
+    assert.match(html, /already recorded as accepted/);
+    assert.doesNotMatch(html, /<form/);
+  }
+  assert.equal(state.invitation?.status, 'ACCEPTED');
+  assert.equal(state.audit.filter((entry) => entry.action === 'INVITATION_RESPONDED').length, 1);
+});
+
+test('expired invitations reject both preview and confirmation without writing a response', async (context) => {
+  process.env.EVENT_INVITATION_SECRET = 'e'.repeat(64);
+  process.env.PUBLIC_APP_ORIGIN = 'https://events.example';
+  const { state } = mockInvitationDatabase(context, 'PENDING', '2020-01-01T11:00:00.000Z', true);
+  context.after(disconnectDatabase);
+  const token = responseToken(42, 'accept', '1'.repeat(64));
+  const url = `${await serve(createApp(), context)}/invitation-response/42/accept`;
+  const responses = [
+    await fetch(`${url}?token=${token}`),
+    await fetch(url, { method: 'POST', body: new URLSearchParams({ token }) }),
+  ];
+  for (const response of responses) {
+    assert.equal(response.status, 410);
+    assert.match(await response.text(), /expired/);
+  }
+  assert.equal(state.invitation?.status, 'PENDING');
+  assert.equal(state.audit.length, 0);
 });
 
 test('Swagger lists every invitation endpoint with declared path parameters and schemas',()=>{
@@ -223,6 +269,9 @@ test('Swagger lists every invitation endpoint with declared path parameters and 
   const pathNames=Object.keys(paths);
   assert.ok(pathNames.includes('/invitation-response/{invitationId}/{choice}'));
   assert.ok(pathNames.includes('/api/v1/programs/{programId}/invitations'));
+  const response = paths['/invitation-response/{invitationId}/{choice}'];
+  assert.match(response.get.description, /read-only/);
+  assert.ok(response.post.requestBody.content['application/x-www-form-urlencoded']);
   for(const [path,methods] of Object.entries(paths)){
     if(!path.includes('/invitations/')&&!path.includes('/invitation-response/'))continue;
     const names=[...path.matchAll(/\{([^}]+)\}/g)].map((match)=>match[1]);
