@@ -1,18 +1,73 @@
 import type { InvitationChoice } from "../constants/event-invitations.constants.ts";
 import type { DeliveryJournalEntry } from "../event-invitations.schema.ts";
 
-export function deliveryMayBeClaimed(last: DeliveryJournalEntry | undefined, now: Date) {
-  if (!last || last.state === "PENDING" || last.state === "FAILED") return true;
-  return last.state === "CLAIMED" && Date.parse(last.leaseExpiresAt ?? "") <= now.getTime();
+export function deliveryStatus(
+  last: DeliveryJournalEntry | undefined,
+  now: Date,
+) {
+  if (
+    last?.state === "CLAIMED" &&
+    (!last.leaseExpiresAt || Date.parse(last.leaseExpiresAt) <= now.getTime())
+  ) {
+    return "UNKNOWN";
+  }
+  return last?.state ?? "PENDING";
 }
 
-export function deliveryOutcomeMatches(last: DeliveryJournalEntry | undefined, claimId: string) {
+export function deliveryMayBeClaimed(
+  status: ReturnType<typeof deliveryStatus>,
+  confirmed: boolean,
+) {
+  return (
+    status === "PENDING" ||
+    status === "FAILED" ||
+    (status === "UNKNOWN" && confirmed)
+  );
+}
+
+export function confirmedMailFailure(error: unknown) {
+  if (typeof error !== "object" || error === null) return false;
+  if (
+    "timeoutType" in error &&
+    (error.timeoutType === "CONNECT_TIMEOUT" ||
+      error.timeoutType === "GREETING_TIMEOUT" ||
+      error.timeoutType === "UPGRADE_TIMEOUT")
+  )
+    return true;
+  if ("originalCode" in error && error.originalCode === "ECONNREFUSED")
+    return true;
+  if (
+    "code" in error &&
+    (error.code === "EDNS" || error.code === "ECONNREFUSED")
+  )
+    return true;
+  // A connection-level close can happen while waiting for the final DATA reply.
+  if ("command" in error && error.command === "CONN") return false;
+  if (!("responseCode" in error) || typeof error.responseCode !== "number")
+    return false;
+  return (
+    Number.isInteger(error.responseCode) &&
+    error.responseCode >= 400 &&
+    error.responseCode < 600
+  );
+}
+
+export function deliveryOutcomeMatches(
+  last: DeliveryJournalEntry | undefined,
+  claimId: string,
+) {
   return last?.state === "CLAIMED" && last.claimId === claimId;
 }
 
-export function firstResponseDecision(current: "PENDING" | "ACCEPTED" | "DECLINED", choice: InvitationChoice) {
+export function firstResponseDecision(
+  current: "PENDING" | "ACCEPTED" | "DECLINED",
+  choice: InvitationChoice,
+) {
   if (current !== "PENDING") return { status: current, write: false } as const;
-  return { status: choice === "accept" ? "ACCEPTED" : "DECLINED", write: true } as const;
+  return {
+    status: choice === "accept" ? "ACCEPTED" : "DECLINED",
+    write: true,
+  } as const;
 }
 
 export function responseIsAvailable(
@@ -26,7 +81,12 @@ export function responseIsAvailable(
   },
   now: Date,
 ) {
-  return input.status === "PENDING" && input.deadline > now &&
-    input.programStatus !== "CANCELLED" && input.programEndsAt > now &&
-    input.artistStatus === "ACTIVE" && input.artistDeletedAt === null;
+  return (
+    input.status === "PENDING" &&
+    input.deadline > now &&
+    input.programStatus !== "CANCELLED" &&
+    input.programEndsAt > now &&
+    input.artistStatus === "ACTIVE" &&
+    input.artistDeletedAt === null
+  );
 }

@@ -3,20 +3,22 @@ import test from 'node:test';
 import {createApp} from '../src/app.ts';
 import {pageResult} from '../src/common/pagination.ts';
 import {serve} from './support/http-fixture.ts';
-import {createInvitation,listInvitations} from '../src/modules/event-invitations/event-invitations.schema.ts';
+import {createInvitation,listInvitations,type DeliveryOutcome} from '../src/modules/event-invitations/event-invitations.schema.ts';
 import {responseToken,validResponseToken} from '../src/modules/event-invitations/utils/invitation-links.ts';
 import {responseHtml} from '../src/modules/event-invitations/utils/invitation-messages.ts';
-import {deliveryMayBeClaimed,firstResponseDecision,responseIsAvailable} from '../src/modules/event-invitations/utils/invitation-state.ts';
-import {sendClaimedInvitation,type DeliveryClaim,create as createInvitationService,list as listInvitationService,retry as retryInvitationService} from '../src/modules/event-invitations/event-invitations.service.ts';
+import {deliveryMayBeClaimed,deliveryStatus,firstResponseDecision,responseIsAvailable} from '../src/modules/event-invitations/utils/invitation-state.ts';
+import {sendClaimedInvitation,type DeliveryClaim,create as createInvitationService,detail as invitationDetailService,list as listInvitationService,retry as retryInvitationService} from '../src/modules/event-invitations/event-invitations.service.ts';
 import type {sendMail} from '../src/modules/notifications/mail.service.ts';
 import {openApiDocument} from '../src/config/openapi.ts';
 import {disconnectDatabase,getPrisma} from '../src/database/prisma.ts';
 import type {Prisma} from '../src/generated/prisma/client.ts';
 
 test('invitation validation preserves supported offset instants and rejects invalid interval values',()=>{
-  const valid=createInvitation.safeParse({artistId:2,startsAt:'2026-12-20T19:00:00.123+07:00',endsAt:'2026-12-20T20:00:00+07:00',content:'Acoustic set',fee:0,responseDeadline:'2026-12-20T18:00:00+07:00'});
-  assert.equal(valid.success,true);
-  assert.equal(createInvitation.safeParse({artistId:'2',startsAt:'2026-12-20T19:00:00+07:00',endsAt:'2026-12-20T18:00:00+07:00',content:'',fee:-1,responseDeadline:'2026-12-20T20:00:00+07:00'}).success,false);
+  const valid = {artistId:2,startsAt:'2026-12-20T19:00:00.123+07:00',endsAt:'2026-12-20T20:00:00+07:00',content:'Acoustic set',fee:0,responseDeadline:'2026-12-20T18:00:00+07:00'};
+  assert.equal(createInvitation.safeParse(valid).success, true);
+  const reversed = createInvitation.safeParse({ ...valid, endsAt: '2026-12-20T18:30:00+07:00' });
+  assert.equal(reversed.success, false);
+  assert.deepEqual(reversed.error?.issues.map((issue) => issue.path), [['endsAt']]);
   assert.equal(createInvitation.safeParse({artistId:2,startsAt:'2026-12-20T19:00:00.1234+07:00',endsAt:'2026-12-20T20:00:00+07:00',content:'Set',fee:10,responseDeadline:'2026-12-20T18:00:00+07:00'}).success,false);
 });
 
@@ -34,7 +36,9 @@ test('response links are action-specific, constant-time checked, and seeded plac
   assert.equal(validResponseToken(42,'accept',acceptSeed,accept,secret),true);
   assert.equal(validResponseToken(42,'decline',declineSeed,decline,secret),true);
   assert.equal(validResponseToken(42,'decline',declineSeed,accept,secret),false);
-  assert.equal(validResponseToken(42,'accept','0'.repeat(63)+'1',accept,secret),false);
+  const demoSeed = '0'.repeat(63) + '1';
+  const demoToken = responseToken(42, 'accept', demoSeed, secret);
+  assert.equal(validResponseToken(42, 'accept', demoSeed, demoToken, secret), false);
 });
 
 test('delivery retries reuse frozen context and links, recording failure without changing response state',async()=>{
@@ -42,10 +46,10 @@ test('delivery retries reuse frozen context and links, recording failure without
   process.env.PUBLIC_APP_ORIGIN='https://events.example/';
   const claim:DeliveryClaim={id:42,claimId:'claim-1',attempt:1,recipient:'artist@example.com',subject:'Artist invitation: Acoustic night',context:{artist:'A & B',program:'Acoustic night',startsAt:'2026-12-20T12:00:00.000Z',endsAt:'2026-12-20T13:00:00.000Z',content:'Songs <and> stories',fee:0,deadline:'2026-12-20T11:00:00.000Z'},acceptSeed:'1'.repeat(64),declineSeed:'2'.repeat(64)};
   const sent:Parameters<typeof sendMail>[0][]=[];
-  const outcomes:('SENT'|'FAILED')[]=[];
+  const outcomes: DeliveryOutcome[] = [];
   let calls=0;
-  const mailer:typeof sendMail=async(message)=>{sent.push(message);calls++;if(calls===1)throw new Error('test SMTP failure');};
-  const persist=async(state:'SENT'|'FAILED')=>{outcomes.push(state);};
+  const mailer:typeof sendMail=async(message)=>{sent.push(message);calls++;if(calls===1)throw Object.assign(new Error('test SMTP rejection'), { responseCode: 451 });};
+  const persist = async (state: DeliveryOutcome) => { outcomes.push(state); };
   await sendClaimedInvitation(claim,mailer,persist);
   assert.deepEqual(outcomes,['FAILED']);
   await sendClaimedInvitation({...claim,attempt:2,claimId:'claim-2'},mailer,persist);
@@ -63,6 +67,10 @@ test('delivery retries reuse frozen context and links, recording failure without
   assert.ok(acceptLink?.startsWith('https://events.example/invitation-response/42/accept?token='));
   assert.ok(declineLink?.startsWith('https://events.example/invitation-response/42/decline?token='));
   assert.notEqual(acceptLink,declineLink);
+  await sendClaimedInvitation(claim, async () => {
+    throw Object.assign(new Error('Timed out waiting for SMTP to acknowledge the message'), { command: 'DATA', code: 'ETIMEDOUT' });
+  }, persist);
+  assert.deepEqual(outcomes, ['FAILED', 'SENT', 'UNKNOWN']);
 });
 
 test('expired links are unavailable without a response write and the first response remains authoritative',()=>{
@@ -75,13 +83,18 @@ test('expired links are unavailable without a response write and the first respo
   assert.deepEqual(firstResponseDecision(accepted.status,'accept'),{status:'ACCEPTED',write:false});
 });
 
-test('delivery recovery can reclaim only failed or expired claims',()=>{
+test('delivery recovery requires confirmation for an expired claim',()=>{
   const now=new Date('2026-12-20T12:00:00.000Z');
   const base={schema:'artist-invitation-delivery/v1' as const,attempt:1,recipient:'artist@example.com',subject:'Invitation',context:{artist:'Artist',program:'Program',startsAt:'2026-12-20T12:00:00.000Z',endsAt:'2026-12-20T13:00:00.000Z',content:'Set',fee:0,deadline:'2026-12-20T11:00:00.000Z'},changedAt:now.toISOString()};
-  assert.equal(deliveryMayBeClaimed({...base,state:'FAILED'},now),true);
-  assert.equal(deliveryMayBeClaimed({...base,state:'SENT'},now),false);
-  assert.equal(deliveryMayBeClaimed({...base,state:'CLAIMED',claimId:'claim',leaseExpiresAt:'2026-12-20T12:01:00.000Z'},now),false);
-  assert.equal(deliveryMayBeClaimed({...base,state:'CLAIMED',claimId:'claim',leaseExpiresAt:'2026-12-20T11:59:00.000Z'},now),true);
+  assert.equal(deliveryMayBeClaimed('FAILED', false), true);
+  assert.equal(deliveryMayBeClaimed('SENT', true), false);
+  const current = deliveryStatus({...base,state:'CLAIMED',claimId:'claim',leaseExpiresAt:'2026-12-20T12:01:00.000Z'},now);
+  assert.equal(current, 'CLAIMED');
+  assert.equal(deliveryMayBeClaimed(current, true), false);
+  const abandoned = deliveryStatus({...base,state:'CLAIMED',claimId:'claim',leaseExpiresAt:'2026-12-20T11:59:00.000Z'},now);
+  assert.equal(abandoned, 'UNKNOWN');
+  assert.equal(deliveryMayBeClaimed(abandoned, false), false);
+  assert.equal(deliveryMayBeClaimed(abandoned, true), true);
 });
 
 test('public result HTML escapes messages; HEAD and malformed links stay database-free',async(context)=>{
@@ -132,13 +145,19 @@ function mockInvitationDatabase(context:import('node:test').TestContext,initialS
   const program={id:2,areaId:3,name:'Acoustic night',description:null,coverImageUrl:null,revision:1,kind:'SPECIAL' as const,startsAt:start,endsAt:new Date('2030-01-01T14:00:00.000Z'),status:'PUBLISHED' as const,recurringBatchId:null,publishedScheduleVersionId:null,createdAt:new Date('2029-01-01T00:00:00Z'),updatedAt:new Date('2029-01-01T00:00:00Z'),specialEvent:null};
   const artist={id:7,stageName:'A & B',kind:'SOLO' as const,email:'artist@example.com',phone:null,genre:null,notes:null,status:'ACTIVE' as const,deletedAt:null,createdAt:new Date('2028-01-01T00:00:00Z'),updatedAt:new Date('2028-01-01T00:00:00Z')};
   const state:{invitation:null|Record<string,unknown>;audit:Record<string,unknown>[]}={invitation:null,audit:[]};
+  const controls: { failClaim?: boolean; failAcceptedOutcome?: boolean; onArtistLock?: () => void } = {};
   if(seedInvitation||initialStatus!=='PENDING'||deadline!=='2030-01-01T11:00:00.000Z')state.invitation={id:42,programId:2,artistId:7,startsAt:new Date('2030-01-01T12:30:00.000Z'),endsAt:new Date('2030-01-01T13:30:00.000Z'),content:'Acoustic set',fee:0,responseDeadline:new Date(deadline),acceptToken:'1'.repeat(64),declineToken:'2'.repeat(64),status:initialStatus,createdAt:new Date('2029-01-01T00:00:00Z'),updatedAt:new Date('2029-01-01T00:00:00Z')};
   const employee={id:1,fullName:'Event staff',status:'ACTIVE',deletedAt:null,employeeRoles:[{role:{name:'EVENT_STAFF',rolePermissions:[{permission:{code:'events.manage'}}]}}]};
   const session={employeeId:1,expiresAt:new Date(Date.now()+60_000),updatedAt:new Date(),employee};
   const fullInvitation=()=>state.invitation?{...state.invitation,artist,program}:null;
   let rawQueryCount=0;
   const fakeTx={
-    $queryRaw:async(query:TemplateStringsArray)=>{if(query.join('').includes('WITH filtered'))rawQueryCount++;return rawRows;},
+    $queryRaw: async (query: TemplateStringsArray) => {
+      const sql = query.join('');
+      if (sql.includes('WITH filtered')) rawQueryCount++;
+      if (sql.includes('FROM artists') && sql.includes('FOR UPDATE')) controls.onArtistLock?.();
+      return rawRows;
+    },
     authSession:{findUnique:async(args:{select?:unknown})=>args.select?{employeeId:1}:session,update:async()=>session},
     program:{findUnique:async()=>program},
     serviceArea:{findUnique:async()=>({id:3,name:'Acoustic',kind:'ACOUSTIC',status:'ACTIVE',deletedAt:null})},
@@ -155,13 +174,23 @@ function mockInvitationDatabase(context:import('node:test').TestContext,initialS
         const matches=state.audit.filter((row)=>row.entityType===args.where?.entityType&&(!args.where?.action||row.action===args.where.action));
         return matches.at(-1)??null;
       },
-      create:async(args:{data:Record<string,unknown>})=>{const row={...args.data,id:BigInt(state.audit.length+1),createdAt:new Date()};state.audit.push(row);return row;},
+      create: async ({ data }: { data: Record<string, unknown> }) => {
+        const details = data.details as { state?: string } | undefined;
+        if (data.entityType === 'ArtistInvitationDelivery' &&
+          ((controls.failClaim && details?.state === 'CLAIMED') ||
+          (controls.failAcceptedOutcome && details?.state === 'SENT'))) {
+          throw new Error('Cannot persist invitation delivery journal');
+        }
+        const row = { ...data, id: BigInt(state.audit.length + 1), createdAt: new Date() };
+        state.audit.push(row);
+        return row;
+      },
     },
   };
   const client=getPrisma('mysql://user:password@127.0.0.1:3306/unused');
   const transaction=context.mock.fn(async(work:(tx:Prisma.TransactionClient)=>Promise<unknown>)=>work(fakeTx as unknown as Prisma.TransactionClient));
   Object.defineProperty(client,'$transaction',{value:transaction,configurable:true});
-  return {state,transaction,get rawQueryCount(){return rawQueryCount;}};
+  return {state,controls,transaction,get rawQueryCount(){return rawQueryCount;}};
 }
 
 test('invitation listing returns filtered totals and empty beyond-end items from one page query',async(context)=>{
@@ -173,6 +202,15 @@ test('invitation listing returns filtered totals and empty beyond-end items from
   assert.equal(db.rawQueryCount,1);
 });
 
+const performance = {
+  artistId: 7,
+  startsAt: '2030-01-01T12:30:00Z',
+  endsAt: '2030-01-01T13:30:00Z',
+  content: 'Acoustic set',
+  fee: 0,
+  responseDeadline: '2030-01-01T12:15:00Z',
+};
+
 test('actual invitation service preserves PENDING after SMTP failure and retries the same offer and links',async(context)=>{
   process.env.EVENT_INVITATION_SECRET='f'.repeat(64);
   process.env.PUBLIC_APP_ORIGIN='https://events.example';
@@ -180,21 +218,96 @@ test('actual invitation service preserves PENDING after SMTP failure and retries
   context.after(disconnectDatabase);
   const messages:Parameters<typeof sendMail>[0][]=[];
   let attempt=0;
-  const mailer:typeof sendMail=async(message)=>{messages.push(message);attempt++;if(attempt===1)throw new Error('SMTP unavailable');};
+  const mailer:typeof sendMail=async(message)=>{messages.push(message);attempt++;if(attempt===1)throw Object.assign(new Error('SMTP rejected the message'), { responseCode: 451 });};
   const token='a'.repeat(64);
-  const created=await createInvitationService(token,2,{artistId:7,startsAt:'2030-01-01T12:30:00+00:00',endsAt:'2030-01-01T13:30:00+00:00',content:'Acoustic set',fee:0,responseDeadline:'2030-01-01T12:15:00+00:00'},mailer);
+  const created=await createInvitationService(token,2,performance,mailer);
   assert.equal(state.invitation?.status,'PENDING');
   assert.equal(created.status,'PENDING');
   assert.equal(created.delivery.status,'FAILED');
   assert.equal(created.delivery.attempts,1);
   assert.ok(!JSON.stringify(state.audit.map((entry)=>entry.details)).includes('token='));
-  const retried=await retryInvitationService(token,2,42,mailer);
+  const retried=await retryInvitationService(token,2,42,{ mailer });
   assert.equal(retried.status,'PENDING');
   assert.equal(retried.delivery.status,'SENT');
   assert.equal(retried.delivery.attempts,2);
   assert.equal(messages[0]?.text,messages[1]?.text);
   assert.equal(messages[0]?.html,messages[1]?.html);
   assert.equal(state.audit.filter((entry)=>entry.action==='INVITATION_SENT').length,1);
+});
+
+test('creation returns the committed ID and journal state when the delivery claim fails', async (context) => {
+  process.env.EVENT_INVITATION_SECRET = 'f'.repeat(64);
+  process.env.PUBLIC_APP_ORIGIN = 'https://events.example';
+  const { state, controls } = mockInvitationDatabase(context);
+  context.after(disconnectDatabase);
+  controls.failClaim = true;
+  const mailer = context.mock.fn<typeof sendMail>(async () => {});
+  const created = await createInvitationService('a'.repeat(64), 2, performance, mailer);
+
+  assert.equal(created.id, 42);
+  assert.equal(state.invitation?.id, created.id);
+  assert.equal(created.delivery.status, 'PENDING');
+  assert.equal(created.delivery.attempts, 0);
+  assert.equal(created.deliveryWarning?.code, 'DELIVERY_ATTEMPT_UNAVAILABLE');
+  assert.equal(mailer.mock.callCount(), 0);
+});
+
+test('an accepted email without saved bookkeeping requires confirmation of the current attempt', async (context) => {
+  process.env.EVENT_INVITATION_SECRET = 'f'.repeat(64);
+  process.env.PUBLIC_APP_ORIGIN = 'https://events.example';
+  const { state, controls } = mockInvitationDatabase(context);
+  context.after(disconnectDatabase);
+  controls.failAcceptedOutcome = true;
+  const mailer = context.mock.fn<typeof sendMail>(async () => {});
+  const staffToken = 'a'.repeat(64);
+  const created = await createInvitationService(staffToken, 2, performance, mailer);
+  assert.equal(created.id, 42);
+  assert.equal(created.delivery.status, 'CLAIMED');
+  assert.equal(created.deliveryWarning?.code, 'DELIVERY_OUTCOME_UNRECORDED');
+  assert.equal(mailer.mock.callCount(), 1);
+
+  const claim = state.audit.at(-1)?.details as { state: string; leaseExpiresAt: string };
+  assert.equal(claim.state, 'CLAIMED');
+  claim.leaseExpiresAt = '2020-01-01T00:00:00Z';
+  const unknown = await invitationDetailService(staffToken, 2, created.id);
+  assert.equal(unknown.delivery.status, 'UNKNOWN');
+  await assert.rejects(retryInvitationService(staffToken, 2, created.id, { mailer }), {
+    code: 'DELIVERY_CONFIRMATION_REQUIRED',
+  });
+  await assert.rejects(retryInvitationService(staffToken, 2, created.id, { mailer, confirmUncertainAttempt: 2 }), {
+    code: 'DELIVERY_ATTEMPT_CHANGED',
+  });
+  assert.equal(mailer.mock.callCount(), 1);
+
+  controls.failAcceptedOutcome = false;
+  const retried = await retryInvitationService(staffToken, 2, created.id, {
+    mailer, confirmUncertainAttempt: unknown.delivery.attempts,
+  });
+  assert.equal(retried.delivery.status, 'SENT');
+  assert.equal(retried.delivery.attempts, 2);
+  assert.equal(mailer.mock.callCount(), 2);
+  assert.deepEqual(mailer.mock.calls[0]?.arguments, mailer.mock.calls[1]?.arguments);
+});
+
+test('creation checks the deadline after waiting for artist locks', async (context) => {
+  process.env.EVENT_INVITATION_SECRET = 'f'.repeat(64);
+  process.env.PUBLIC_APP_ORIGIN = 'https://events.example';
+  context.mock.timers.enable({ apis: ['Date'], now: new Date('2030-01-01T12:14:30Z') });
+  const { state, controls } = mockInvitationDatabase(context);
+  context.after(disconnectDatabase);
+  controls.onArtistLock = () => context.mock.timers.setTime(new Date('2030-01-01T12:15:00Z').getTime());
+  const mailer = context.mock.fn<typeof sendMail>(async () => {});
+  const staffToken = 'a'.repeat(64);
+
+  await assert.rejects(createInvitationService(staffToken, 2, performance, mailer), { code: 'INVALID_INVITATION_INTERVAL' });
+  assert.equal(state.invitation, null);
+  assert.equal(state.audit.length, 0);
+  assert.equal(mailer.mock.callCount(), 0);
+
+  const created = await createInvitationService(staffToken, 2, { ...performance, responseDeadline: '2030-01-01T12:20:00Z' }, mailer);
+  assert.equal(created.id, 42);
+  assert.equal(created.delivery.status, 'SENT');
+  assert.equal(mailer.mock.callCount(), 1);
 });
 
 test('email link previews stay read-only and only a confirmed POST records the first choice', async (context) => {
@@ -273,7 +386,7 @@ test('Swagger lists every invitation endpoint with declared path parameters and 
   assert.match(response.get.description, /read-only/);
   assert.ok(response.post.requestBody.content['application/x-www-form-urlencoded']);
   for(const [path,methods] of Object.entries(paths)){
-    if(!path.includes('/invitations/')&&!path.includes('/invitation-response/'))continue;
+    if (!path.endsWith('/invitations') && !path.includes('/invitations/') && !path.includes('/invitation-response/')) continue;
     const names=[...path.matchAll(/\{([^}]+)\}/g)].map((match)=>match[1]);
     for(const operation of Object.values(methods as Record<string,{parameters?:{name:string;in:string}[]}>)){
       for(const name of names)assert.ok(operation.parameters?.some((parameter)=>parameter.in==='path'&&parameter.name===name),`${path} is missing its ${name} path parameter`);

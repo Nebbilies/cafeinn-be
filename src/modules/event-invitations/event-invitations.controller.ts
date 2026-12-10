@@ -10,6 +10,7 @@ import {
   listInvitations,
   programId,
   responseBearer,
+  retryInvitationEmail,
   withdrawInvitation,
 } from "./event-invitations.schema.ts";
 import { requireToken } from "../auth/auth-cookie.ts";
@@ -56,11 +57,14 @@ export async function withdraw(req: Request, res: Response) {
   );
 }
 export async function retry(req: Request, res: Response) {
+  const token = requireToken(req);
+  const input = retryInvitationEmail.parse(req.body ?? {});
   res.json(
     await service.retry(
-      requireToken(req),
+      token,
       programId.parse(req.params.programId),
       invitationId.parse(req.params.invitationId),
+      input,
     ),
   );
 }

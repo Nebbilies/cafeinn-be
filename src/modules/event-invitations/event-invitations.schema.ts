@@ -49,6 +49,11 @@ export const createInvitation = z
 export const withdrawInvitation = z
   .object({ reason: z.string().trim().min(1).max(MAX_WITHDRAW_REASON_LENGTH) })
   .strict();
+export const retryInvitationEmail = z.object({
+  confirmUncertainAttempt: z.int().positive().optional().describe(
+    "Confirm a resend when delivery.status is UNKNOWN. Send the current delivery.attempts value.",
+  ),
+}).strict();
 export const invitationListParameters = {
   artistId: positiveIntId.transform(Number).optional(),
   status: invitationStatus.optional(),
@@ -74,11 +79,15 @@ export const invitationDtoSchema = z
     createdAt: z.iso.datetime(),
     delivery: z.object({
       status: deliveryStatus.describe(
-        "SENT means accepted by the SMTP relay. Inbox delivery is unconfirmed.",
+        "SENT means accepted by the SMTP relay. UNKNOWN means relay acceptance is uncertain and resending requires confirmation.",
       ),
       attempts: z.number().int().nonnegative(),
       lastAttemptAt: z.iso.datetime().nullable(),
     }),
+    deliveryWarning: z.object({
+      code: z.string(),
+      message: z.string().min(1),
+    }).optional().describe("A delivery processing error after the invitation was saved."),
   })
   .strict();
 export const invitationPageSchema = paginatedResponse(invitationDtoSchema);
@@ -112,6 +121,7 @@ export const deliveryJournalSchema = z
   .strict();
 
 export type DeliveryJournalEntry = z.infer<typeof deliveryJournalSchema>;
+export type DeliveryOutcome = Extract<DeliveryJournalEntry["state"], "SENT" | "FAILED" | "UNKNOWN">;
 export type ResponseOutcome = z.infer<typeof responseOutputSchema>;
 export type CreateInvitationInput = z.infer<typeof createInvitation>;
 export type InvitationListQuery = z.infer<typeof listInvitations>;

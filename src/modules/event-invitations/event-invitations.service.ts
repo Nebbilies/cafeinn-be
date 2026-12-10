@@ -13,6 +13,7 @@ import {
 import type {
   CreateInvitationInput,
   DeliveryJournalEntry,
+  DeliveryOutcome,
   InvitationListQuery,
   ResponseOutcome,
 } from "./event-invitations.schema.ts";
@@ -20,8 +21,10 @@ import * as repository from "./event-invitations.repository.ts";
 import {
   INVITATION_DELIVERY_LEASE_MS,
   INVITATION_DELIVERY_SCHEMA,
+  INVITATION_DELIVERY_WARNINGS,
   INVITATION_ENTITY,
   type InvitationChoice,
+  type InvitationDeliveryWarning,
 } from "./constants/event-invitations.constants.ts";
 import {
   assertInvitationConfiguration,
@@ -33,7 +36,9 @@ import { invitationEmail } from "./utils/invitation-messages.ts";
 import {
   deliveryMayBeClaimed,
   deliveryOutcomeMatches,
+  deliveryStatus,
   firstResponseDecision,
+  confirmedMailFailure,
   responseIsAvailable,
 } from "./utils/invitation-state.ts";
 import { validInterval } from "../../common/utils/time-interval.ts";
@@ -41,6 +46,15 @@ import type { InvitationStatus } from "../../generated/prisma/enums.ts";
 
 const api = (status: number, code: string, message: string) =>
   new ApiError(status, code, message);
+
+function invalidInvitationInterval() {
+  return api(
+    422,
+    "INVALID_INVITATION_INTERVAL",
+    "The performance must fit within one Vietnam calendar day of the program, and the response deadline must be future and no later than its start.",
+  );
+}
+
 export type DeliveryClaim = {
   id: number;
   claimId: string;
@@ -102,11 +116,15 @@ function dto(
       : null,
     createdAt: row.createdAt.toISOString(),
     delivery: {
-      status: journal?.state ?? "PENDING",
+      status: deliveryStatus(journal, now),
       attempts: journal?.attempt ?? 0,
       lastAttemptAt: journal?.attempt ? journal.changedAt : null,
     },
   };
+}
+
+function withDeliveryWarning(invitation: ReturnType<typeof dto>, warning?: InvitationDeliveryWarning) {
+  return { ...invitation, ...(warning && { deliveryWarning: warning }) };
 }
 export async function list(
   token: string,
@@ -176,12 +194,11 @@ export async function create(
   input: CreateInvitationInput,
   mailer: typeof sendMail = sendMail,
 ) {
-  const result = await transaction(async (tx) => {
+  const created = await transaction(async (tx) => {
     const actor = await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
     assertInvitationConfiguration();
     const program = await lockProgramContext(tx, programId);
-    const now = new Date();
-    if (program.status === "CANCELLED" || program.endsAt <= now)
+    if (program.status === "CANCELLED" || program.endsAt <= new Date())
       throw api(
         409,
         "PROGRAM_NOT_ELIGIBLE",
@@ -195,6 +212,7 @@ export async function create(
     const startsAt = new Date(input.startsAt),
       endsAt = new Date(input.endsAt),
       deadline = new Date(input.responseDeadline);
+    const now = new Date();
     if (
       !validInterval(startsAt, endsAt) ||
       startsAt < program.startsAt ||
@@ -202,11 +220,7 @@ export async function create(
       deadline <= now ||
       deadline > startsAt
     )
-      throw api(
-        422,
-        "INVALID_INVITATION_INTERVAL",
-        "The performance must fit within one Vietnam calendar day of the program, and the response deadline must be future and no later than its start.",
-      );
+      throw invalidInvitationInterval();
     if (
       await repository.duplicateProposal(tx, {
         programId,
@@ -223,6 +237,8 @@ export async function create(
       );
     const acceptSeed = createTokenSeed(),
       declineSeed = createTokenSeed();
+    const createdAt = new Date();
+    if (deadline <= createdAt) throw invalidInvitationInterval();
     const invitation = await repository.createInvitation(tx, {
       programId,
       artistId: artist.id,
@@ -250,7 +266,7 @@ export async function create(
       recipient: artist.email,
       subject: `Artist invitation: ${program.name}`,
       context,
-      changedAt: now.toISOString(),
+      changedAt: createdAt.toISOString(),
     };
     await repository.appendDeliveryJournal(
       tx,
@@ -265,15 +281,30 @@ export async function create(
       entityKey: { id: invitation.id },
       details: { status: "PENDING", programId, artistId: artist.id },
     });
-    return invitation.id;
+    return { invitation: dto({ ...invitation, artistName: artist.stageName }, journal), actorId: actor.id };
   });
-  await attemptDelivery(result, undefined, mailer);
-  return detail(token, programId, result);
+
+  let warning: InvitationDeliveryWarning | undefined;
+  try {
+    warning = await attemptDelivery(created.invitation.id, created.actorId, mailer);
+  } catch {
+    warning = INVITATION_DELIVERY_WARNINGS.claim;
+  }
+  try {
+    const current = await detail(token, programId, created.invitation.id);
+    return withDeliveryWarning(current, warning);
+  } catch {
+    return withDeliveryWarning({
+      ...created.invitation,
+      delivery: { ...created.invitation.delivery, status: "UNKNOWN" },
+    }, INVITATION_DELIVERY_WARNINGS.state);
+  }
 }
 
 async function claimDelivery(
   id: number,
-  employeeId?: number,
+  employeeId: number,
+  confirmUncertainAttempt?: number,
 ): Promise<DeliveryClaim | null> {
   return transaction(async (tx) => {
     const initial = await repository.findInvitation(tx, id);
@@ -288,7 +319,18 @@ async function claimDelivery(
     const last = await repository.latestDeliveryJournal(tx, id),
       now = new Date();
     if (!canUseInvitation(invitation, now)) return null;
-    if (!last || !deliveryMayBeClaimed(last, now)) return null;
+    if (!last) return null;
+    const status = deliveryStatus(last, now);
+    if (status === "SENT") {
+      throw api(409, "DELIVERY_ALREADY_SUCCEEDED", "The mail server has already accepted this invitation email.");
+    }
+    if (confirmUncertainAttempt !== undefined && confirmUncertainAttempt !== last.attempt) {
+      throw api(409, "DELIVERY_ATTEMPT_CHANGED", "The delivery attempt has changed. Reload the invitation before resending.");
+    }
+    if (status === "UNKNOWN" && confirmUncertainAttempt === undefined) {
+      throw api(409, "DELIVERY_CONFIRMATION_REQUIRED", "The previous email may have been accepted. Reload the invitation and explicitly confirm a resend of the current attempt.");
+    }
+    if (!deliveryMayBeClaimed(status, confirmUncertainAttempt !== undefined)) return null;
     const claimId = randomUUID(),
       attempt = last.attempt + 1;
     const claim: DeliveryJournalEntry = {
@@ -316,8 +358,8 @@ async function claimDelivery(
 }
 async function completeDelivery(
   claim: DeliveryClaim,
-  state: "SENT" | "FAILED",
-  employeeId?: number,
+  state: DeliveryOutcome,
+  employeeId: number,
 ) {
   await transaction(async (tx) => {
     const initial = await repository.findInvitation(tx, claim.id);
@@ -354,63 +396,69 @@ async function completeDelivery(
 export async function sendClaimedInvitation(
   claim: DeliveryClaim,
   mailer: typeof sendMail,
-  persistOutcome: (state: "SENT" | "FAILED") => Promise<void>,
+  persistOutcome: (state: DeliveryOutcome) => Promise<void>,
 ) {
+  let message: ReturnType<typeof invitationEmail>;
   try {
     const links = invitationLinks(
       claim.id,
       claim.acceptSeed,
       claim.declineSeed,
     );
-    const message = invitationEmail(claim.context, links);
+    message = invitationEmail(claim.context, links);
+  } catch {
+    await persistOutcome("FAILED");
+    return;
+  }
+  try {
     await mailer({
       to: claim.recipient,
       subject: claim.subject,
       text: message.text,
       html: message.html,
     });
-  } catch {
-    await persistOutcome("FAILED");
+  } catch (error) {
+    await persistOutcome(confirmedMailFailure(error) ? "FAILED" : "UNKNOWN");
     return;
   }
   await persistOutcome("SENT");
 }
 async function attemptDelivery(
   id: number,
-  employeeId?: number,
-  mailer: typeof sendMail = sendMail,
+  employeeId: number,
+  mailer: typeof sendMail,
+  confirmUncertainAttempt?: number,
 ) {
-  const claim = await claimDelivery(id, employeeId);
+  const claim = await claimDelivery(id, employeeId, confirmUncertainAttempt);
   if (!claim) return;
-  await sendClaimedInvitation(claim, mailer, (state) =>
-    completeDelivery(claim, state, employeeId),
-  );
+  try {
+    await sendClaimedInvitation(claim, mailer, (state) => completeDelivery(claim, state, employeeId));
+  } catch {
+    return INVITATION_DELIVERY_WARNINGS.outcome;
+  }
 }
 export async function retry(
   token: string,
   program: number,
   id: number,
-  mailer: typeof sendMail = sendMail,
+  { mailer = sendMail, confirmUncertainAttempt }: {
+    mailer?: typeof sendMail;
+    confirmUncertainAttempt?: number;
+  } = {},
 ) {
   const actorId = await transaction(async (tx) => {
     const actor = await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
-    const found = await repository.invitationDetail(tx, program, id);
+    const found = await repository.findProgramInvitation(tx, program, id);
     if (!found)
       throw api(
         404,
         "INVITATION_NOT_FOUND",
         "The invitation was not found in this program.",
       );
-    if (found.delivery?.state === "SENT")
-      throw api(
-        409,
-        "DELIVERY_ALREADY_SUCCEEDED",
-        "The mail server has already accepted this invitation email.",
-      );
     return actor.id;
   });
-  await attemptDelivery(id, actorId, mailer);
-  return detail(token, program, id);
+  const warning = await attemptDelivery(id, actorId, mailer, confirmUncertainAttempt);
+  return withDeliveryWarning(await detail(token, program, id), warning);
 }
 export async function withdraw(
   token: string,

@@ -14,8 +14,27 @@ export const INVITATION_DELIVERY_STATES = [
   "CLAIMED",
   "SENT",
   "FAILED",
+  "UNKNOWN",
 ] as const;
 export const INVITATION_DELIVERY_LEASE_MS = 90_000;
 export const INVITATION_DELIVERY_SCHEMA = "artist-invitation-delivery/v1";
 export const INVITATION_ENTITY = "ArtistInvitation";
 export const INVITATION_DELIVERY_ENTITY = "ArtistInvitationDelivery";
+
+export const INVITATION_DELIVERY_WARNINGS = {
+  claim: {
+    code: "DELIVERY_ATTEMPT_UNAVAILABLE",
+    message: "The invitation was saved. This request could not start an email attempt. Check the delivery state before retrying.",
+  },
+  outcome: {
+    code: "DELIVERY_OUTCOME_UNRECORDED",
+    message: "The email attempt ended, but its outcome could not be saved. Check the mail relay before resending.",
+  },
+  state: {
+    code: "DELIVERY_STATE_UNAVAILABLE",
+    message: "The invitation was saved. Its current delivery state is unavailable. Reload the invitation before resending.",
+  },
+} as const;
+
+export type InvitationDeliveryWarning =
+  (typeof INVITATION_DELIVERY_WARNINGS)[keyof typeof INVITATION_DELIVERY_WARNINGS];

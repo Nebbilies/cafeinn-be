@@ -11,6 +11,7 @@ import {
   invitationResponseSubmission,
   programId,
   responseBearer,
+  retryInvitationEmail,
   withdrawInvitation,
 } from "../modules/event-invitations/event-invitations.schema.ts";
 
@@ -57,6 +58,7 @@ function operation(
     invitation?: boolean;
     query?: Record<string, z.ZodType>;
     input?: z.ZodType;
+    bodyRequired?: boolean;
     output?: z.ZodType;
     status?: number;
     errors?: (keyof typeof staffErrors)[];
@@ -99,7 +101,7 @@ function operation(
     security: [{ staffCookie: [] }],
     parameters,
     ...(options.input && {
-      requestBody: { required: true, content: content(options.input, "input") },
+      requestBody: { required: options.bodyRequired ?? true, content: content(options.input, "input") },
     }),
     responses,
   };
@@ -155,6 +157,8 @@ export const eventInvitationPaths = {
     post: operation("Retry email delivery for the same invitation", {
       operationId: "retryProgramInvitationEmail",
       invitation: true,
+      input: retryInvitationEmail,
+      bodyRequired: false,
       errors: [409],
     }),
   },
