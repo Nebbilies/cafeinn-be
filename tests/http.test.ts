@@ -4,6 +4,11 @@ import { createApp } from '../src/app.ts';
 import { serve } from './support/http-fixture.ts';
 import { readEnvironment } from '../src/config/env.ts';
 
+test('production public invitation origins accept HTTPS regardless of scheme casing', () => {
+  assert.equal(readEnvironment({ NODE_ENV: 'production', PUBLIC_APP_ORIGIN: 'HTTPS://events.example/' }).PUBLIC_APP_ORIGIN, 'https://events.example');
+  assert.throws(() => readEnvironment({ NODE_ENV: 'production', PUBLIC_APP_ORIGIN: 'HTTP://events.example/' }), /PUBLIC_APP_ORIGIN/);
+});
+
 test('liveness returns the public contract without database configuration', async (context) => {
   const baseUrl = await serve(createApp(), context);
   const response = await fetch(baseUrl + '/api/v1/health');
