@@ -222,7 +222,7 @@ export async function list(
           ],
     );
     return pageResult(items, query, totalItems);
-  }, "ReadCommitted");
+  }, "RepeatableRead");
 }
 async function readInvitation(tx: Transaction, program: number, id: number) {
   const found = await repository.invitationDetail(tx, program, id);
@@ -374,12 +374,12 @@ async function claimDelivery(
       throw api(404, "INVITATION_NOT_FOUND", "The invitation was not found.");
     const history = await repository.deliveryHistory(tx, id);
     const now = new Date();
-    if (!canUseInvitation(invitation, now)) return null;
     const { latest: last, status } = invitationDeliveryState(history, now);
     if (!last) return null;
     if (status === "SENT") {
       throw api(409, "DELIVERY_ALREADY_SUCCEEDED", "The mail server has already accepted this invitation email.");
     }
+    if (!canUseInvitation(invitation, now)) return null;
     requireCurrentRecipient(last.recipient, invitation.artist.email);
     if (confirmUncertainAttempt !== undefined && confirmUncertainAttempt !== last.attempt) {
       throw api(409, "DELIVERY_ATTEMPT_CHANGED", "The delivery attempt has changed. Reload the invitation before resending.");
@@ -402,9 +402,8 @@ async function claimDelivery(
       changedAt: now.toISOString(),
     };
     await repository.appendDeliveryJournal(tx, id, journal, employeeId);
-    history.set(attempt, journal);
     return {
-      delivery: deliveryDto(history, now),
+      journal,
       claim: {
         id,
         artistId: initial.artistId,
@@ -490,10 +489,8 @@ async function attemptDelivery(
 ): Promise<DeliveryAttemptResult> {
   const claimed = await claimDelivery(id, employeeId, confirmUncertainAttempt);
   if (!claimed) return {};
-  const { claim } = claimed;
-  const attempt: DeliveryAttemptResult = {
-    delivery: { ...claimed.delivery, status: "UNKNOWN" },
-  };
+  const { claim, journal } = claimed;
+  const attempt: DeliveryAttemptResult = {};
 
   let submission: Promise<DeliveryOutcome> | undefined;
   try {
@@ -526,6 +523,7 @@ async function attemptDelivery(
   } catch {
     attempt.warning = submission ? INVITATION_DELIVERY_WARNINGS.outcome : attempt.warning ?? INVITATION_DELIVERY_WARNINGS.claim;
   }
+  attempt.delivery ??= deliveryDto(new Map([[journal.attempt, journal]]));
   return attempt;
 }
 export async function retry(

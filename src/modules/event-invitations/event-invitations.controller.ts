@@ -120,12 +120,15 @@ export function publicError(
   } else if (
     typeof error === "object" &&
     error !== null &&
-    "type" in error &&
-    (error.type === "entity.too.large" || error.type === "parameters.too.many")
+    "type" in error
   ) {
-    status = 413;
-    message =
-      "The invitation response form is too large. Reopen the invitation link and try again.";
+    if (error.type === "charset.unsupported") {
+      status = 415;
+      message = "The invitation response form uses an unsupported character encoding. Reopen the invitation link and try again.";
+    } else if (error.type === "entity.too.large" || error.type === "parameters.too.many") {
+      status = 413;
+      message = "The invitation response form is too large. Reopen the invitation link and try again.";
+    }
   }
   res.status(status).type("html").send(responseHtml(message));
 }

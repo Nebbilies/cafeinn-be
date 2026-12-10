@@ -159,7 +159,7 @@ export const eventInvitationPaths = {
     post: operation("Retry email delivery for the same invitation", {
       operationId: "retryProgramInvitationEmail",
       invitation: true,
-      description: "If the artist's email changed, withdraw the invitation only if it is still unanswered. Check that the withdrawal response has status SUPERSEDED before issuing a new invitation to the current address.",
+      description: "A delivery already accepted by the SMTP relay returns 409 DELIVERY_ALREADY_SUCCEEDED, including after the artist responds. If the artist's email changed, withdraw the invitation only if it is still unanswered. Check that the withdrawal response has status SUPERSEDED before issuing a new invitation to the current address.",
       input: retryInvitationEmail,
       bodyRequired: false,
       errors: [409, 503],
@@ -208,7 +208,7 @@ export const eventInvitationPaths = {
           "The artist has a conflicting commitment or the program changed.",
         ),
         413: htmlResponse("The confirmation form is too large."),
-        415: htmlResponse("Submit the confirmation as a URL-encoded form."),
+        415: htmlResponse("Submit the confirmation as a URL-encoded form with a supported character encoding."),
       },
     },
     head: {

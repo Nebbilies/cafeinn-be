@@ -6,10 +6,11 @@ import test, { type TestContext } from 'node:test';
 import {createApp} from '../src/app.ts';
 import {pageResult} from '../src/common/pagination.ts';
 import {serve} from './support/http-fixture.ts';
+import { expectForeignOriginRejected, expectStaffSessionRequired } from './support/http-contract.ts';
 import {createInvitation,listInvitations,type DeliveryJournalEntry} from '../src/modules/event-invitations/event-invitations.schema.ts';
 import {INVITATION_DELIVERY_LEASE_MS} from '../src/modules/event-invitations/constants/event-invitations.constants.ts';
 import {invitationLinks,responseToken,validResponseToken} from '../src/modules/event-invitations/utils/invitation-links.ts';
-import {responseHtml} from '../src/modules/event-invitations/utils/invitation-messages.ts';
+import { confirmationHtml, invitationEmail, responseHtml } from '../src/modules/event-invitations/utils/invitation-messages.ts';
 import {confirmedMailFailure,deliveryMayBeClaimed,deliveryStatus,firstResponseDecision,responseIsAvailable} from '../src/modules/event-invitations/utils/invitation-state.ts';
 import {submitInvitationEmail,type DeliveryClaim,create as createInvitationService,detail as invitationDetailService,list as listInvitationService,respond as respondToInvitation,retry as retryInvitationService,withdraw as withdrawInvitationService} from '../src/modules/event-invitations/event-invitations.service.ts';
 import {sendMail} from '../src/modules/notifications/mail.service.ts';
@@ -79,6 +80,21 @@ test('delivery retries reuse frozen context and links, recording failure without
     throw Object.assign(new Error('Timed out waiting for SMTP to acknowledge the message'), { command: 'DATA', code: 'ETIMEDOUT' });
   });
   assert.equal(uncertain, 'UNKNOWN');
+});
+
+test('email and confirmation retain sub-minute Vietnam times in invitation terms', () => {
+  const terms = {
+    artist: 'A & B', program: 'Acoustic night', content: 'Acoustic set', fee: 0,
+    startsAt: '2026-12-20T12:00:00.100Z',
+    endsAt: '2026-12-20T12:00:30.200Z',
+    deadline: '2026-12-20T11:45:15.000Z',
+  };
+  const email = invitationEmail(terms, { accept: 'https://events.example/accept', decline: 'https://events.example/decline' });
+  for (const message of [email.text, email.html, confirmationHtml(42, 'accept', 'token', terms)]) {
+    assert.match(message, /19:00:00,100/);
+    assert.match(message, /19:00:30,200/);
+    assert.match(message, /18:45:15/);
+  }
 });
 
 test('the SMTP send deadline closes the connection while waiting for the final DATA reply', { timeout: 5_000 }, async (context) => {
@@ -165,12 +181,8 @@ test('public result HTML escapes messages; HEAD and malformed links stay databas
   assert.equal(head.status,200);
   assert.equal(head.headers.get('cache-control'),'no-store');
   assert.equal(head.headers.get('referrer-policy'),'no-referrer');
-  const staffUnauthenticated=await fetch(`${base}/api/v1/programs/5/invitations`);
-  assert.equal(staffUnauthenticated.status,401);
-  const staffError=await staffUnauthenticated.json() as {error:{code:string;message:string}};
-  assert.equal(staffError.error.code,'SESSION_REQUIRED');
-  assert.ok(staffError.error.message.length>0);
-  assert.notEqual(staffError.error.message,staffError.error.code);
+  const staffPath = '/api/v1/programs/5/invitations';
+  await expectStaffSessionRequired(base, [['GET', staffPath]]);
   const invalid=await fetch(`${base}/invitation-response/1/accept?token=bad`);
   assert.equal(invalid.status,400);
   assert.ok(invalid.headers.get('content-type')?.includes('text/html'));
@@ -182,13 +194,7 @@ test('public result HTML escapes messages; HEAD and malformed links stay databas
   assert.equal(body.error.code,'INVALID_INPUT');
   assert.ok(body.error.message.length>0);
   assert.notEqual(body.error.message,body.error.code);
-  const foreignOrigin = await fetch(`${base}/api/v1/programs/5/invitations`, {
-    method: 'POST', headers: { origin: 'https://foreign.example' },
-  });
-  assert.equal(foreignOrigin.status, 403);
-  assert.deepEqual(await foreignOrigin.json(), {
-    error: { code: 'ORIGIN_REJECTED', message: 'This request came from an untrusted website.' },
-  });
+  await expectForeignOriginRejected(base, [['POST', staffPath]]);
   const legacy = await fetch(`${base}/api/v1/programs/5`);
   assert.equal(legacy.status, 401);
   assert.deepEqual(await legacy.json(), {
@@ -200,6 +206,22 @@ test('public result HTML escapes messages; HEAD and malformed links stay databas
   const swagger=await fetch(`${base}/api-docs/`);
   assert.equal(swagger.status,200);
 });
+
+for (const [type, body] of [
+  ['application/json', '{'],
+  ['application/x-www-form-urlencoded; charset=utf-16', 'token=invalid'],
+]) {
+  test(`public confirmation returns a private 415 HTML response for ${type}`, async (context) => {
+    const base = await serve(createApp(), context);
+    const result = await fetch(`${base}/invitation-response/1/accept`, {
+      method: 'POST', headers: { 'content-type': type }, body,
+    });
+    assert.equal(result.status, 415);
+    assert.match(result.headers.get('content-type') ?? '', /^text\/html/);
+    assert.equal(result.headers.get('cache-control'), 'no-store');
+    assert.equal(result.headers.get('referrer-policy'), 'no-referrer');
+  });
+}
 
 function useInvitationClock(context: TestContext, now = '2029-12-31T12:00:00Z') {
   context.mock.timers.enable({ apis: ['Date'], now: new Date(now) });
@@ -299,7 +321,7 @@ function mockInvitationDatabase(context: TestContext,initialStatus:'PENDING'|'AC
     },
   };
   const client=getPrisma('mysql://user:password@127.0.0.1:3306/unused');
-  const transaction = context.mock.fn(async (work: (tx: Prisma.TransactionClient) => Promise<unknown>) => {
+  const transaction = context.mock.fn(async (work: (tx: Prisma.TransactionClient) => Promise<unknown>, _options: { isolationLevel: Prisma.TransactionIsolationLevel }) => {
     const auditCount = state.audit.length;
     const invitation = state.invitation && { ...state.invitation };
     let result: unknown;
@@ -333,6 +355,7 @@ test('invitation listing returns filtered totals and empty beyond-end items from
   const result=await listInvitationService(staffToken,2,listInvitations.parse({page:'4',pageSize:'10',status:'EXPIRED'}));
   assert.deepEqual(result,{items:[],pagination:{page:4,pageSize:10,totalItems:27,totalPages:3}});
   assert.equal(db.rawQueryCount,1);
+  assert.equal(db.transaction.mock.calls[0]?.arguments[1].isolationLevel, 'RepeatableRead');
 });
 
 test('listing uses the same post-authorization time for its expiry filter and DTO', async (context) => {
@@ -664,10 +687,28 @@ test('delivery fallback preserves the committed attempt when both journal update
   assert.equal(journal.state, 'CLAIMED');
   assert.equal(journal.attempt, 1);
   assert.equal(created.snapshotStale, true);
-  assert.equal(created.delivery.status, 'UNKNOWN');
+  assert.equal(created.delivery.status, 'CLAIMED');
   assert.equal(created.deliveryWarning?.code, 'DELIVERY_OUTCOME_UNRECORDED');
   assert.ok(created.deliveryWarning?.message);
   assert.equal(created.delivery.attempts, journal.attempt);
+});
+
+test('an accepted invitation still returns a delivery conflict when its email was already sent', async (context) => {
+  useInvitationClock(context);
+  process.env.EVENT_INVITATION_SECRET = 'f'.repeat(64);
+  process.env.PUBLIC_APP_ORIGIN = 'https://events.example';
+  const { state } = mockInvitationDatabase(context);
+  context.after(disconnectDatabase);
+  const mailer = context.mock.fn<typeof sendMail>(async () => {});
+  const created = await createInvitationService(staffToken, 2, performance, mailer);
+  assert.equal(created.delivery.status, 'SENT');
+  assert.ok(state.invitation);
+  state.invitation.status = 'ACCEPTED';
+
+  await assert.rejects(retryInvitationService(staffToken, 2, created.id, { mailer }), {
+    status: 409, code: 'DELIVERY_ALREADY_SUCCEEDED',
+  });
+  assert.equal(mailer.mock.callCount(), 1);
 });
 
 test('retry fallback keeps the previous delivery fields when no claim starts', async (context) => {
@@ -676,8 +717,11 @@ test('retry fallback keeps the previous delivery fields when no claim starts', a
   process.env.PUBLIC_APP_ORIGIN = 'https://events.example';
   const { controls } = mockInvitationDatabase(context);
   context.after(disconnectDatabase);
-  const mailer = context.mock.fn<typeof sendMail>(async () => {});
+  const mailer = context.mock.fn<typeof sendMail>(async () => {
+    throw Object.assign(new Error('SMTP rejected the email'), { responseCode: 451 });
+  });
   const created = await createInvitationService(staffToken, 2, performance, mailer);
+  assert.equal(created.delivery.status, 'FAILED');
   controls.onInvitationLock = () => {
     context.mock.timers.setTime(Date.parse(performance.responseDeadline));
     controls.failDetail = true;

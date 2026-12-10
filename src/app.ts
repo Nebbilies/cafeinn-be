@@ -34,6 +34,7 @@ export function createApp({ corsOrigin = localPortalOrigin, trustedProxyIp }: {c
     if (origin === staffOrigin) return callback(null, { origin: staffOrigin, credentials: true });
     callback(null, { origin: corsOrigin === '*' ? '*' : false });
   }));
+  app.use('/invitation-response', invitationResponseRoutes);
   app.use(express.json({ limit: '1mb' }));
   app.get('/api-docs.json', (_request, response) => {
     response.json(openApiDocument);
@@ -83,7 +84,6 @@ export function createApp({ corsOrigin = localPortalOrigin, trustedProxyIp }: {c
   app.use('/api/v1/audit-logs', auditLogRoutes);
   app.use('/api/v1/collection-refund-reports', collectionRefundRoutes);
   app.use('/api/v1/reports', operationalMetricsRoutes);
-  app.use('/invitation-response', invitationResponseRoutes);
   app.use('/api/v1/programs/:programId/invitations', invitationStaffRoutes, invitationStaffErrorHandler);
   app.use('/api/v1/programs', programsRoutes);
   app.use('/api/v1/recurring-batches', recurringBatchRoutes);

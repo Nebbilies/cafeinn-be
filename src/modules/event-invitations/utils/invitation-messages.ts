@@ -18,15 +18,37 @@ const vietnamTime = new Intl.DateTimeFormat("vi-VN", {
   dateStyle: "short",
   timeStyle: "short",
 });
+const vietnamTimeWithSeconds = new Intl.DateTimeFormat("vi-VN", {
+  timeZone: "Asia/Ho_Chi_Minh",
+  dateStyle: "short",
+  timeStyle: "medium",
+});
+const vietnamTimeWithMilliseconds = new Intl.DateTimeFormat("vi-VN", {
+  timeZone: "Asia/Ho_Chi_Minh",
+  day: "numeric",
+  month: "numeric",
+  year: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  fractionalSecondDigits: 3,
+});
+
+function formatVietnamTime(isoTime: string) {
+  const time = new Date(isoTime);
+  if (time.getUTCMilliseconds()) return vietnamTimeWithMilliseconds.format(time);
+  if (time.getUTCSeconds()) return vietnamTimeWithSeconds.format(time);
+  return vietnamTime.format(time);
+}
 
 export function invitationTitle(programName: string) {
   return `Artist invitation: ${programName}`;
 }
 
 function invitationDetails(input: DeliveryJournalEntry["context"]) {
-  const starts = vietnamTime.format(new Date(input.startsAt));
-  const ends = vietnamTime.format(new Date(input.endsAt));
-  const deadline = vietnamTime.format(new Date(input.deadline));
+  const starts = formatVietnamTime(input.startsAt);
+  const ends = formatVietnamTime(input.endsAt);
+  const deadline = formatVietnamTime(input.deadline);
   return [
     ["Program", input.program],
     ["Performance", `${starts} to ${ends} (Vietnam time)`],
