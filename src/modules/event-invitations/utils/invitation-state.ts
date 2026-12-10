@@ -14,6 +14,20 @@ export function deliveryStatus(
   return last?.state ?? "PENDING";
 }
 
+export function invitationDeliveryState(history: ReadonlyMap<number, DeliveryJournalEntry>, now: Date) {
+  let latest: DeliveryJournalEntry | undefined;
+  let accepted = false;
+  let uncertain = false;
+  for (const entry of history.values()) {
+    if (!latest || entry.attempt > latest.attempt) latest = entry;
+    accepted ||= entry.state === "SENT";
+    uncertain ||= entry.state === "CLAIMED" || entry.state === "UNKNOWN";
+  }
+  const current = deliveryStatus(latest, now);
+  const status = accepted ? "SENT" : current !== "CLAIMED" && uncertain ? "UNKNOWN" : current;
+  return { latest, status };
+}
+
 export function deliveryMayBeClaimed(
   status: ReturnType<typeof deliveryStatus>,
   confirmed: boolean,
@@ -27,6 +41,7 @@ export function deliveryMayBeClaimed(
 
 export function confirmedMailFailure(error: unknown) {
   if (typeof error !== "object" || error === null) return false;
+  if ("code" in error && error.code === "EABORT") return false;
   if (
     "timeoutType" in error &&
     (error.timeoutType === "CONNECT_TIMEOUT" ||

@@ -36,10 +36,11 @@ export async function commitResponse(
   id: number,
   status: "ACCEPTED" | "DECLINED",
 ) {
-  return tx.artistInvitation.updateMany({
-    where: { id, status: "PENDING" },
-    data: { status },
-  });
+  return tx.$executeRaw`
+    UPDATE artist_invitations
+    SET status = ${status}, updated_at = CURRENT_TIMESTAMP(3)
+    WHERE id = ${id} AND status = 'PENDING'
+      AND response_deadline > CURRENT_TIMESTAMP(3)`;
 }
 export async function hasConfirmedConflict(
   tx: Transaction,
@@ -159,30 +160,34 @@ export async function appendResponseAudit(
     },
   });
 }
-export async function latestDeliveryJournal(tx: Transaction, id: number) {
-  const row = await tx.auditLog.findFirst({
+export async function deliveryHistory(tx: Transaction, id: number) {
+  const rows = await tx.auditLog.findMany({
     where: {
       entityType: INVITATION_DELIVERY_ENTITY,
       entityKey: { path: "$.invitationId", equals: id },
     },
-    orderBy: { id: "desc" },
     select: { details: true },
   });
-  return parseDeliveryJournal(row?.details);
+  return parseDeliveryHistory(rows.map((row) => row.details));
 }
-export function parseDeliveryJournal(
-  value: unknown,
-): DeliveryJournalEntry | undefined {
-  let details = value;
-  if (typeof details === "string") {
+export function parseDeliveryHistory(value: unknown) {
+  const history = new Map<number, DeliveryJournalEntry>();
+  if (typeof value === "string") {
     try {
-      details = JSON.parse(details) as unknown;
+      value = JSON.parse(value) as unknown;
     } catch {
-      return undefined;
+      return history;
     }
   }
-  const parsed = deliveryJournalSchema.safeParse(details);
-  return parsed.success ? parsed.data : undefined;
+  if (!Array.isArray(value)) return history;
+  for (const details of value) {
+    const entry = deliveryJournalSchema.safeParse(details);
+    if (!entry.success) continue;
+    const existing = history.get(entry.data.attempt);
+    // Each attempt has one claim and at most one outcome. SQL aggregation can return them in either order.
+    if (!existing || existing.state === "CLAIMED") history.set(entry.data.attempt, entry.data);
+  }
+  return history;
 }
 export async function appendDeliveryJournal(
   tx: Transaction,
@@ -256,11 +261,13 @@ export async function invitationPage(
     SELECT total.totalItems,p.id,p.program_id AS programId,p.artist_id AS artistId,p.starts_at AS startsAt,
       p.ends_at AS endsAt,p.content,p.fee,p.response_deadline AS responseDeadline,p.status,p.created_at AS createdAt,
       p.updated_at AS updatedAt,a.stage_name AS artistName,a.email AS artistEmail,
-      delivery.details AS delivery,response.details AS response,response.created_at AS respondedAt
+      (SELECT JSON_ARRAYAGG(d.details) FROM audit_logs d
+        WHERE d.entity_type=${INVITATION_DELIVERY_ENTITY}
+          AND JSON_UNQUOTE(JSON_EXTRACT(d.entity_key,'$.invitationId'))=CAST(p.id AS CHAR)) AS delivery,
+      response.details AS response,response.created_at AS respondedAt
     FROM (SELECT COUNT(*) AS totalItems FROM filtered) total
     LEFT JOIN paged p ON TRUE
     LEFT JOIN artists a ON a.id=p.artist_id
-    LEFT JOIN audit_logs delivery ON delivery.id=(SELECT MAX(d.id) FROM audit_logs d WHERE d.entity_type=${INVITATION_DELIVERY_ENTITY} AND JSON_UNQUOTE(JSON_EXTRACT(d.entity_key,'$.invitationId'))=CAST(p.id AS CHAR))
     LEFT JOIN audit_logs response ON response.id=(SELECT MAX(r.id) FROM audit_logs r WHERE r.action='INVITATION_RESPONDED' AND r.entity_type=${INVITATION_ENTITY} AND JSON_UNQUOTE(JSON_EXTRACT(r.entity_key,'$.id'))=CAST(p.id AS CHAR))
     ORDER BY p.created_at DESC,p.id DESC`;
   return { rows, totalItems: Number(rows[0]?.totalItems ?? 0) };
@@ -277,7 +284,7 @@ export async function invitationDetail(
   });
   if (!row) return null;
   const [delivery, response] = await Promise.all([
-    latestDeliveryJournal(tx, id),
+    deliveryHistory(tx, id),
     responseAudit(tx, id),
   ]);
   return { row, delivery, response };

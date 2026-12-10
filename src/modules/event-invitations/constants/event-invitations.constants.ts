@@ -22,6 +22,10 @@ export const INVITATION_ENTITY = "ArtistInvitation";
 export const INVITATION_DELIVERY_ENTITY = "ArtistInvitationDelivery";
 
 export const INVITATION_DELIVERY_WARNINGS = {
+  recipient: {
+    code: "DELIVERY_RECIPIENT_CHANGED",
+    message: "The artist's email address has changed. Withdraw this invitation and issue a new one to the current address.",
+  },
   claim: {
     code: "DELIVERY_ATTEMPT_UNAVAILABLE",
     message: "The invitation was saved. This request could not start an email attempt. Check the delivery state before retrying.",

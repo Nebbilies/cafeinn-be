@@ -3,6 +3,7 @@ import nodemailer from 'nodemailer';
 import { readEnvironment } from '../../config/env.ts';
 
 const loopback = new BlockList();
+const SMTP_SEND_TIMEOUT_MS = 30_000;
 loopback.addSubnet('127.0.0.0', 8);
 loopback.addAddress('::1', 'ipv6');
 
@@ -17,6 +18,7 @@ export async function sendMail({ to, subject, text, html }: { to: string; subjec
     requireTLS: !isLoopback,
     connectionTimeout: 5000,
     socketTimeout: 10000,
+    socketCloseTimeout: 0,
   });
   await transport.sendMail({
     from: env.SMTP_FROM,
@@ -24,5 +26,6 @@ export async function sendMail({ to, subject, text, html }: { to: string; subjec
     subject,
     text,
     ...(html ? { html } : {}),
+    signal: AbortSignal.timeout(SMTP_SEND_TIMEOUT_MS),
   });
 }

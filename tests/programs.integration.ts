@@ -9,9 +9,11 @@ import mariadb from "mariadb";
 import { createDatabaseOptions } from "../src/database/connection-options.ts";
 import { programTestDatabaseUrl } from "./support/program-test-database.ts";
 import { withRollbackTrigger } from "./support/rollback-trigger.ts";
-import { invitationPage } from "../src/modules/event-invitations/event-invitations.repository.ts";
-import { listInvitations } from "../src/modules/event-invitations/event-invitations.schema.ts";
+import { appendDeliveryJournal, commitResponse, invitationPage, parseDeliveryHistory } from "../src/modules/event-invitations/event-invitations.repository.ts";
+import { listInvitations, type DeliveryJournalEntry } from "../src/modules/event-invitations/event-invitations.schema.ts";
 import { createTokenSeed } from "../src/modules/event-invitations/utils/invitation-links.ts";
+import { invitationDeliveryState } from "../src/modules/event-invitations/utils/invitation-state.ts";
+import { INVITATION_DELIVERY_SCHEMA } from "../src/modules/event-invitations/constants/event-invitations.constants.ts";
 import { findProgramPage } from "../src/modules/programs/programs.repository.ts";
 import { listPrograms } from "../src/modules/programs/programs.schema.ts";
 
@@ -820,7 +822,7 @@ test("program contracts, transactions and concurrent writes on isolated MySQL", 
     },
   );
 
-  await context.test("invitation expiry filter limits both rows and totals", async () => {
+  await context.test("invitation listing and response updates respect expiry and delivery history", async () => {
     const program = await db.program.create({
       data: {
         areaId: area.id,
@@ -866,10 +868,41 @@ test("program contracts, transactions and concurrent writes on isolated MySQL", 
       },
     });
 
+    const journal = {
+      schema: INVITATION_DELIVERY_SCHEMA,
+      recipient: artist.email,
+      subject: "Artist invitation",
+      context: {
+        artist: artist.stageName,
+        program: program.name,
+        startsAt: program.startsAt.toISOString(),
+        endsAt: program.endsAt.toISOString(),
+        content: pending.content,
+        fee: pending.fee,
+        deadline: pending.responseDeadline.toISOString(),
+      },
+      changedAt: now.toISOString(),
+    } satisfies Omit<DeliveryJournalEntry, "attempt" | "state">;
+    await appendDeliveryJournal(db, pending.id, { ...journal, attempt: 2, state: "FAILED" });
+    await appendDeliveryJournal(db, pending.id, { ...journal, attempt: 1, state: "SENT" });
+
     for (const [status, expectedId] of [["EXPIRED", expired.id], ["PENDING", pending.id]] as const) {
       const page = await invitationPage(db, program.id, listInvitations.parse({ status }), now);
       assert.deepEqual(page.rows.map((row) => row.id), [expectedId]);
       assert.equal(page.totalItems, 1);
+      if (status === "PENDING") {
+        const delivery = invitationDeliveryState(parseDeliveryHistory(page.rows[0]?.delivery), now);
+        assert.equal(delivery.status, "SENT");
+        assert.equal(delivery.latest?.attempt, 2);
+      }
     }
+
+    await db.$transaction(async (tx) => {
+      await tx.$executeRaw`UPDATE artist_invitations SET response_deadline = CURRENT_TIMESTAMP(3) WHERE id = ${expired.id}`;
+      await tx.$executeRaw`UPDATE artist_invitations SET response_deadline = CURRENT_TIMESTAMP(3) + INTERVAL 1 HOUR WHERE id = ${pending.id}`;
+      assert.equal(await commitResponse(tx, expired.id, "ACCEPTED"), 0);
+      assert.equal(await commitResponse(tx, pending.id, "DECLINED"), 1);
+      assert.equal(await commitResponse(tx, pending.id, "ACCEPTED"), 0);
+    });
   });
 });

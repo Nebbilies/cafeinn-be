@@ -55,6 +55,7 @@ function operation(
   summary: string,
   options: {
     operationId: string;
+    description?: string;
     invitation?: boolean;
     query?: Record<string, z.ZodType>;
     input?: z.ZodType;
@@ -97,7 +98,7 @@ function operation(
     tags,
     summary,
     operationId: options.operationId,
-    description: `Requires ${EVENTS_MANAGE_PERMISSION}.`,
+    description: [`Requires ${EVENTS_MANAGE_PERMISSION}.`, options.description].filter(Boolean).join(" "),
     security: [{ staffCookie: [] }],
     parameters,
     ...(options.input && {
@@ -157,6 +158,7 @@ export const eventInvitationPaths = {
     post: operation("Retry email delivery for the same invitation", {
       operationId: "retryProgramInvitationEmail",
       invitation: true,
+      description: "If the artist's email changed, withdraw this invitation and issue a new one to the current address.",
       input: retryInvitationEmail,
       bodyRequired: false,
       errors: [409],

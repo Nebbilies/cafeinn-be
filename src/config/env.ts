@@ -34,13 +34,12 @@ export function readEnvironment(source: NodeJS.ProcessEnv = process.env): Enviro
       [...new Set(result.error.issues.map((issue) => issue.path.join('.')))].join(', '));
   }
   const corsOrigin = result.data.CORS_ORIGIN;
-  if (result.data.NODE_ENV === 'production' && result.data.PUBLIC_APP_ORIGIN && !result.data.PUBLIC_APP_ORIGIN.startsWith('https://'))
+  const publicOrigin = result.data.PUBLIC_APP_ORIGIN ? new URL(result.data.PUBLIC_APP_ORIGIN) : undefined;
+  if (result.data.NODE_ENV === 'production' && publicOrigin && publicOrigin.protocol !== 'https:')
     throw new Error('Invalid environment fields: PUBLIC_APP_ORIGIN');
   return {
     ...result.data,
     CORS_ORIGIN: corsOrigin === '*' ? corsOrigin : new URL(corsOrigin).origin,
-    PUBLIC_APP_ORIGIN: result.data.PUBLIC_APP_ORIGIN
-      ? new URL(result.data.PUBLIC_APP_ORIGIN).origin
-      : undefined,
+    PUBLIC_APP_ORIGIN: publicOrigin?.origin,
   };
 }

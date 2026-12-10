@@ -51,7 +51,7 @@ export const withdrawInvitation = z
   .strict();
 export const retryInvitationEmail = z.object({
   confirmUncertainAttempt: z.int().positive().optional().describe(
-    "Confirm a resend when delivery.status is UNKNOWN. Send the current delivery.attempts value.",
+    "Confirm a resend when any previous attempt has an uncertain outcome. Send the current delivery.attempts value.",
   ),
 }).strict();
 export const invitationListParameters = {
@@ -82,7 +82,7 @@ export const invitationDtoSchema = z
     createdAt: z.iso.datetime(),
     delivery: z.object({
       status: deliveryStatus.describe(
-        "SENT means accepted by the SMTP relay. UNKNOWN means relay acceptance is uncertain and resending requires confirmation.",
+        "SENT means the SMTP relay accepted at least one attempt. UNKNOWN means a previous attempt may have been accepted and resending requires confirmation.",
       ),
       attempts: z.number().int().nonnegative(),
       lastAttemptAt: z.iso.datetime().nullable(),
