@@ -113,3 +113,27 @@ The following are **not executed**. A team migration owner must authorize and pe
 No business endpoints were added. Room availability and overlap locking, event capacity, duplicate check-ins, single open shifts/orders, payment reconciliation/idempotency, refund reservations and approval, snapshot immutability, and soft-delete/restore eligibility remain the approved future service responsibilities.
 
 The schema provides storage, relationships, uniqueness, and row-local SQL constraints. It does not make these cross-row workflows concurrency-safe on its own. Confirmation/completion report times must come from their actual audit events, not a pending payment's creation metadata.
+
+## BM28 integration tests
+
+Generate the Prisma client with `npm run db:generate`. On authorized loopback MySQL, provision two distinct empty databases named `cafeinn_profit_test_current` and `cafeinn_profit_test_legacy`. Substitute local test credentials in the connection strings and run all migrations against each target before running its scenario. Each scenario creates its own fixture data, so use a fresh migrated database on every run.
+
+Current fixture in PowerShell:
+
+```powershell
+$env:PROFIT_TEST_DATABASE_URL = 'mysql://USER:PASSWORD@127.0.0.1:3306/cafeinn_profit_test_current'
+$env:DATABASE_URL = $env:PROFIT_TEST_DATABASE_URL
+npx prisma migrate deploy
+$env:PROFIT_TEST_FIXTURE = 'current'
+node --test tests/profit-reports.integration.ts
+```
+
+Legacy fixture in PowerShell:
+
+```powershell
+$env:PROFIT_TEST_DATABASE_URL = 'mysql://USER:PASSWORD@127.0.0.1:3306/cafeinn_profit_test_legacy'
+$env:DATABASE_URL = $env:PROFIT_TEST_DATABASE_URL
+npx prisma migrate deploy
+$env:PROFIT_TEST_FIXTURE = 'legacy'
+node --test tests/profit-reports.integration.ts
+```
