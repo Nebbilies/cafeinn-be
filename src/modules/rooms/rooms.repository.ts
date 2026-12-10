@@ -7,6 +7,7 @@ import {
   roomRoundingSettingKey,
   type StudyRoomSort,
   type StudyRoomStatusValue,
+  type TimeWindow,
 } from './rooms.constants.ts';
 import type {
   CreateStudyRoomInput,
@@ -325,15 +326,14 @@ export async function listOverlappingActiveRentals(
 export async function hasUnclosedCheckedInBooking(
   tx: Transaction,
   roomId: number,
-  windowStart: Date,
-  windowEnd: Date,
+  window: TimeWindow,
 ): Promise<boolean> {
   const row = await tx.roomBooking.findFirst({
     where: {
       roomId,
       status: 'CHECKED_IN',
-      expectedCheckinAt: { lte: windowEnd },
-      expectedCheckoutAt: { gte: windowStart },
+      expectedCheckinAt: { lte: window.end },
+      expectedCheckoutAt: { gte: window.start },
       roomRentals: { none: { checkedOutAt: { not: null } } },
     },
     select: { id: true },
@@ -341,21 +341,29 @@ export async function hasUnclosedCheckedInBooking(
   return row !== null;
 }
 
-/** Half-open conflict check `[start, end)` for transfer targets: adjacent intervals do not overlap. */
+/**
+ * Half-open conflict check `[interval.start, interval.end)` for transfer targets.
+ * Adjacent intervals do not overlap, and CHECKED_IN bookings whose rental already checked out do not block.
+ */
 export async function hasHalfOpenTargetConflict(
   tx: Transaction,
   targetRoomId: number,
-  start: Date,
-  end: Date,
+  interval: TimeWindow,
   excludeBookingId: number,
 ): Promise<boolean> {
   const bookingConflict = await tx.roomBooking.findFirst({
     where: {
       roomId: targetRoomId,
       id: { not: excludeBookingId },
-      status: { in: ['HELD', 'CHECKED_IN'] },
-      expectedCheckinAt: { lt: end },
-      expectedCheckoutAt: { gt: start },
+      expectedCheckinAt: { lt: interval.end },
+      expectedCheckoutAt: { gt: interval.start },
+      OR: [
+        { status: 'HELD' },
+        {
+          status: 'CHECKED_IN',
+          roomRentals: { none: { checkedOutAt: { not: null } } },
+        },
+      ],
     },
     select: { id: true },
   });
@@ -365,7 +373,7 @@ export async function hasHalfOpenTargetConflict(
     where: {
       roomId: targetRoomId,
       checkedOutAt: null,
-      checkedInAt: { lt: end },
+      checkedInAt: { lt: interval.end },
     },
     select: { id: true },
   });

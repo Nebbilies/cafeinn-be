@@ -3,6 +3,7 @@ import { audit } from '../../common/audit/audit.ts';
 import type { Transaction } from '../../database/transaction.ts';
 import { ROOM_BOOKING_ENTITY_TYPE } from './bookings.constants.ts';
 import {
+  type BookingTimeWindow,
   cancelRoomBookingRecord,
   findRoomBookingForMaintenance,
   listOverlappingHeldBookingRows,
@@ -36,19 +37,13 @@ function toMaintenanceSummary(
   };
 }
 
-/** Lists HELD bookings for a room overlapping the inclusive window `windowStart..windowEnd`. */
+/** Lists HELD bookings for a room overlapping the inclusive window `window.start..window.end`. */
 export async function listOverlappingHeldBookings(
   tx: Transaction,
   roomId: number,
-  windowStart: Date,
-  windowEnd: Date,
+  window: BookingTimeWindow,
 ): Promise<HeldBookingMaintenanceSummary[]> {
-  const rows = await listOverlappingHeldBookingRows(
-    tx,
-    roomId,
-    windowStart,
-    windowEnd,
-  );
+  const rows = await listOverlappingHeldBookingRows(tx, roomId, window);
   return rows.map(toMaintenanceSummary);
 }
 

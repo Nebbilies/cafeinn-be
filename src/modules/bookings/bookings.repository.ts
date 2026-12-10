@@ -29,18 +29,22 @@ export async function lockRoomBookings(
   `;
 }
 
+export type BookingTimeWindow = {
+  readonly start: Date;
+  readonly end: Date;
+};
+
 export function listOverlappingHeldBookingRows(
   tx: Transaction,
   roomId: number,
-  windowStart: Date,
-  windowEnd: Date,
+  window: BookingTimeWindow,
 ): Promise<MaintenanceBookingRow[]> {
   return tx.roomBooking.findMany({
     where: {
       roomId,
       status: 'HELD',
-      expectedCheckinAt: { lte: windowEnd },
-      expectedCheckoutAt: { gte: windowStart },
+      expectedCheckinAt: { lte: window.end },
+      expectedCheckoutAt: { gte: window.start },
     },
     orderBy: [{ expectedCheckinAt: 'asc' }, { id: 'asc' }],
     select: maintenanceBookingSelect,

@@ -122,16 +122,31 @@ const roomErrorDescriptions: Record<number, string> = {
   422: 'Target study room is unavailable or in maintenance.',
 };
 
+const roomErrorExamples: Record<number, { error: { code: string; message: string } }> = {
+  400: { error: { code: 'INVALID_INPUT', message: 'INVALID_INPUT' } },
+  401: { error: { code: 'SESSION_REQUIRED', message: 'SESSION_REQUIRED' } },
+  403: { error: { code: 'FORBIDDEN', message: 'FORBIDDEN' } },
+  404: { error: { code: 'ROOM_NOT_FOUND', message: 'ROOM_NOT_FOUND' } },
+  409: { error: { code: 'ROOM_CODE_EXISTS', message: 'ROOM_CODE_EXISTS' } },
+  422: { error: { code: 'ROOM_UNAVAILABLE', message: 'ROOM_UNAVAILABLE' } },
+};
+
 function errorResponses(
   codes: readonly number[],
   descriptions: Record<number, string> = roomErrorDescriptions,
+  exampleOverrides: Record<number, { error: { code: string; message: string } }> = {},
 ) {
   return Object.fromEntries(
     codes.map((code) => [
       String(code),
       {
         description: descriptions[code] ?? 'Request error.',
-        content: content(error),
+        content: {
+          'application/json': {
+            schema: z.toJSONSchema(error, { target: 'openapi-3.0', io: 'output' }),
+            example: exampleOverrides[code] ?? roomErrorExamples[code],
+          },
+        },
       },
     ]),
   );
@@ -217,7 +232,9 @@ export const roomPaths = {
       parameters: [roomIdParameter],
       responses: {
         '204': { description: 'Study room soft-deleted.' },
-        ...errorResponses([400, 401, 403, 404, 409]),
+        ...errorResponses([400, 401, 403, 404, 409], roomErrorDescriptions, {
+          409: { error: { code: 'ROOM_HAS_FUTURE_BOOKING', message: 'ROOM_HAS_FUTURE_BOOKING' } },
+        }),
       },
     },
   },
@@ -260,7 +277,9 @@ export const roomPaths = {
           description:
             'Room moved to MAINTENANCE and affected bookings resolved.',
         },
-        ...errorResponses([400, 401, 403, 404, 409, 422]),
+        ...errorResponses([400, 401, 403, 404, 409, 422], roomErrorDescriptions, {
+          409: { error: { code: 'ROOM_MAINTENANCE_PLAN_CHANGED', message: 'ROOM_MAINTENANCE_PLAN_CHANGED' } },
+        }),
       },
     },
   },
@@ -273,7 +292,9 @@ export const roomPaths = {
       parameters: [roomIdParameter],
       responses: {
         '204': { description: 'Room returned to ACTIVE.' },
-        ...errorResponses([400, 401, 403, 404, 409]),
+        ...errorResponses([400, 401, 403, 404, 409], roomErrorDescriptions, {
+          409: { error: { code: 'ROOM_NOT_IN_MAINTENANCE', message: 'ROOM_NOT_IN_MAINTENANCE' } },
+        }),
       },
     },
   },

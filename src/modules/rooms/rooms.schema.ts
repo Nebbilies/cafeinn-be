@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { ApiError } from '../../common/api-error.ts';
 import { paginationQuery } from '../../common/pagination.ts';
+import { instant } from '../../common/schemas/instant.schema.ts';
 import { positiveIntId } from '../../common/schemas/positive-int-id.schema.ts';
 import { maintenanceCancellationReason } from '../bookings/bookings.schema.ts';
 import {
@@ -54,17 +55,19 @@ export const listRoomsQuery = paginationQuery
   .safeExtend(roomListParameters)
   .strict();
 
-const isoTimestamp = z.iso.datetime({ offset: true });
-
 export const maintenanceWindowParameters = {
-  windowStart: isoTimestamp,
-  windowEnd: isoTimestamp,
+  windowStart: instant,
+  windowEnd: instant,
 };
+
+function hasValidWindow(input: { windowStart: string; windowEnd: string }) {
+  return Date.parse(input.windowStart) < Date.parse(input.windowEnd);
+}
 
 export const maintenanceImpactQuery = z
   .object(maintenanceWindowParameters)
   .strict()
-  .refine((input) => Date.parse(input.windowStart) < Date.parse(input.windowEnd));
+  .refine(hasValidWindow);
 
 const transferResolution = z
   .object({
@@ -89,12 +92,11 @@ export const maintenanceResolution = z.discriminatedUnion('action', [
 
 export const enterMaintenanceBody = z
   .object({
-    windowStart: isoTimestamp,
-    windowEnd: isoTimestamp,
+    ...maintenanceWindowParameters,
     resolutions: z.array(maintenanceResolution),
   })
   .strict()
-  .refine((input) => Date.parse(input.windowStart) < Date.parse(input.windowEnd))
+  .refine(hasValidWindow)
   .refine((input) => {
     const seen = new Set<number>();
     for (const item of input.resolutions) {

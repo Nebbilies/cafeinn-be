@@ -106,7 +106,7 @@ test('room list and maintenance-impact reject invalid query parameters before st
 
 test('room create, patch, and enter-maintenance reject invalid bodies before storage access', async (context) => {
   const base = await serve(createApp(), context);
-  for (const body of [
+  const invalidCreateBodies = [
     {},
     { code: '  ', name: 'A', capacity: 2, hourlyRate: 10, minimumDurationMinutes: 30 },
     { code: 'A'.repeat(11), name: 'A', capacity: 2, hourlyRate: 10, minimumDurationMinutes: 30 },
@@ -116,25 +116,30 @@ test('room create, patch, and enter-maintenance reject invalid bodies before sto
     { code: 'R1', name: 'A', capacity: 2, hourlyRate: 10, minimumDurationMinutes: 0 },
     { code: 'R1', name: 'A', capacity: 2, hourlyRate: 10, minimumDurationMinutes: 65_536 },
     { code: 'R1', name: 'A', capacity: 2, hourlyRate: 10, minimumDurationMinutes: 30, extra: 1 },
-  ]) {
-    const res = await fetch(`${base}/api/v1/rooms`, {
-      method: 'POST',
-      headers: { cookie: VALID_COOKIE, 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    assert.equal(res.status, 400);
-    assert.equal((await res.json()).error.code, 'INVALID_INPUT');
-  }
+  ];
+  await Promise.all(
+    invalidCreateBodies.map(async (body) => {
+      const res = await fetch(`${base}/api/v1/rooms`, {
+        method: 'POST',
+        headers: { cookie: VALID_COOKIE, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      assert.equal(res.status, 400);
+      assert.equal((await res.json()).error.code, 'INVALID_INPUT');
+    }),
+  );
 
-  for (const body of [{}, { status: 'MAINTENANCE' }, { extra: true }]) {
-    const res = await fetch(`${base}/api/v1/rooms/1`, {
-      method: 'PATCH',
-      headers: { cookie: VALID_COOKIE, 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    assert.equal(res.status, 400);
-    assert.equal((await res.json()).error.code, 'INVALID_INPUT');
-  }
+  await Promise.all(
+    [{}, { status: 'MAINTENANCE' }, { extra: true }].map(async (body) => {
+      const res = await fetch(`${base}/api/v1/rooms/1`, {
+        method: 'PATCH',
+        headers: { cookie: VALID_COOKIE, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      assert.equal(res.status, 400);
+      assert.equal((await res.json()).error.code, 'INVALID_INPUT');
+    }),
+  );
 
   // Transfer to source room itself is rejected before DB access
   const selfTransfer = await fetch(`${base}/api/v1/rooms/7/enter-maintenance`, {
@@ -195,14 +200,17 @@ test('room DTO excludes deletedAt, LIKE search escapes wildcards, and sort appen
     'status',
     'updatedAt',
   ]);
-  assert.deepEqual(buildStudyRoomWhere({ search: '50%_\\', status: 'ACTIVE' }), {
-    deletedAt: null,
-    status: 'ACTIVE',
-    OR: [
-      { code: { contains: '50\\%\\_\\\\' } },
-      { name: { contains: '50\\%\\_\\\\' } },
-    ],
-  });
+  assert.deepEqual(
+    buildStudyRoomWhere({ search: String.raw`50%_\a`, status: 'ACTIVE' }),
+    {
+      deletedAt: null,
+      status: 'ACTIVE',
+      OR: [
+        { code: { contains: String.raw`50\%\_\\a` } },
+        { name: { contains: String.raw`50\%\_\\a` } },
+      ],
+    },
+  );
   assert.deepEqual(studyRoomOrderBy('hourlyRate.desc'), [
     { hourlyRate: 'desc' },
     { id: 'asc' },
@@ -285,9 +293,12 @@ test('maintenance notifier deduplicates by email, skips missing email, and logs 
         expectedCheckoutAt: end,
       },
     ],
-    async (mail) => {
-      if (mail.to === 'fail@example.com') throw new TypeError('SMTP offline');
+    (mail) => {
+      if (mail.to === 'fail@example.com') {
+        return Promise.reject(new TypeError('SMTP offline'));
+      }
       sent.push(mail);
+      return Promise.resolve();
     },
     (failure) => failures.push(failure),
   );
@@ -330,6 +341,14 @@ test('OpenAPI documents all study-room endpoints with staff cookie security and 
     document.paths['/api/v1/rooms/{id}/enter-maintenance'].post.description;
   assert.match(enterDescription, /after commit/i);
   assert.match(enterDescription, /204/);
+  assert.equal(
+    document.paths['/api/v1/rooms'].post.responses['409'].content['application/json'].example.error.code,
+    'ROOM_CODE_EXISTS',
+  );
+  assert.equal(
+    document.paths['/api/v1/rooms/{id}/enter-maintenance'].post.responses['409'].content['application/json'].example.error.code,
+    'ROOM_MAINTENANCE_PLAN_CHANGED',
+  );
 
   const uiResponse = await fetch(`${base}/api-docs/`);
   assert.equal(uiResponse.status, 200);

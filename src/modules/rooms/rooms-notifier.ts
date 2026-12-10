@@ -89,18 +89,24 @@ export async function notifyMaintenanceCustomers(
     else grouped.set(key, { recipient: trimmed, items: [item] });
   }
 
-  for (const { recipient, items: recipientItems } of grouped.values()) {
-    const message = buildMessage(recipientItems);
-    try {
-      await sender({ to: recipient, subject: message.subject, text: message.text });
-    } catch (error) {
-      logFailure({
-        roomId,
-        bookingIds: recipientItems.map((entry) => entry.bookingId),
-        recipient,
-        resolution: summarizeResolution(recipientItems),
-        errorClass: error instanceof Error ? error.name : 'UnknownError',
-      });
-    }
-  }
+  await Promise.all(
+    [...grouped.values()].map(async ({ recipient, items: recipientItems }) => {
+      const message = buildMessage(recipientItems);
+      try {
+        await sender({
+          to: recipient,
+          subject: message.subject,
+          text: message.text,
+        });
+      } catch (error) {
+        logFailure({
+          roomId,
+          bookingIds: recipientItems.map((entry) => entry.bookingId),
+          recipient,
+          resolution: summarizeResolution(recipientItems),
+          errorClass: error instanceof Error ? error.name : 'UnknownError',
+        });
+      }
+    }),
+  );
 }

@@ -1,10 +1,11 @@
 import { Prisma } from '../../generated/prisma/client.ts';
 import { ApiError } from '../../common/api-error.ts';
 import { audit } from '../../common/audit/audit.ts';
-import { transaction } from '../../database/transaction.ts';
+import { type Transaction, transaction } from '../../database/transaction.ts';
 import { authorize } from '../auth/auth.service.ts';
 import {
   cancelHeldBookingForMaintenance,
+  type HeldBookingMaintenanceSummary,
   listOverlappingHeldBookings,
   lockBookings,
   transferHeldBookingForMaintenance,
@@ -12,6 +13,7 @@ import {
 import {
   ROOMS_MANAGE_PERMISSION,
   STUDY_ROOM_ENTITY_TYPE,
+  type TimeWindow,
 } from './rooms.constants.ts';
 import {
   type MailSender,
@@ -39,6 +41,7 @@ import {
   softDeleteStudyRoomRecord,
   studyRoomAuditState,
   studyRoomDto,
+  type StudyRoomRecord,
   updateStudyRoomRecord,
   updateStudyRoomStatusRecord,
 } from './rooms.repository.ts';
@@ -46,6 +49,7 @@ import type {
   CreateStudyRoomInput,
   EnterMaintenanceInput,
   MaintenanceImpactQuery,
+  MaintenanceResolutionInput,
   PatchStudyRoomInput,
   RoomListQuery,
 } from './rooms.schema.ts';
@@ -55,6 +59,28 @@ function isUniqueConstraintError(error: unknown): boolean {
     error instanceof Prisma.PrismaClientKnownRequestError &&
     error.code === 'P2002'
   );
+}
+
+async function withUniqueRoomCode<T>(
+  tx: Transaction,
+  code: string | undefined,
+  excludeId: number | undefined,
+  write: () => Promise<T>,
+): Promise<T> {
+  if (code !== undefined) {
+    const existing = await findStudyRoomByCode(tx, code);
+    if (existing !== null && existing.id !== excludeId) {
+      throw new ApiError(409, 'ROOM_CODE_EXISTS');
+    }
+  }
+  try {
+    return await write();
+  } catch (error) {
+    if (isUniqueConstraintError(error)) {
+      throw new ApiError(409, 'ROOM_CODE_EXISTS');
+    }
+    throw error;
+  }
 }
 
 export function listRooms(token: string, query: RoomListQuery) {
@@ -76,10 +102,7 @@ export function roomDetail(token: string, id: number) {
 export function createRoom(token: string, input: CreateStudyRoomInput) {
   return transaction(async (tx) => {
     const actor = await authorize(tx, token, ROOMS_MANAGE_PERMISSION);
-    const existing = await findStudyRoomByCode(tx, input.code);
-    if (existing) throw new ApiError(409, 'ROOM_CODE_EXISTS');
-
-    try {
+    return withUniqueRoomCode(tx, input.code, undefined, async () => {
       const created = await createStudyRoomRecord(tx, input);
       await audit(tx, {
         employeeId: actor.id,
@@ -89,12 +112,7 @@ export function createRoom(token: string, input: CreateStudyRoomInput) {
         details: { after: studyRoomAuditState(created) },
       });
       return studyRoomDto(created);
-    } catch (error) {
-      if (isUniqueConstraintError(error)) {
-        throw new ApiError(409, 'ROOM_CODE_EXISTS');
-      }
-      throw error;
-    }
+    });
   });
 }
 
@@ -109,14 +127,11 @@ export function updateRoom(
     const before = await findLiveStudyRoom(tx, id);
     if (!before) throw new ApiError(404, 'ROOM_NOT_FOUND');
 
-    if (input.code !== undefined && input.code !== before.code) {
-      const existing = await findStudyRoomByCode(tx, input.code);
-      if (existing && existing.id !== id) {
-        throw new ApiError(409, 'ROOM_CODE_EXISTS');
-      }
-    }
-
-    try {
+    const candidateCode =
+      input.code !== undefined && input.code !== before.code
+        ? input.code
+        : undefined;
+    return withUniqueRoomCode(tx, candidateCode, id, async () => {
       const updated = await updateStudyRoomRecord(tx, id, input);
       await audit(tx, {
         employeeId: actor.id,
@@ -129,12 +144,7 @@ export function updateRoom(
         },
       });
       return studyRoomDto(updated);
-    } catch (error) {
-      if (isUniqueConstraintError(error)) {
-        throw new ApiError(409, 'ROOM_CODE_EXISTS');
-      }
-      throw error;
-    }
+    });
   });
 }
 
@@ -184,11 +194,13 @@ export function previewMaintenanceImpact(
     const room = await findLiveStudyRoom(tx, id);
     if (!room) throw new ApiError(404, 'ROOM_NOT_FOUND');
 
-    const windowStart = new Date(query.windowStart);
-    const windowEnd = new Date(query.windowEnd);
+    const window: TimeWindow = {
+      start: new Date(query.windowStart),
+      end: new Date(query.windowEnd),
+    };
     const [bookings, rentals] = await Promise.all([
-      listOverlappingHeldBookings(tx, id, windowStart, windowEnd),
-      listOverlappingActiveRentals(tx, id, windowEnd),
+      listOverlappingHeldBookings(tx, id, window),
+      listOverlappingActiveRentals(tx, id, window.end),
     ]);
 
     return {
@@ -198,8 +210,8 @@ export function previewMaintenanceImpact(
         name: room.name,
         status: room.status,
       },
-      windowStart: windowStart.toISOString(),
-      windowEnd: windowEnd.toISOString(),
+      windowStart: window.start.toISOString(),
+      windowEnd: window.end.toISOString(),
       bookings: bookings.map((booking) => ({
         id: booking.id,
         contactName: booking.contactName,
@@ -218,20 +230,129 @@ export function previewMaintenanceImpact(
   }, 'RepeatableRead');
 }
 
+async function applyMaintenanceResolution(
+  tx: Transaction,
+  sourceRoom: StudyRoomRecord,
+  actorId: number,
+  resolution: MaintenanceResolutionInput,
+  booking: HeldBookingMaintenanceSummary,
+): Promise<MaintenanceNotificationItem> {
+  if (resolution.action === 'CANCEL') {
+    await cancelHeldBookingForMaintenance(tx, {
+      bookingId: booking.id,
+      reason: resolution.reason,
+      actorId,
+    });
+    return {
+      kind: 'CANCEL',
+      bookingId: booking.id,
+      recipient: booking.email,
+      sourceRoomCode: sourceRoom.code,
+      sourceRoomName: sourceRoom.name,
+      reason: resolution.reason,
+      expectedCheckinAt: booking.expectedCheckinAt,
+      expectedCheckoutAt: booking.expectedCheckoutAt,
+    };
+  }
+
+  const targetRoom = await findStudyRoomById(tx, resolution.targetRoomId);
+  if (!targetRoom || targetRoom.deletedAt !== null) {
+    throw new ApiError(422, 'ROOM_UNAVAILABLE');
+  }
+  assertRoomServiceable(targetRoom);
+  assertRoomCapacity(targetRoom, booking.guestCount);
+
+  const conflict = await hasHalfOpenTargetConflict(
+    tx,
+    targetRoom.id,
+    { start: booking.expectedCheckinAt, end: booking.expectedCheckoutAt },
+    booking.id,
+  );
+  if (conflict) throw new ApiError(409, 'BOOKING_SLOT_TAKEN');
+
+  await transferHeldBookingForMaintenance(tx, {
+    bookingId: booking.id,
+    targetRoomId: targetRoom.id,
+    actorId,
+  });
+  return {
+    kind: 'TRANSFER',
+    bookingId: booking.id,
+    recipient: booking.email,
+    sourceRoomCode: sourceRoom.code,
+    sourceRoomName: sourceRoom.name,
+    targetRoomCode: targetRoom.code,
+    targetRoomName: targetRoom.name,
+    expectedCheckinAt: booking.expectedCheckinAt,
+    expectedCheckoutAt: booking.expectedCheckoutAt,
+  };
+}
+
+/** Applies resolutions sequentially so later transfers see earlier in-batch transfers. */
+async function applyMaintenanceResolutions(
+  tx: Transaction,
+  sourceRoom: StudyRoomRecord,
+  actorId: number,
+  resolutions: readonly MaintenanceResolutionInput[],
+  affectedById: ReadonlyMap<number, HeldBookingMaintenanceSummary>,
+  index = 0,
+  collected: MaintenanceNotificationItem[] = [],
+): Promise<MaintenanceNotificationItem[]> {
+  const resolution = resolutions[index];
+  if (!resolution) return collected;
+  const booking = affectedById.get(resolution.bookingId);
+  if (!booking) throw new ApiError(409, 'ROOM_MAINTENANCE_PLAN_CHANGED');
+  collected.push(
+    await applyMaintenanceResolution(tx, sourceRoom, actorId, resolution, booking),
+  );
+  return applyMaintenanceResolutions(
+    tx,
+    sourceRoom,
+    actorId,
+    resolutions,
+    affectedById,
+    index + 1,
+    collected,
+  );
+}
+
+async function lockAndVerifyAffectedBookings(
+  tx: Transaction,
+  roomId: number,
+  window: TimeWindow,
+  resolutions: readonly MaintenanceResolutionInput[],
+): Promise<Map<number, HeldBookingMaintenanceSummary>> {
+  const initialAffected = await listOverlappingHeldBookings(tx, roomId, window);
+  await lockBookings(tx, [
+    ...initialAffected.map((booking) => booking.id),
+    ...resolutions.map((resolution) => resolution.bookingId),
+  ]);
+
+  const affected = await listOverlappingHeldBookings(tx, roomId, window);
+  const affectedById = new Map(affected.map((booking) => [booking.id, booking]));
+  const matches =
+    affectedById.size === resolutions.length &&
+    resolutions.every((resolution) => affectedById.has(resolution.bookingId));
+  if (!matches) throw new ApiError(409, 'ROOM_MAINTENANCE_PLAN_CHANGED');
+  return affectedById;
+}
+
 export async function enterMaintenance(
   token: string,
   id: number,
   input: EnterMaintenanceInput,
   sender?: MailSender,
 ): Promise<void> {
-  for (const resolution of input.resolutions) {
-    if (resolution.action === 'TRANSFER' && resolution.targetRoomId === id) {
-      throw new ApiError(400, 'INVALID_INPUT');
-    }
-  }
+  const selfTransfer = input.resolutions.some(
+    (resolution) =>
+      resolution.action === 'TRANSFER' && resolution.targetRoomId === id,
+  );
+  if (selfTransfer) throw new ApiError(400, 'INVALID_INPUT');
 
-  const windowStart = new Date(input.windowStart);
-  const windowEnd = new Date(input.windowEnd);
+  const window: TimeWindow = {
+    start: new Date(input.windowStart),
+    end: new Date(input.windowEnd),
+  };
   const targetRoomIds = input.resolutions
     .filter((item) => item.action === 'TRANSFER')
     .map((item) => item.targetRoomId);
@@ -246,100 +367,27 @@ export async function enterMaintenance(
       throw new ApiError(409, 'ROOM_ALREADY_IN_MAINTENANCE');
     }
 
-    const activeRentals = await listOverlappingActiveRentals(tx, id, windowEnd);
+    const activeRentals = await listOverlappingActiveRentals(tx, id, window.end);
     if (
       activeRentals.length > 0 ||
-      (await hasUnclosedCheckedInBooking(tx, id, windowStart, windowEnd))
+      (await hasUnclosedCheckedInBooking(tx, id, window))
     ) {
       throw new ApiError(409, 'ROOM_IN_USE');
     }
 
-    const initialAffected = await listOverlappingHeldBookings(
+    const affectedById = await lockAndVerifyAffectedBookings(
       tx,
       id,
-      windowStart,
-      windowEnd,
+      window,
+      input.resolutions,
     );
-    const lockIds = [
-      ...initialAffected.map((booking) => booking.id),
-      ...input.resolutions.map((resolution) => resolution.bookingId),
-    ];
-    await lockBookings(tx, lockIds);
-
-    const affected = await listOverlappingHeldBookings(
+    const plannedNotifications = await applyMaintenanceResolutions(
       tx,
-      id,
-      windowStart,
-      windowEnd,
+      sourceRoom,
+      actor.id,
+      input.resolutions,
+      affectedById,
     );
-    const affectedById = new Map(
-      affected.map((booking) => [booking.id, booking]),
-    );
-    if (
-      affectedById.size !== input.resolutions.length ||
-      input.resolutions.some(
-        (resolution) => !affectedById.has(resolution.bookingId),
-      )
-    ) {
-      throw new ApiError(409, 'ROOM_MAINTENANCE_PLAN_CHANGED');
-    }
-
-    const plannedNotifications: MaintenanceNotificationItem[] = [];
-    for (const resolution of input.resolutions) {
-      const booking = affectedById.get(resolution.bookingId);
-      if (!booking) throw new ApiError(409, 'ROOM_MAINTENANCE_PLAN_CHANGED');
-
-      if (resolution.action === 'TRANSFER') {
-        const targetRoom = await findStudyRoomById(tx, resolution.targetRoomId);
-        if (!targetRoom || targetRoom.deletedAt !== null) {
-          throw new ApiError(422, 'ROOM_UNAVAILABLE');
-        }
-        assertRoomServiceable(targetRoom);
-        assertRoomCapacity(targetRoom, booking.guestCount);
-
-        const conflict = await hasHalfOpenTargetConflict(
-          tx,
-          targetRoom.id,
-          booking.expectedCheckinAt,
-          booking.expectedCheckoutAt,
-          booking.id,
-        );
-        if (conflict) throw new ApiError(409, 'BOOKING_SLOT_TAKEN');
-
-        await transferHeldBookingForMaintenance(tx, {
-          bookingId: booking.id,
-          targetRoomId: targetRoom.id,
-          actorId: actor.id,
-        });
-        plannedNotifications.push({
-          kind: 'TRANSFER',
-          bookingId: booking.id,
-          recipient: booking.email,
-          sourceRoomCode: sourceRoom.code,
-          sourceRoomName: sourceRoom.name,
-          targetRoomCode: targetRoom.code,
-          targetRoomName: targetRoom.name,
-          expectedCheckinAt: booking.expectedCheckinAt,
-          expectedCheckoutAt: booking.expectedCheckoutAt,
-        });
-      } else {
-        await cancelHeldBookingForMaintenance(tx, {
-          bookingId: booking.id,
-          reason: resolution.reason,
-          actorId: actor.id,
-        });
-        plannedNotifications.push({
-          kind: 'CANCEL',
-          bookingId: booking.id,
-          recipient: booking.email,
-          sourceRoomCode: sourceRoom.code,
-          sourceRoomName: sourceRoom.name,
-          reason: resolution.reason,
-          expectedCheckinAt: booking.expectedCheckinAt,
-          expectedCheckoutAt: booking.expectedCheckoutAt,
-        });
-      }
-    }
 
     await updateStudyRoomStatusRecord(tx, id, 'MAINTENANCE');
     await audit(tx, {
@@ -350,8 +398,8 @@ export async function enterMaintenance(
       details: {
         before: { status: sourceRoom.status },
         after: { status: 'MAINTENANCE' },
-        windowStart: windowStart.toISOString(),
-        windowEnd: windowEnd.toISOString(),
+        windowStart: window.start.toISOString(),
+        windowEnd: window.end.toISOString(),
       },
     });
 
