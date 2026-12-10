@@ -9,7 +9,7 @@ import {
   PROGRAM_STATUSES,
 } from "./constants/program.constants.ts";
 import type { BatchInput, CreateBatch } from "./programs.schema.ts";
-import { lockAreas, requireArea } from "./programs.repository.ts";
+import { lockAreas, requireAcousticArea } from "../tables/tables.public.ts";
 import {
   previewOccurrences,
   readBatch,
@@ -22,7 +22,7 @@ export function preview(token: string, rawInput: BatchInput) {
     await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
     const input = normalizeBatch(rawInput);
     await lockAreas(tx, [input.areaId]);
-    await requireArea(tx, input.areaId);
+    await requireAcousticArea(tx, input.areaId);
     const occurrences = await previewOccurrences(tx, input);
     const validDates = occurrences
       .filter((row) => row.conflictProgramIds.length === 0)
@@ -41,7 +41,7 @@ export function create(token: string, request: CreateBatch) {
     const input = normalizeBatch(request.input);
     const selectedRows = selectedOccurrences(input, request.selectedDates);
     await lockAreas(tx, [input.areaId]);
-    await requireArea(tx, input.areaId);
+    await requireAcousticArea(tx, input.areaId);
     const occurrences = await previewOccurrences(tx, input);
     const selected = new Set(request.selectedDates);
     const chosen = occurrences.filter((row) => selected.has(row.date));

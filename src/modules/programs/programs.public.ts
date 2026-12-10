@@ -1,11 +1,10 @@
 import { ApiError } from "../../common/api-error.ts";
 import type { Transaction } from "../../database/transaction.ts";
+import { lockAreas, requireAcousticArea } from "../tables/tables.public.ts";
 import {
   findConflicts,
   findProgram,
-  lockAreas,
   lockProgram,
-  requireArea,
 } from "./programs.repository.ts";
 
 /** Call after authorizing the actor. Hold these locks until the caller's transaction commits.
@@ -31,7 +30,7 @@ export async function assertProgramAvailability(
   exceptId?: number,
 ) {
   // Caller must already hold the scope area lock. This is not a stand-alone check/write protocol.
-  await requireArea(tx, input.areaId);
+  await requireAcousticArea(tx, input.areaId);
   if (
     (
       await findConflicts(
