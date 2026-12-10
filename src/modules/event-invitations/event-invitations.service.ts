@@ -99,16 +99,16 @@ function deliveryDto(journal: DeliveryJournalEntry | undefined, now = new Date()
   };
 }
 
+function effectiveInvitationStatus(status: InvitationStatus, deadline: Date, now: Date) {
+  return status === "PENDING" && deadline <= now ? "EXPIRED" : status;
+}
+
 function dto(
   row: InvitationApiRow,
   journal?: DeliveryJournalEntry,
   response?: { createdAt: Date; details: unknown } | null,
   now = new Date(),
 ) {
-  const status =
-    row.status === "PENDING" && row.responseDeadline <= now
-      ? "EXPIRED"
-      : row.status;
   return {
     id: row.id,
     programId: row.programId,
@@ -119,7 +119,7 @@ function dto(
     content: row.content,
     fee: Number(row.fee),
     responseDeadline: row.responseDeadline.toISOString(),
-    status,
+    status: effectiveInvitationStatus(row.status, row.responseDeadline, now),
     respondedAt: response
       ? responseTime(response.details, response.createdAt)
       : null,
@@ -129,8 +129,9 @@ function dto(
 }
 
 type DeliveryAttemptResult = {
-  journal?: DeliveryJournalEntry;
+  delivery?: ReturnType<typeof deliveryDto>;
   warning?: InvitationDeliveryWarning;
+  startFailure?: { error: unknown };
 };
 
 async function readAfterDelivery(
@@ -143,12 +144,11 @@ async function readAfterDelivery(
     const current = await detail(token, program, previous.id);
     return { ...current, ...(attempt.warning && { deliveryWarning: attempt.warning }) };
   } catch {
-    const delivery = attempt.journal
-      ? deliveryDto(attempt.journal)
-      : { ...previous.delivery, status: "UNKNOWN" as const };
+    const now = new Date();
     return {
       ...previous,
-      delivery,
+      status: effectiveInvitationStatus(previous.status, new Date(previous.responseDeadline), now),
+      delivery: attempt.delivery ?? { ...previous.delivery, status: "UNKNOWN" as const },
       deliveryWarning: attempt.warning ?? INVITATION_DELIVERY_WARNINGS.state,
     };
   }
@@ -324,7 +324,7 @@ async function claimDelivery(
   id: number,
   employeeId: number,
   confirmUncertainAttempt?: number,
-): Promise<DeliveryClaim | null> {
+): Promise<{ claim: DeliveryClaim; journal: DeliveryJournalEntry } | null> {
   return transaction(async (tx) => {
     const initial = await repository.findInvitation(tx, id);
     if (!initial)
@@ -352,7 +352,7 @@ async function claimDelivery(
     if (!deliveryMayBeClaimed(status, confirmUncertainAttempt !== undefined)) return null;
     const claimId = randomUUID(),
       attempt = last.attempt + 1;
-    const claim: DeliveryJournalEntry = {
+    const journal: DeliveryJournalEntry = {
       ...last,
       state: "CLAIMED",
       attempt,
@@ -362,16 +362,19 @@ async function claimDelivery(
       ).toISOString(),
       changedAt: now.toISOString(),
     };
-    await repository.appendDeliveryJournal(tx, id, claim, employeeId);
+    await repository.appendDeliveryJournal(tx, id, journal, employeeId);
     return {
-      id,
-      claimId,
-      attempt,
-      recipient: last.recipient,
-      subject: last.subject,
-      context: last.context,
-      acceptSeed: invitation.acceptToken,
-      declineSeed: invitation.declineToken,
+      journal,
+      claim: {
+        id,
+        claimId,
+        attempt,
+        recipient: last.recipient,
+        subject: last.subject,
+        context: last.context,
+        acceptSeed: invitation.acceptToken,
+        declineSeed: invitation.declineToken,
+      },
     };
   });
 }
@@ -448,26 +451,42 @@ async function attemptDelivery(
   mailer: typeof sendMail,
   confirmUncertainAttempt?: number,
 ): Promise<DeliveryAttemptResult> {
-  const claim = await claimDelivery(id, employeeId, confirmUncertainAttempt);
-  if (!claim) return {};
+  const claimed = await claimDelivery(id, employeeId, confirmUncertainAttempt);
+  if (!claimed) return {};
+  const { claim, journal } = claimed;
+  const attempt: DeliveryAttemptResult = {
+    delivery: { ...deliveryDto(journal), status: "UNKNOWN" },
+  };
 
   let submission: Promise<DeliveryOutcome> | undefined;
   try {
     await transaction(async (tx) => {
       await repository.lockInvitation(tx, claim.id);
       const latest = await repository.latestDeliveryJournal(tx, claim.id);
-      if (!deliveryOutcomeMatches(latest, claim.claimId) || deliveryStatus(latest, new Date()) !== "CLAIMED") return;
+      if (!deliveryOutcomeMatches(latest, claim.claimId)) return;
+      const invitation = await repository.findInvitation(tx, claim.id);
+      const now = new Date();
+      if (!invitation || !canUseInvitation(invitation, now) || deliveryStatus(latest, now) !== "CLAIMED") return;
 
       // Start the mailer under the same row lock used to replace claims.
       // The transaction releases the lock without waiting for SMTP's reply.
       submission = submitInvitationEmail(claim, mailer);
     });
-    if (!submission) return {};
-    return { journal: await completeDelivery(claim, await submission, employeeId) };
   } catch (error) {
-    if (!submission) throw error;
-    return { warning: INVITATION_DELIVERY_WARNINGS.outcome };
+    if (!submission) {
+      attempt.startFailure = { error };
+      attempt.warning = INVITATION_DELIVERY_WARNINGS.claim;
+    }
   }
+  // A claim that never started SMTP is a confirmed failure. Completion checks ownership again.
+  try {
+    const outcome = submission ? await submission : "FAILED";
+    const recorded = await completeDelivery(claim, outcome, employeeId);
+    if (recorded) attempt.delivery = deliveryDto(recorded);
+  } catch {
+    attempt.warning = submission ? INVITATION_DELIVERY_WARNINGS.outcome : INVITATION_DELIVERY_WARNINGS.claim;
+  }
+  return attempt;
 }
 export async function retry(
   token: string,
@@ -490,6 +509,7 @@ export async function retry(
     return { actorId: actor.id, invitation: dto(found.row, found.delivery, found.response) };
   }, "RepeatableRead");
   const attempt = await attemptDelivery(id, previous.actorId, mailer, confirmUncertainAttempt);
+  if (attempt.startFailure) throw attempt.startFailure.error;
   return readAfterDelivery(token, program, previous.invitation, attempt);
 }
 export async function withdraw(
@@ -635,18 +655,19 @@ export async function respond(
       };
     }
     const prior = firstResponseDecision("PENDING", action);
-    const now = new Date();
+    let now = new Date();
     requireAvailableResponse(invitation, now);
     if (action === "accept") {
-      if (
-        await repository.hasConfirmedConflict(tx, {
-          artistId: invitation.artistId,
-          invitationId: id,
-          startsAt: invitation.startsAt,
-          endsAt: invitation.endsAt,
-          now,
-        })
-      )
+      const conflict = await repository.hasConfirmedConflict(tx, {
+        artistId: invitation.artistId,
+        invitationId: id,
+        startsAt: invitation.startsAt,
+        endsAt: invitation.endsAt,
+        now,
+      });
+      now = new Date();
+      requireAvailableResponse(invitation, now);
+      if (conflict)
         throw api(
           409,
           "ARTIST_TIME_CONFLICT",

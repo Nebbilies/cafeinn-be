@@ -150,7 +150,10 @@ function mockInvitationDatabase(context: TestContext,initialStatus:'PENDING'|'AC
     failClaim?: boolean;
     failAcceptedOutcome?: boolean;
     failDetail?: boolean;
+    failNextCommit?: boolean;
     onArtistLock?: () => void;
+    onInvitationLock?: () => void;
+    onAssignmentConflictQuery?: () => void;
     afterClaimCommit?: (claim: DeliveryJournalEntry) => Promise<void>;
   } = {};
   if(seedInvitation||initialStatus!=='PENDING'||deadline!=='2030-01-01T11:00:00.000Z')state.invitation={id:42,programId:2,artistId:7,startsAt:new Date('2030-01-01T12:30:00.000Z'),endsAt:new Date('2030-01-01T13:30:00.000Z'),content:'Acoustic set',fee:0,responseDeadline:new Date(deadline),acceptToken:'1'.repeat(64),declineToken:'2'.repeat(64),status:initialStatus,createdAt:new Date('2029-01-01T00:00:00Z'),updatedAt:new Date('2029-01-01T00:00:00Z')};
@@ -163,6 +166,7 @@ function mockInvitationDatabase(context: TestContext,initialStatus:'PENDING'|'AC
       const sql = query.join('');
       if (sql.includes('WITH filtered')) rawQueryCount++;
       if (sql.includes('FROM artists') && sql.includes('FOR UPDATE')) controls.onArtistLock?.();
+      if (sql.includes('FROM artist_invitations') && sql.includes('FOR UPDATE')) controls.onInvitationLock?.();
       return rawRows;
     },
     authSession:{findUnique:async(args:{select?:unknown})=>args.select?{employeeId:1}:session,update:async()=>session},
@@ -179,7 +183,12 @@ function mockInvitationDatabase(context: TestContext,initialStatus:'PENDING'|'AC
       create:async(args:{data:Record<string,unknown>})=>{state.invitation={...args.data,id:42,createdAt:new Date(),updatedAt:new Date()};return state.invitation;},
       updateMany:async(args:{where:{status?:string};data:{status:string}})=>{if(state.invitation&&(!args.where.status||state.invitation.status===args.where.status)){state.invitation.status=args.data.status;return {count:1};}return {count:0};},
     },
-    artistAssignment:{findFirst:async()=>null},
+    artistAssignment: {
+      findFirst: async () => {
+        controls.onAssignmentConflictQuery?.();
+        return null;
+      },
+    },
     auditLog:{
       findFirst:async(args:{where?:{entityType?:string;action?:string}})=>{
         const matches=state.audit.filter((row)=>row.entityType===args.where?.entityType&&(!args.where?.action||row.action===args.where.action));
@@ -202,6 +211,10 @@ function mockInvitationDatabase(context: TestContext,initialStatus:'PENDING'|'AC
   const transaction = context.mock.fn(async (work: (tx: Prisma.TransactionClient) => Promise<unknown>) => {
     const auditCount = state.audit.length;
     const result = await work(fakeTx as unknown as Prisma.TransactionClient);
+    if (controls.failNextCommit) {
+      controls.failNextCommit = false;
+      throw new Error('Cannot commit the SMTP preflight transaction');
+    }
     const claim = state.audit.slice(auditCount)
       .filter((entry) => entry.entityType === 'ArtistInvitationDelivery')
       .map((entry) => entry.details as DeliveryJournalEntry)
@@ -231,6 +244,8 @@ const performance = {
   fee: 0,
   responseDeadline: '2030-01-01T12:15:00Z',
 };
+
+const beforeResponseDeadline = '2030-01-01T12:14:30Z';
 
 test('actual invitation service preserves PENDING after SMTP failure and retries the same offer and links',async(context)=>{
   useInvitationClock(context);
@@ -359,7 +374,7 @@ test('a replaced delivery claim cannot start SMTP', async (context) => {
 });
 
 test('retry returns the committed delivery outcome when the final detail read fails', async (context) => {
-  useInvitationClock(context);
+  useInvitationClock(context, beforeResponseDeadline);
   process.env.EVENT_INVITATION_SECRET = 'f'.repeat(64);
   process.env.PUBLIC_APP_ORIGIN = 'https://events.example';
   const { state, controls } = mockInvitationDatabase(context);
@@ -370,7 +385,10 @@ test('retry returns the committed delivery outcome when the final detail read fa
   });
   assert.equal(created.delivery.status, 'FAILED');
 
-  const mailer = context.mock.fn<typeof sendMail>(async () => { controls.failDetail = true; });
+  const mailer = context.mock.fn<typeof sendMail>(async () => {
+    context.mock.timers.setTime(Date.parse(performance.responseDeadline));
+    controls.failDetail = true;
+  });
   controls.failClaim = true;
   await assert.rejects(retryInvitationService(staffToken, 2, created.id, { mailer }), /Cannot persist invitation delivery journal/);
   assert.equal(mailer.mock.callCount(), 0);
@@ -378,6 +396,7 @@ test('retry returns the committed delivery outcome when the final detail read fa
   controls.failClaim = false;
   const retried = await retryInvitationService(staffToken, 2, created.id, { mailer });
   assert.equal(retried.id, created.id);
+  assert.equal(retried.status, 'EXPIRED');
   assert.equal(retried.delivery.status, 'SENT');
   assert.equal(retried.delivery.attempts, 2);
   assert.equal(retried.deliveryWarning?.code, 'DELIVERY_STATE_UNAVAILABLE');
@@ -386,10 +405,97 @@ test('retry returns the committed delivery outcome when the final detail read fa
   assert.equal(state.audit.filter((entry) => entry.action === 'INVITATION_SENT').length, 1);
 });
 
+test('delivery fallback preserves the committed attempt when both journal update and detail read fail', async (context) => {
+  useInvitationClock(context);
+  process.env.EVENT_INVITATION_SECRET = 'f'.repeat(64);
+  process.env.PUBLIC_APP_ORIGIN = 'https://events.example';
+  const { state, controls } = mockInvitationDatabase(context);
+  context.after(disconnectDatabase);
+  controls.failAcceptedOutcome = true;
+  const mailer = context.mock.fn<typeof sendMail>(async () => { controls.failDetail = true; });
+
+  const created = await createInvitationService('a'.repeat(64), 2, performance, mailer);
+  const journal = state.audit.at(-1)?.details as DeliveryJournalEntry;
+  assert.equal(mailer.mock.callCount(), 1);
+  assert.equal(journal.state, 'CLAIMED');
+  assert.equal(journal.attempt, 1);
+  assert.equal(created.delivery.status, 'UNKNOWN');
+  assert.equal(created.deliveryWarning?.code, 'DELIVERY_OUTCOME_UNRECORDED');
+  assert.ok(created.deliveryWarning?.message);
+  assert.equal(created.delivery.attempts, journal.attempt);
+});
+
+test('SMTP outcome is recorded when the preflight commit fails after submission starts', async (context) => {
+  useInvitationClock(context);
+  process.env.EVENT_INVITATION_SECRET = 'f'.repeat(64);
+  process.env.PUBLIC_APP_ORIGIN = 'https://events.example';
+  const { state, controls } = mockInvitationDatabase(context);
+  context.after(disconnectDatabase);
+  const mailer = context.mock.fn<typeof sendMail>(async () => {
+    controls.failNextCommit = true;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  });
+
+  const created = await createInvitationService('a'.repeat(64), 2, performance, mailer);
+  assert.equal(controls.failNextCommit, false);
+  assert.equal(mailer.mock.callCount(), 1);
+  assert.equal(created.delivery.status, 'SENT');
+  assert.equal(created.delivery.attempts, 1);
+  assert.equal(created.deliveryWarning, undefined);
+  assert.equal(state.audit.filter((entry) => entry.action === 'INVITATION_SENT').length, 1);
+});
+
+test('a database failure before calling SMTP allows retry without uncertain-send confirmation', async (context) => {
+  useInvitationClock(context);
+  process.env.EVENT_INVITATION_SECRET = 'f'.repeat(64);
+  process.env.PUBLIC_APP_ORIGIN = 'https://events.example';
+  const { controls } = mockInvitationDatabase(context);
+  context.after(disconnectDatabase);
+  controls.afterClaimCommit = async () => {
+    controls.afterClaimCommit = undefined;
+    controls.onInvitationLock = () => {
+      controls.onInvitationLock = undefined;
+      throw new Error('Cannot lock the invitation before SMTP submission');
+    };
+  };
+  const staffToken = 'a'.repeat(64);
+  const mailer = context.mock.fn<typeof sendMail>(async () => {});
+
+  const created = await createInvitationService(staffToken, 2, performance, mailer);
+  assert.equal(mailer.mock.callCount(), 0);
+  assert.equal(created.delivery.status, 'FAILED');
+  assert.equal(created.deliveryWarning?.code, 'DELIVERY_ATTEMPT_UNAVAILABLE');
+  assert.ok(created.deliveryWarning?.message);
+
+  const retried = await retryInvitationService(staffToken, 2, created.id, { mailer });
+  assert.equal(retried.delivery.status, 'SENT');
+  assert.equal(mailer.mock.callCount(), 1);
+});
+
+test('SMTP does not start when the invitation expires after the claim commits', async (context) => {
+  useInvitationClock(context, beforeResponseDeadline);
+  process.env.EVENT_INVITATION_SECRET = 'f'.repeat(64);
+  process.env.PUBLIC_APP_ORIGIN = 'https://events.example';
+  const { state, controls } = mockInvitationDatabase(context);
+  context.after(disconnectDatabase);
+  const deadline = Date.parse(performance.responseDeadline);
+  controls.afterClaimCommit = async (claim) => {
+    assert.ok(Date.parse(claim.leaseExpiresAt!) > deadline);
+    context.mock.timers.setTime(deadline);
+  };
+  const mailer = context.mock.fn<typeof sendMail>(async () => {});
+
+  const created = await createInvitationService('a'.repeat(64), 2, performance, mailer);
+  assert.equal(created.status, 'EXPIRED');
+  assert.equal(created.delivery.attempts, 1);
+  assert.equal(mailer.mock.callCount(), 0);
+  assert.equal(state.audit.filter((entry) => entry.action === 'INVITATION_SENT').length, 0);
+});
+
 test('creation checks the deadline after waiting for artist locks', async (context) => {
   process.env.EVENT_INVITATION_SECRET = 'f'.repeat(64);
   process.env.PUBLIC_APP_ORIGIN = 'https://events.example';
-  useInvitationClock(context, '2030-01-01T12:14:30Z');
+  useInvitationClock(context, beforeResponseDeadline);
   const { state, controls } = mockInvitationDatabase(context);
   context.after(disconnectDatabase);
   controls.onArtistLock = () => context.mock.timers.setTime(new Date('2030-01-01T12:15:00Z').getTime());
@@ -474,6 +580,29 @@ test('expired invitations reject both preview and confirmation without writing a
   }
   assert.equal(state.invitation?.status, 'PENDING');
   assert.equal(state.audit.length, 0);
+});
+
+test('an acceptance is rejected when the response deadline passes during the conflict query', async (context) => {
+  const deadline = '2030-01-01T11:00:00.000Z';
+  useInvitationClock(context, '2030-01-01T10:59:59.900Z');
+  process.env.EVENT_INVITATION_SECRET = 'e'.repeat(64);
+  process.env.PUBLIC_APP_ORIGIN = 'https://events.example';
+  const { state, controls } = mockInvitationDatabase(context, 'PENDING', deadline, true);
+  context.after(disconnectDatabase);
+  const conflictQuery = context.mock.fn(() => context.mock.timers.setTime(Date.parse(deadline)));
+  controls.onAssignmentConflictQuery = conflictQuery;
+  const token = responseToken(42, 'accept', '1'.repeat(64));
+  const base = await serve(createApp(), context);
+
+  const response = await fetch(`${base}/invitation-response/42/accept`, {
+    method: 'POST', body: new URLSearchParams({ token }),
+  });
+  const html = await response.text();
+  assert.equal(conflictQuery.mock.callCount(), 1);
+  assert.equal(response.status, 410);
+  assert.match(html, /expired/i);
+  assert.equal(state.invitation?.status, 'PENDING');
+  assert.equal(state.audit.filter((entry) => entry.action === 'INVITATION_RESPONDED').length, 0);
 });
 
 test('Swagger lists every invitation endpoint with declared path parameters and schemas',()=>{
