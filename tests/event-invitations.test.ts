@@ -8,7 +8,7 @@ import {INVITATION_DELIVERY_LEASE_MS} from '../src/modules/event-invitations/con
 import {responseToken,validResponseToken} from '../src/modules/event-invitations/utils/invitation-links.ts';
 import {responseHtml} from '../src/modules/event-invitations/utils/invitation-messages.ts';
 import {deliveryMayBeClaimed,deliveryStatus,firstResponseDecision,responseIsAvailable} from '../src/modules/event-invitations/utils/invitation-state.ts';
-import {submitInvitationEmail,type DeliveryClaim,create as createInvitationService,detail as invitationDetailService,list as listInvitationService,retry as retryInvitationService} from '../src/modules/event-invitations/event-invitations.service.ts';
+import {submitInvitationEmail,type DeliveryClaim,create as createInvitationService,detail as invitationDetailService,list as listInvitationService,respond as respondToInvitation,retry as retryInvitationService} from '../src/modules/event-invitations/event-invitations.service.ts';
 import type {sendMail} from '../src/modules/notifications/mail.service.ts';
 import {openApiDocument} from '../src/config/openapi.ts';
 import {disconnectDatabase,getPrisma} from '../src/database/prisma.ts';
@@ -373,7 +373,7 @@ test('a replaced delivery claim cannot start SMTP', async (context) => {
   assert.equal(state.audit.filter((entry) => entry.action === 'INVITATION_SENT').length, 1);
 });
 
-test('retry returns the committed delivery outcome when the final detail read fails', async (context) => {
+test('retry preserves the delivery outcome and marks the earlier invitation snapshot when readback fails', async (context) => {
   useInvitationClock(context, beforeResponseDeadline);
   process.env.EVENT_INVITATION_SECRET = 'f'.repeat(64);
   process.env.PUBLIC_APP_ORIGIN = 'https://events.example';
@@ -385,7 +385,12 @@ test('retry returns the committed delivery outcome when the final detail read fa
   });
   assert.equal(created.delivery.status, 'FAILED');
 
+  let respondedAt: string | null = null;
   const mailer = context.mock.fn<typeof sendMail>(async () => {
+    const token = responseToken(created.id, 'accept', state.invitation!.acceptToken as string);
+    const response = await respondToInvitation(created.id, 'accept', token);
+    assert.equal(response.status, 'ACCEPTED');
+    respondedAt = response.respondedAt;
     context.mock.timers.setTime(Date.parse(performance.responseDeadline));
     controls.failDetail = true;
   });
@@ -396,13 +401,22 @@ test('retry returns the committed delivery outcome when the final detail read fa
   controls.failClaim = false;
   const retried = await retryInvitationService(staffToken, 2, created.id, { mailer });
   assert.equal(retried.id, created.id);
-  assert.equal(retried.status, 'EXPIRED');
+  assert.equal(retried.status, 'PENDING');
+  assert.equal(retried.respondedAt, null);
+  assert.equal(retried.snapshotStale, true);
   assert.equal(retried.delivery.status, 'SENT');
   assert.equal(retried.delivery.attempts, 2);
   assert.equal(retried.deliveryWarning?.code, 'DELIVERY_STATE_UNAVAILABLE');
   assert.ok(retried.deliveryWarning?.message);
   assert.equal(mailer.mock.callCount(), 1);
   assert.equal(state.audit.filter((entry) => entry.action === 'INVITATION_SENT').length, 1);
+
+  controls.failDetail = false;
+  const current = await invitationDetailService(staffToken, 2, created.id);
+  assert.equal(current.status, 'ACCEPTED');
+  assert.ok(respondedAt);
+  assert.equal(current.respondedAt, respondedAt);
+  assert.equal('snapshotStale' in current, false);
 });
 
 test('delivery fallback preserves the committed attempt when both journal update and detail read fail', async (context) => {
@@ -419,6 +433,7 @@ test('delivery fallback preserves the committed attempt when both journal update
   assert.equal(mailer.mock.callCount(), 1);
   assert.equal(journal.state, 'CLAIMED');
   assert.equal(journal.attempt, 1);
+  assert.equal(created.snapshotStale, true);
   assert.equal(created.delivery.status, 'UNKNOWN');
   assert.equal(created.deliveryWarning?.code, 'DELIVERY_OUTCOME_UNRECORDED');
   assert.ok(created.deliveryWarning?.message);

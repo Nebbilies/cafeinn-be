@@ -14,6 +14,7 @@ import type {
   CreateInvitationInput,
   DeliveryJournalEntry,
   DeliveryOutcome,
+  InvitationDto,
   InvitationListQuery,
   ResponseOutcome,
 } from "./event-invitations.schema.ts";
@@ -139,15 +140,14 @@ async function readAfterDelivery(
   program: number,
   previous: ReturnType<typeof dto>,
   attempt: DeliveryAttemptResult,
-) {
+): Promise<InvitationDto> {
   try {
     const current = await detail(token, program, previous.id);
     return { ...current, ...(attempt.warning && { deliveryWarning: attempt.warning }) };
   } catch {
-    const now = new Date();
     return {
       ...previous,
-      status: effectiveInvitationStatus(previous.status, new Date(previous.responseDeadline), now),
+      snapshotStale: true,
       delivery: attempt.delivery ?? { ...previous.delivery, status: "UNKNOWN" as const },
       deliveryWarning: attempt.warning ?? INVITATION_DELIVERY_WARNINGS.state,
     };

@@ -76,6 +76,9 @@ export const invitationDtoSchema = z
     responseDeadline: z.iso.datetime(),
     status: invitationStatus,
     respondedAt: z.iso.datetime().nullable(),
+    snapshotStale: z.literal(true).optional().describe(
+      "The latest invitation could not be read after email processing. Status and response time come from the earlier snapshot. Reload the invitation for the current values.",
+    ),
     createdAt: z.iso.datetime(),
     delivery: z.object({
       status: deliveryStatus.describe(
@@ -126,4 +129,5 @@ export type DeliveryJournalEntry = z.infer<typeof deliveryJournalSchema>;
 export type DeliveryOutcome = Extract<DeliveryJournalEntry["state"], "SENT" | "FAILED" | "UNKNOWN">;
 export type ResponseOutcome = z.infer<typeof responseOutputSchema>;
 export type CreateInvitationInput = z.infer<typeof createInvitation>;
+export type InvitationDto = z.infer<typeof invitationDtoSchema>;
 export type InvitationListQuery = z.infer<typeof listInvitations>;

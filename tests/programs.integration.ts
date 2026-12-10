@@ -9,6 +9,9 @@ import mariadb from "mariadb";
 import { createDatabaseOptions } from "../src/database/connection-options.ts";
 import { programTestDatabaseUrl } from "./support/program-test-database.ts";
 import { withRollbackTrigger } from "./support/rollback-trigger.ts";
+import { invitationPage } from "../src/modules/event-invitations/event-invitations.repository.ts";
+import { listInvitations } from "../src/modules/event-invitations/event-invitations.schema.ts";
+import { createTokenSeed } from "../src/modules/event-invitations/utils/invitation-links.ts";
 import { findProgramPage } from "../src/modules/programs/programs.repository.ts";
 import { listPrograms } from "../src/modules/programs/programs.schema.ts";
 
@@ -816,4 +819,57 @@ test("program contracts, transactions and concurrent writes on isolated MySQL", 
       assert.ok(page.pagination.totalItems > 0);
     },
   );
+
+  await context.test("invitation expiry filter limits both rows and totals", async () => {
+    const program = await db.program.create({
+      data: {
+        areaId: area.id,
+        name: "Invitation filter program",
+        kind: "SPECIAL",
+        startsAt: new Date("2026-12-24T12:00:00.000Z"),
+        endsAt: new Date("2026-12-24T14:00:00.000Z"),
+        status: "DRAFT",
+      },
+    });
+    const artist = await db.artist.create({
+      data: {
+        stageName: "Invitation filter artist",
+        kind: "SOLO",
+        email: "invitation-filter@example.test",
+        status: "ACTIVE",
+      },
+    });
+    const now = new Date("2026-12-24T11:00:00.000Z");
+    const baseInvitation = {
+      programId: program.id,
+      artistId: artist.id,
+      startsAt: program.startsAt,
+      endsAt: program.endsAt,
+      content: "Acoustic performance",
+      fee: 0,
+      status: "PENDING" as const,
+    };
+    const expired = await db.artistInvitation.create({
+      data: {
+        ...baseInvitation,
+        responseDeadline: now,
+        acceptToken: createTokenSeed(),
+        declineToken: createTokenSeed(),
+      },
+    });
+    const pending = await db.artistInvitation.create({
+      data: {
+        ...baseInvitation,
+        responseDeadline: new Date("2026-12-24T11:30:00.000Z"),
+        acceptToken: createTokenSeed(),
+        declineToken: createTokenSeed(),
+      },
+    });
+
+    for (const [status, expectedId] of [["EXPIRED", expired.id], ["PENDING", pending.id]] as const) {
+      const page = await invitationPage(db, program.id, listInvitations.parse({ status }), now);
+      assert.deepEqual(page.rows.map((row) => row.id), [expectedId]);
+      assert.equal(page.totalItems, 1);
+    }
+  });
 });
