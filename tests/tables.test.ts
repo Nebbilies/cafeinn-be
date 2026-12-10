@@ -238,6 +238,7 @@ test('OpenAPI documents area paths, schemas, parameters, and security', async (c
     assert.ok(detail.delete.responses[status], `DELETE ${status}`);
   }
   assert.equal(detail.delete.responses[204].content, undefined);
+  assert.match(detail.delete.responses[409].description, /AREA_HAS_BOOKINGS/);
   assert.equal(document.paths['/api/v1/areas/{id}/restore'], undefined);
   const pathParameter = detail.get.parameters.find(
     (parameter: { in: string; name: string }) =>

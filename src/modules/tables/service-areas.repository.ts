@@ -112,6 +112,14 @@ export function countActiveAreaPrograms(
   });
 }
 
+export async function hasAreaBookings(tx: Transaction, areaId: number) {
+  const booking = await tx.eventBooking.findFirst({
+    where: { specialEvent: { program: { areaId } } },
+    select: { id: true },
+  });
+  return booking !== null;
+}
+
 export function updateServiceAreaRecord(
   tx: Transaction,
   id: number,

@@ -244,13 +244,17 @@ export const tablePaths = {
         'Renames a service area, changes its kind when no program references it, or updates its status without cascading table status.',
     },
     delete: {
-      ...areaOperation(`Soft-delete an unused service area (${TABLES_MANAGE_PERMISSION})`, {
-        id: true,
-        status: 204,
-        errors: [400, 401, 403, 404, 409],
-      }),
+      ...tablesOperation(
+        `Soft-delete an unused service area (${TABLES_MANAGE_PERMISSION})`,
+        {
+          ...areaErrorDescriptions,
+          409: 'Service area has live tables (AREA_HAS_TABLES), ongoing or future non-cancelled programs (AREA_HAS_ACTIVE_PROGRAMS), or event booking history including cancelled bookings (AREA_HAS_BOOKINGS).',
+        },
+        MAX_AREA_ID,
+        { id: true, status: 204, errors: [400, 401, 403, 404, 409] },
+      ),
       description:
-        'Marks the area INACTIVE with deletedAt when it has no live tables and no ongoing or future non-cancelled programs. Preserves the name as reserved and provides no restore endpoint.',
+        'Marks the area INACTIVE with deletedAt when it has no live tables, no ongoing or future non-cancelled programs, and no event bookings. Preserves the name as reserved and provides no restore endpoint.',
     },
   },
   '/api/v1/tables': {

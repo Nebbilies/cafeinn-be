@@ -23,6 +23,7 @@ import {
   findServiceArea,
   findServiceAreaByName,
   findServiceAreaPage,
+  hasAreaBookings,
   lockLiveAreaTables,
   serviceAreaDto,
   softDeleteServiceAreaRecord,
@@ -180,6 +181,9 @@ export function deleteServiceArea(token: string, id: number) {
     }
     if ((await countActiveAreaPrograms(tx, id, new Date())) > 0) {
       throw new ApiError(409, 'AREA_HAS_ACTIVE_PROGRAMS');
+    }
+    if (await hasAreaBookings(tx, id)) {
+      throw new ApiError(409, 'AREA_HAS_BOOKINGS');
     }
 
     const deletedAt = new Date();

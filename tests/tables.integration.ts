@@ -24,12 +24,45 @@ function lockIds(value: unknown): unknown[] {
   return Array.isArray(joined?.values) ? joined.values : [value];
 }
 
+function isLockQuery(sql: string) {
+  return /\bFOR\s+UPDATE\b/i.test(sql);
+}
+
+function matchesLock(
+  strings: TemplateStringsArray,
+  values: unknown[],
+  clause: string,
+  id: number,
+) {
+  const sql = strings.join("?");
+  return isLockQuery(sql) && sql.includes(clause) && lockIds(values[0]).includes(id);
+}
+
+function signalOnLockQuery(
+  tx: Transaction,
+  clause: string,
+  id: number,
+  signal: () => void,
+) {
+  return new Proxy(tx, {
+    get(target, prop, receiver) {
+      if (prop !== "$queryRaw") return Reflect.get(target, prop, receiver);
+      return (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const query = target.$queryRaw(strings, ...values);
+        if (matchesLock(strings, values, clause, id)) signal();
+        return query;
+      };
+    },
+  });
+}
+
 function recordLockOrder(tx: Transaction, lockOrder: string[]) {
   return new Proxy(tx, {
     get(target, prop, receiver) {
       if (prop !== "$queryRaw") return Reflect.get(target, prop, receiver);
       return async (strings: TemplateStringsArray, ...values: unknown[]) => {
         const sql = strings.join("?");
+        if (!isLockQuery(sql)) return target.$queryRaw(strings, ...values);
         if (sql.includes("JOIN employees")) {
           const rows = (await target.$queryRaw(strings, ...values)) as {
             id: number;
@@ -634,6 +667,21 @@ test("service-area directory reads on isolated MySQL", async (context) => {
     }
   }
 
+  async function requestAfterLock(
+    request: Promise<Response>,
+    reachedLock: Promise<void>,
+    releaseLock: () => void,
+    label: string,
+  ) {
+    try {
+      await awaitSignal(reachedLock, request, label);
+    } finally {
+      releaseLock();
+      await request.catch(() => {});
+    }
+    return request;
+  }
+
   async function withPrecheckRace(
     model: "serviceArea" | "diningTable",
     matches: (where: Record<string, unknown> | undefined) => boolean,
@@ -1095,7 +1143,7 @@ test("service-area directory reads on isolated MySQL", async (context) => {
   );
 
   await context.test(
-    "area soft deletion guards live tables and active programs, retains historical references, hides area, reserves name, and audits deleted_at",
+    "area soft deletion guards live tables, active programs, and booking history",
     async () => {
       assert.equal(
         (await json(await mutate("/2147483647", "DELETE"), 404)).error.code,
@@ -1148,7 +1196,7 @@ test("service-area directory reads on isolated MySQL", async (context) => {
         "AREA_HAS_ACTIVE_PROGRAMS",
       );
 
-      // Move program into the past so it becomes historical; historical program must not block and keeps areaId.
+      // A historical program without bookings does not block deletion.
       await db.program.update({
         where: { id: futurePublished.id },
         data: {
@@ -1244,6 +1292,65 @@ test("service-area directory reads on isolated MySQL", async (context) => {
         },
       });
       assert.deepEqual(auditDetail(deleteAudit).details, deleteAudit.details);
+
+      const bookedArea = await json(
+        await mutate("", "POST", { name: "Booked Stage", kind: "ACOUSTIC" }),
+        201,
+      );
+      const startsAt = new Date(Date.now() - 4 * 3600 * 1000);
+      const endsAt = new Date(Date.now() - 2 * 3600 * 1000);
+      const deadline = new Date(Date.now() - 5 * 3600 * 1000);
+      await db.program.create({
+        data: {
+          areaId: bookedArea.id,
+          name: "Past Booked Show",
+          kind: "SPECIAL",
+          status: "PUBLISHED",
+          startsAt,
+          endsAt,
+          specialEvent: {
+            create: {
+              capacityLimit: 20,
+              surchargePerPerson: 0,
+              registrationDeadline: deadline,
+              cancellationDeadline: deadline,
+              holdMinutes: 15,
+              eventBookings: {
+                create: {
+                  contactName: "Test Guest",
+                  channel: "ONLINE",
+                  guestCount: 2,
+                  holdUntil: startsAt,
+                  status: "CANCELLED",
+                },
+              },
+            },
+          },
+        },
+      });
+
+      const bookedAreaPath = `/${bookedArea.id}`;
+      assert.equal(
+        (await json(await mutate(bookedAreaPath, "DELETE"), 409)).error.code,
+        "AREA_HAS_BOOKINGS",
+      );
+      const visibleArea = await json(await request(bookedAreaPath), 200);
+      assert.equal(visibleArea.status, "ACTIVE");
+      assert.equal(
+        await db.auditLog.count({
+          where: {
+            entityType: "service_areas",
+            action: "RECORD_SOFT_DELETED",
+            entityKey: { path: "$.id", equals: bookedArea.id },
+          },
+        }),
+        0,
+      );
+      const deactivated = await json(
+        await mutate(bookedAreaPath, "PATCH", { status: "INACTIVE" }),
+        200,
+      );
+      assert.equal(deactivated.status, "INACTIVE");
     },
   );
 
@@ -1327,25 +1434,35 @@ test("service-area directory reads on isolated MySQL", async (context) => {
         { isolationLevel: "ReadCommitted", timeout: 15000 },
       );
 
-      let deactivateAttempt: Promise<Response> | undefined;
+      let signalDeactivationReachedLock!: () => void;
+      const deactivationReachedLock = new Promise<void>((resolve) => {
+        signalDeactivationReachedLock = resolve;
+      });
       try {
         await awaitSignal(patchWaitHook, occupyPromise, "occupy transaction");
-        deactivateAttempt = mutate(
-          `/${lockArea.id}`,
-          "PATCH",
-          { status: "INACTIVE" },
-          secondAdminCookie,
+        const response = await withWrappedTransaction(
+          (work, tx) =>
+            work(signalOnLockQuery(
+              tx,
+              "FROM dining_tables WHERE area_id =",
+              lockArea.id,
+              signalDeactivationReachedLock,
+            )),
+          () =>
+            requestAfterLock(
+              mutate(`/${lockArea.id}`, "PATCH", { status: "INACTIVE" }, secondAdminCookie),
+              deactivationReachedLock,
+              releaseOccupyTx,
+              "area deactivation request",
+            ),
         );
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        releaseOccupyTx();
         await occupyPromise;
 
-        const deactivateResult = await json(await deactivateAttempt, 409);
+        const deactivateResult = await json(response, 409);
         assert.equal(deactivateResult.error.code, "AREA_HAS_OCCUPIED_TABLES");
       } finally {
         releaseOccupyTx();
         await occupyPromise.catch(() => {});
-        await deactivateAttempt?.catch(() => {});
       }
 
       await db.diningTable.update({
@@ -2296,29 +2413,39 @@ test("service-area directory reads on isolated MySQL", async (context) => {
         },
         { isolationLevel: "ReadCommitted", timeout: 15000 },
       );
-      let blockedMovePromise: Promise<Response> | undefined;
+      let signalMoveReachedLock!: () => void;
+      const moveReachedLock = new Promise<void>((resolve) => {
+        signalMoveReachedLock = resolve;
+      });
       try {
         await awaitSignal(
           moveReady,
           deactivatePromise,
           "area deactivation transaction",
         );
-        blockedMovePromise = mutateTable(
-          `/${moverB.id}`,
-          "PATCH",
-          { areaId: deactivatingArea.id },
-          secondAdminCookie,
+        const response = await withWrappedTransaction(
+          (work, tx) =>
+            work(signalOnLockQuery(
+              tx,
+              "FROM service_areas WHERE id IN",
+              deactivatingArea.id,
+              signalMoveReachedLock,
+            )),
+          () =>
+            requestAfterLock(
+              mutateTable(`/${moverB.id}`, "PATCH", { areaId: deactivatingArea.id }, secondAdminCookie),
+              moveReachedLock,
+              releaseAreaTx,
+              "table move request",
+            ),
         );
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        releaseAreaTx();
         await deactivatePromise;
 
-        const blockedMove = await json(await blockedMovePromise, 422);
+        const blockedMove = await json(response, 422);
         assert.equal(blockedMove.error.code, "AREA_UNAVAILABLE");
       } finally {
         releaseAreaTx();
         await deactivatePromise.catch(() => {});
-        await blockedMovePromise?.catch(() => {});
       }
 
       // Concurrent table creation vs area deletion on the same target area cannot both succeed.
@@ -3737,23 +3864,13 @@ test("service-area directory reads on isolated MySQL", async (context) => {
       try {
         await awaitSignal(lockHeld, orderFirstPromise, "order transaction");
         await withWrappedTransaction(
-          (work, tx) => {
-            const proxiedTx = new Proxy(tx, {
-              get(target, prop, receiver) {
-                if (prop !== "$queryRaw") return Reflect.get(target, prop, receiver);
-                return (strings: TemplateStringsArray, ...values: unknown[]) => {
-                  if (
-                    strings.join("?").includes("FROM dining_tables") &&
-                    values[0] === seamRaceA.id
-                  ) {
-                    signalReleaseReachedLock();
-                  }
-                  return target.$queryRaw(strings, ...values);
-                };
-              },
-            });
-            return work(proxiedTx);
-          },
+          (work, tx) =>
+            work(signalOnLockQuery(
+              tx,
+              "FROM dining_tables WHERE id =",
+              seamRaceA.id,
+              signalReleaseReachedLock,
+            )),
           async () => {
             const releasePromise = mutateTable(
               `/${seamRaceA.id}/release`,
@@ -3843,8 +3960,7 @@ test("service-area directory reads on isolated MySQL", async (context) => {
                   const result = await target.$queryRaw(strings, ...values);
                   if (
                     !pausedRelease &&
-                    strings.join("?").includes("FROM dining_tables") &&
-                    values[0] === seamRaceBFirst.id
+                    matchesLock(strings, values, "FROM dining_tables WHERE id =", seamRaceBFirst.id)
                   ) {
                     pausedRelease = true;
                     signalReleaseLocked();
@@ -3873,25 +3989,12 @@ test("service-area directory reads on isolated MySQL", async (context) => {
             });
             orderAfterReleasePromise = db.$transaction(
               async (rawTx) => {
-                const tx = new Proxy(rawTx, {
-                  get(target, prop, receiver) {
-                    if (prop !== "$queryRaw") {
-                      return Reflect.get(target, prop, receiver);
-                    }
-                    return (
-                      strings: TemplateStringsArray,
-                      ...values: unknown[]
-                    ) => {
-                      if (
-                        strings.join("?").includes("FROM dining_tables") &&
-                        values[0] === seamRaceBFirst.id
-                      ) {
-                        signalOrderReachedLock();
-                      }
-                      return target.$queryRaw(strings, ...values);
-                    };
-                  },
-                });
+                const tx = signalOnLockQuery(
+                  rawTx,
+                  "FROM dining_tables WHERE id =",
+                  seamRaceBFirst.id,
+                  signalOrderReachedLock,
+                );
                 const ctx = await lockTableContext(tx, seamRaceBFirst.id);
                 assertTableServiceable(ctx);
                 await occupyTable(tx, seamRaceBFirst.id);
