@@ -87,7 +87,9 @@ export const invitationDtoSchema = z
     deliveryWarning: z.object({
       code: z.string(),
       message: z.string().min(1),
-    }).optional().describe("A delivery processing error after the invitation was saved."),
+    }).optional().describe(
+      "A warning from email processing or from reading the latest invitation details after creation or retry. The response retains any committed delivery outcome from the current attempt.",
+    ),
   })
   .strict();
 export const invitationPageSchema = paginatedResponse(invitationDtoSchema);

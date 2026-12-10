@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import {createApp} from '../src/app.ts';
 import {pageResult} from '../src/common/pagination.ts';
 import {serve} from './support/http-fixture.ts';
-import {createInvitation,listInvitations,type DeliveryOutcome} from '../src/modules/event-invitations/event-invitations.schema.ts';
+import {createInvitation,listInvitations,type DeliveryJournalEntry} from '../src/modules/event-invitations/event-invitations.schema.ts';
+import {INVITATION_DELIVERY_LEASE_MS} from '../src/modules/event-invitations/constants/event-invitations.constants.ts';
 import {responseToken,validResponseToken} from '../src/modules/event-invitations/utils/invitation-links.ts';
 import {responseHtml} from '../src/modules/event-invitations/utils/invitation-messages.ts';
 import {deliveryMayBeClaimed,deliveryStatus,firstResponseDecision,responseIsAvailable} from '../src/modules/event-invitations/utils/invitation-state.ts';
-import {sendClaimedInvitation,type DeliveryClaim,create as createInvitationService,detail as invitationDetailService,list as listInvitationService,retry as retryInvitationService} from '../src/modules/event-invitations/event-invitations.service.ts';
+import {submitInvitationEmail,type DeliveryClaim,create as createInvitationService,detail as invitationDetailService,list as listInvitationService,retry as retryInvitationService} from '../src/modules/event-invitations/event-invitations.service.ts';
 import type {sendMail} from '../src/modules/notifications/mail.service.ts';
 import {openApiDocument} from '../src/config/openapi.ts';
 import {disconnectDatabase,getPrisma} from '../src/database/prisma.ts';
@@ -46,14 +47,10 @@ test('delivery retries reuse frozen context and links, recording failure without
   process.env.PUBLIC_APP_ORIGIN='https://events.example/';
   const claim:DeliveryClaim={id:42,claimId:'claim-1',attempt:1,recipient:'artist@example.com',subject:'Artist invitation: Acoustic night',context:{artist:'A & B',program:'Acoustic night',startsAt:'2026-12-20T12:00:00.000Z',endsAt:'2026-12-20T13:00:00.000Z',content:'Songs <and> stories',fee:0,deadline:'2026-12-20T11:00:00.000Z'},acceptSeed:'1'.repeat(64),declineSeed:'2'.repeat(64)};
   const sent:Parameters<typeof sendMail>[0][]=[];
-  const outcomes: DeliveryOutcome[] = [];
   let calls=0;
   const mailer:typeof sendMail=async(message)=>{sent.push(message);calls++;if(calls===1)throw Object.assign(new Error('test SMTP rejection'), { responseCode: 451 });};
-  const persist = async (state: DeliveryOutcome) => { outcomes.push(state); };
-  await sendClaimedInvitation(claim,mailer,persist);
-  assert.deepEqual(outcomes,['FAILED']);
-  await sendClaimedInvitation({...claim,attempt:2,claimId:'claim-2'},mailer,persist);
-  assert.deepEqual(outcomes,['FAILED','SENT']);
+  assert.equal(await submitInvitationEmail(claim, mailer), 'FAILED');
+  assert.equal(await submitInvitationEmail({...claim,attempt:2,claimId:'claim-2'}, mailer), 'SENT');
   assert.equal(sent[0]?.to,claim.recipient);
   assert.equal(sent[0]?.text,sent[1]?.text);
   assert.equal(sent[0]?.html,sent[1]?.html);
@@ -67,10 +64,10 @@ test('delivery retries reuse frozen context and links, recording failure without
   assert.ok(acceptLink?.startsWith('https://events.example/invitation-response/42/accept?token='));
   assert.ok(declineLink?.startsWith('https://events.example/invitation-response/42/decline?token='));
   assert.notEqual(acceptLink,declineLink);
-  await sendClaimedInvitation(claim, async () => {
+  const uncertain = await submitInvitationEmail(claim, async () => {
     throw Object.assign(new Error('Timed out waiting for SMTP to acknowledge the message'), { command: 'DATA', code: 'ETIMEDOUT' });
-  }, persist);
-  assert.deepEqual(outcomes, ['FAILED', 'SENT', 'UNKNOWN']);
+  });
+  assert.equal(uncertain, 'UNKNOWN');
 });
 
 test('expired links are unavailable without a response write and the first response remains authoritative',()=>{
@@ -140,15 +137,25 @@ test('public result HTML escapes messages; HEAD and malformed links stay databas
   assert.equal(swagger.status,200);
 });
 
-function mockInvitationDatabase(context:import('node:test').TestContext,initialStatus:'PENDING'|'ACCEPTED'|'DECLINED'='PENDING',deadline='2030-01-01T11:00:00.000Z',seedInvitation=false,rawRows:unknown[]=[]){
+function useInvitationClock(context: TestContext, now = '2029-12-31T12:00:00Z') {
+  context.mock.timers.enable({ apis: ['Date'], now: new Date(now) });
+}
+
+function mockInvitationDatabase(context: TestContext,initialStatus:'PENDING'|'ACCEPTED'|'DECLINED'='PENDING',deadline='2030-01-01T11:00:00.000Z',seedInvitation=false,rawRows:unknown[]=[]){
   const start=new Date('2030-01-01T12:00:00.000Z');
   const program={id:2,areaId:3,name:'Acoustic night',description:null,coverImageUrl:null,revision:1,kind:'SPECIAL' as const,startsAt:start,endsAt:new Date('2030-01-01T14:00:00.000Z'),status:'PUBLISHED' as const,recurringBatchId:null,publishedScheduleVersionId:null,createdAt:new Date('2029-01-01T00:00:00Z'),updatedAt:new Date('2029-01-01T00:00:00Z'),specialEvent:null};
   const artist={id:7,stageName:'A & B',kind:'SOLO' as const,email:'artist@example.com',phone:null,genre:null,notes:null,status:'ACTIVE' as const,deletedAt:null,createdAt:new Date('2028-01-01T00:00:00Z'),updatedAt:new Date('2028-01-01T00:00:00Z')};
   const state:{invitation:null|Record<string,unknown>;audit:Record<string,unknown>[]}={invitation:null,audit:[]};
-  const controls: { failClaim?: boolean; failAcceptedOutcome?: boolean; onArtistLock?: () => void } = {};
+  const controls: {
+    failClaim?: boolean;
+    failAcceptedOutcome?: boolean;
+    failDetail?: boolean;
+    onArtistLock?: () => void;
+    afterClaimCommit?: (claim: DeliveryJournalEntry) => Promise<void>;
+  } = {};
   if(seedInvitation||initialStatus!=='PENDING'||deadline!=='2030-01-01T11:00:00.000Z')state.invitation={id:42,programId:2,artistId:7,startsAt:new Date('2030-01-01T12:30:00.000Z'),endsAt:new Date('2030-01-01T13:30:00.000Z'),content:'Acoustic set',fee:0,responseDeadline:new Date(deadline),acceptToken:'1'.repeat(64),declineToken:'2'.repeat(64),status:initialStatus,createdAt:new Date('2029-01-01T00:00:00Z'),updatedAt:new Date('2029-01-01T00:00:00Z')};
   const employee={id:1,fullName:'Event staff',status:'ACTIVE',deletedAt:null,employeeRoles:[{role:{name:'EVENT_STAFF',rolePermissions:[{permission:{code:'events.manage'}}]}}]};
-  const session={employeeId:1,expiresAt:new Date(Date.now()+60_000),updatedAt:new Date(),employee};
+  const session={employeeId:1,expiresAt:new Date(Date.now()+3_600_000),updatedAt:new Date(),employee};
   const fullInvitation=()=>state.invitation?{...state.invitation,artist,program}:null;
   let rawQueryCount=0;
   const fakeTx={
@@ -164,7 +171,11 @@ function mockInvitationDatabase(context:import('node:test').TestContext,initialS
     artist:{findUnique:async()=>artist},
     artistInvitation:{
       findUnique:async()=>fullInvitation(),
-      findFirst:async(args:{where?:{artistId?:unknown;id?:unknown;programId?:unknown}})=>args.where?.artistId!==undefined?null:fullInvitation(),
+      findFirst: async (args: { where?: { artistId?: unknown; id?: unknown; programId?: unknown } }) => {
+        if (args.where?.artistId !== undefined) return null;
+        if (controls.failDetail && args.where?.programId !== undefined) throw new Error('Cannot load invitation details');
+        return fullInvitation();
+      },
       create:async(args:{data:Record<string,unknown>})=>{state.invitation={...args.data,id:42,createdAt:new Date(),updatedAt:new Date()};return state.invitation;},
       updateMany:async(args:{where:{status?:string};data:{status:string}})=>{if(state.invitation&&(!args.where.status||state.invitation.status===args.where.status)){state.invitation.status=args.data.status;return {count:1};}return {count:0};},
     },
@@ -188,12 +199,22 @@ function mockInvitationDatabase(context:import('node:test').TestContext,initialS
     },
   };
   const client=getPrisma('mysql://user:password@127.0.0.1:3306/unused');
-  const transaction=context.mock.fn(async(work:(tx:Prisma.TransactionClient)=>Promise<unknown>)=>work(fakeTx as unknown as Prisma.TransactionClient));
+  const transaction = context.mock.fn(async (work: (tx: Prisma.TransactionClient) => Promise<unknown>) => {
+    const auditCount = state.audit.length;
+    const result = await work(fakeTx as unknown as Prisma.TransactionClient);
+    const claim = state.audit.slice(auditCount)
+      .filter((entry) => entry.entityType === 'ArtistInvitationDelivery')
+      .map((entry) => entry.details as DeliveryJournalEntry)
+      .find((entry) => entry.state === 'CLAIMED');
+    if (claim) await controls.afterClaimCommit?.(claim);
+    return result;
+  });
   Object.defineProperty(client,'$transaction',{value:transaction,configurable:true});
   return {state,controls,transaction,get rawQueryCount(){return rawQueryCount;}};
 }
 
 test('invitation listing returns filtered totals and empty beyond-end items from one page query',async(context)=>{
+  useInvitationClock(context);
   const countRow={totalItems:27n,id:null,programId:null,artistId:null,startsAt:null,endsAt:null,content:null,fee:null,responseDeadline:null,status:null,createdAt:null,updatedAt:null,artistName:null,artistEmail:null,delivery:null,response:null,respondedAt:null};
   const db=mockInvitationDatabase(context,'PENDING','2030-01-01T11:00:00.000Z',false,[countRow]);
   context.after(disconnectDatabase);
@@ -212,6 +233,7 @@ const performance = {
 };
 
 test('actual invitation service preserves PENDING after SMTP failure and retries the same offer and links',async(context)=>{
+  useInvitationClock(context);
   process.env.EVENT_INVITATION_SECRET='f'.repeat(64);
   process.env.PUBLIC_APP_ORIGIN='https://events.example';
   const {state}=mockInvitationDatabase(context);
@@ -236,6 +258,7 @@ test('actual invitation service preserves PENDING after SMTP failure and retries
 });
 
 test('creation returns the committed ID and journal state when the delivery claim fails', async (context) => {
+  useInvitationClock(context);
   process.env.EVENT_INVITATION_SECRET = 'f'.repeat(64);
   process.env.PUBLIC_APP_ORIGIN = 'https://events.example';
   const { state, controls } = mockInvitationDatabase(context);
@@ -253,6 +276,7 @@ test('creation returns the committed ID and journal state when the delivery clai
 });
 
 test('an accepted email without saved bookkeeping requires confirmation of the current attempt', async (context) => {
+  useInvitationClock(context);
   process.env.EVENT_INVITATION_SECRET = 'f'.repeat(64);
   process.env.PUBLIC_APP_ORIGIN = 'https://events.example';
   const { state, controls } = mockInvitationDatabase(context);
@@ -289,10 +313,83 @@ test('an accepted email without saved bookkeeping requires confirmation of the c
   assert.deepEqual(mailer.mock.calls[0]?.arguments, mailer.mock.calls[1]?.arguments);
 });
 
+test('a replaced delivery claim cannot start SMTP', async (context) => {
+  useInvitationClock(context);
+  process.env.EVENT_INVITATION_SECRET = 'f'.repeat(64);
+  process.env.PUBLIC_APP_ORIGIN = 'https://events.example';
+  const { state, controls } = mockInvitationDatabase(context);
+  context.after(disconnectDatabase);
+  let signalClaimed!: () => void;
+  let resumeOriginal!: () => void;
+  const claimed = new Promise<void>((resolve) => { signalClaimed = resolve; });
+  const resume = new Promise<void>((resolve) => { resumeOriginal = resolve; });
+  controls.afterClaimCommit = async (claim) => {
+    if (claim.attempt === 1) {
+      signalClaimed();
+      await resume;
+    }
+  };
+  const originalMailer = context.mock.fn<typeof sendMail>(async () => {});
+  const replacementMailer = context.mock.fn<typeof sendMail>(async () => {});
+  const staffToken = 'a'.repeat(64);
+  const first = createInvitationService(staffToken, 2, performance, originalMailer);
+
+  try {
+    await Promise.race([
+      claimed,
+      first.then(() => { throw new Error('The original send finished before the claim pause'); }),
+    ]);
+    context.mock.timers.setTime(Date.now() + INVITATION_DELIVERY_LEASE_MS + 1);
+    const retried = await retryInvitationService(staffToken, 2, 42, {
+      mailer: replacementMailer, confirmUncertainAttempt: 1,
+    });
+    assert.equal(retried.delivery.status, 'SENT');
+    assert.equal(retried.delivery.attempts, 2);
+    assert.equal(replacementMailer.mock.callCount(), 1);
+  } finally {
+    resumeOriginal();
+    await first;
+  }
+
+  const created = await first;
+  assert.equal(created.delivery.status, 'SENT');
+  assert.equal(created.delivery.attempts, 2);
+  assert.equal(originalMailer.mock.callCount(), 0);
+  assert.equal(state.audit.filter((entry) => entry.action === 'INVITATION_SENT').length, 1);
+});
+
+test('retry returns the committed delivery outcome when the final detail read fails', async (context) => {
+  useInvitationClock(context);
+  process.env.EVENT_INVITATION_SECRET = 'f'.repeat(64);
+  process.env.PUBLIC_APP_ORIGIN = 'https://events.example';
+  const { state, controls } = mockInvitationDatabase(context);
+  context.after(disconnectDatabase);
+  const staffToken = 'a'.repeat(64);
+  const created = await createInvitationService(staffToken, 2, performance, async () => {
+    throw Object.assign(new Error('SMTP rejected the message'), { responseCode: 451 });
+  });
+  assert.equal(created.delivery.status, 'FAILED');
+
+  const mailer = context.mock.fn<typeof sendMail>(async () => { controls.failDetail = true; });
+  controls.failClaim = true;
+  await assert.rejects(retryInvitationService(staffToken, 2, created.id, { mailer }), /Cannot persist invitation delivery journal/);
+  assert.equal(mailer.mock.callCount(), 0);
+
+  controls.failClaim = false;
+  const retried = await retryInvitationService(staffToken, 2, created.id, { mailer });
+  assert.equal(retried.id, created.id);
+  assert.equal(retried.delivery.status, 'SENT');
+  assert.equal(retried.delivery.attempts, 2);
+  assert.equal(retried.deliveryWarning?.code, 'DELIVERY_STATE_UNAVAILABLE');
+  assert.ok(retried.deliveryWarning?.message);
+  assert.equal(mailer.mock.callCount(), 1);
+  assert.equal(state.audit.filter((entry) => entry.action === 'INVITATION_SENT').length, 1);
+});
+
 test('creation checks the deadline after waiting for artist locks', async (context) => {
   process.env.EVENT_INVITATION_SECRET = 'f'.repeat(64);
   process.env.PUBLIC_APP_ORIGIN = 'https://events.example';
-  context.mock.timers.enable({ apis: ['Date'], now: new Date('2030-01-01T12:14:30Z') });
+  useInvitationClock(context, '2030-01-01T12:14:30Z');
   const { state, controls } = mockInvitationDatabase(context);
   context.after(disconnectDatabase);
   controls.onArtistLock = () => context.mock.timers.setTime(new Date('2030-01-01T12:15:00Z').getTime());
@@ -311,6 +408,7 @@ test('creation checks the deadline after waiting for artist locks', async (conte
 });
 
 test('email link previews stay read-only and only a confirmed POST records the first choice', async (context) => {
+  useInvitationClock(context);
   process.env.EVENT_INVITATION_SECRET = 'e'.repeat(64);
   process.env.PUBLIC_APP_ORIGIN = 'https://events.example';
   const { state } = mockInvitationDatabase(context, 'PENDING', '2030-01-01T11:00:00.000Z', true);
@@ -359,6 +457,7 @@ test('email link previews stay read-only and only a confirmed POST records the f
 });
 
 test('expired invitations reject both preview and confirmation without writing a response', async (context) => {
+  useInvitationClock(context);
   process.env.EVENT_INVITATION_SECRET = 'e'.repeat(64);
   process.env.PUBLIC_APP_ORIGIN = 'https://events.example';
   const { state } = mockInvitationDatabase(context, 'PENDING', '2020-01-01T11:00:00.000Z', true);

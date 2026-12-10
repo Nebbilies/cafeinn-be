@@ -90,6 +90,15 @@ type InvitationApiRow = {
   status: InvitationStatus;
   createdAt: Date;
 };
+
+function deliveryDto(journal: DeliveryJournalEntry | undefined, now = new Date()) {
+  return {
+    status: deliveryStatus(journal, now),
+    attempts: journal?.attempt ?? 0,
+    lastAttemptAt: journal?.attempt ? journal.changedAt : null,
+  };
+}
+
 function dto(
   row: InvitationApiRow,
   journal?: DeliveryJournalEntry,
@@ -115,16 +124,34 @@ function dto(
       ? responseTime(response.details, response.createdAt)
       : null,
     createdAt: row.createdAt.toISOString(),
-    delivery: {
-      status: deliveryStatus(journal, now),
-      attempts: journal?.attempt ?? 0,
-      lastAttemptAt: journal?.attempt ? journal.changedAt : null,
-    },
+    delivery: deliveryDto(journal, now),
   };
 }
 
-function withDeliveryWarning(invitation: ReturnType<typeof dto>, warning?: InvitationDeliveryWarning) {
-  return { ...invitation, ...(warning && { deliveryWarning: warning }) };
+type DeliveryAttemptResult = {
+  journal?: DeliveryJournalEntry;
+  warning?: InvitationDeliveryWarning;
+};
+
+async function readAfterDelivery(
+  token: string,
+  program: number,
+  previous: ReturnType<typeof dto>,
+  attempt: DeliveryAttemptResult,
+) {
+  try {
+    const current = await detail(token, program, previous.id);
+    return { ...current, ...(attempt.warning && { deliveryWarning: attempt.warning }) };
+  } catch {
+    const delivery = attempt.journal
+      ? deliveryDto(attempt.journal)
+      : { ...previous.delivery, status: "UNKNOWN" as const };
+    return {
+      ...previous,
+      delivery,
+      deliveryWarning: attempt.warning ?? INVITATION_DELIVERY_WARNINGS.state,
+    };
+  }
 }
 export async function list(
   token: string,
@@ -284,21 +311,13 @@ export async function create(
     return { invitation: dto({ ...invitation, artistName: artist.stageName }, journal), actorId: actor.id };
   });
 
-  let warning: InvitationDeliveryWarning | undefined;
+  let attempt: DeliveryAttemptResult;
   try {
-    warning = await attemptDelivery(created.invitation.id, created.actorId, mailer);
+    attempt = await attemptDelivery(created.invitation.id, created.actorId, mailer);
   } catch {
-    warning = INVITATION_DELIVERY_WARNINGS.claim;
+    attempt = { warning: INVITATION_DELIVERY_WARNINGS.claim };
   }
-  try {
-    const current = await detail(token, programId, created.invitation.id);
-    return withDeliveryWarning(current, warning);
-  } catch {
-    return withDeliveryWarning({
-      ...created.invitation,
-      delivery: { ...created.invitation.delivery, status: "UNKNOWN" },
-    }, INVITATION_DELIVERY_WARNINGS.state);
-  }
+  return readAfterDelivery(token, programId, created.invitation, attempt);
 }
 
 async function claimDelivery(
@@ -361,7 +380,7 @@ async function completeDelivery(
   state: DeliveryOutcome,
   employeeId: number,
 ) {
-  await transaction(async (tx) => {
+  return transaction(async (tx) => {
     const initial = await repository.findInvitation(tx, claim.id);
     if (!initial) return;
     await lockProgramContext(tx, initial.programId);
@@ -391,13 +410,14 @@ async function completeDelivery(
           attempt: claim.attempt,
         },
       });
+    return entry;
   });
 }
-export async function sendClaimedInvitation(
+
+export async function submitInvitationEmail(
   claim: DeliveryClaim,
   mailer: typeof sendMail,
-  persistOutcome: (state: DeliveryOutcome) => Promise<void>,
-) {
+): Promise<DeliveryOutcome> {
   let message: ReturnType<typeof invitationEmail>;
   try {
     const links = invitationLinks(
@@ -407,8 +427,7 @@ export async function sendClaimedInvitation(
     );
     message = invitationEmail(claim.context, links);
   } catch {
-    await persistOutcome("FAILED");
-    return;
+    return "FAILED";
   }
   try {
     await mailer({
@@ -418,23 +437,36 @@ export async function sendClaimedInvitation(
       html: message.html,
     });
   } catch (error) {
-    await persistOutcome(confirmedMailFailure(error) ? "FAILED" : "UNKNOWN");
-    return;
+    return confirmedMailFailure(error) ? "FAILED" : "UNKNOWN";
   }
-  await persistOutcome("SENT");
+  return "SENT";
 }
+
 async function attemptDelivery(
   id: number,
   employeeId: number,
   mailer: typeof sendMail,
   confirmUncertainAttempt?: number,
-) {
+): Promise<DeliveryAttemptResult> {
   const claim = await claimDelivery(id, employeeId, confirmUncertainAttempt);
-  if (!claim) return;
+  if (!claim) return {};
+
+  let submission: Promise<DeliveryOutcome> | undefined;
   try {
-    await sendClaimedInvitation(claim, mailer, (state) => completeDelivery(claim, state, employeeId));
-  } catch {
-    return INVITATION_DELIVERY_WARNINGS.outcome;
+    await transaction(async (tx) => {
+      await repository.lockInvitation(tx, claim.id);
+      const latest = await repository.latestDeliveryJournal(tx, claim.id);
+      if (!deliveryOutcomeMatches(latest, claim.claimId) || deliveryStatus(latest, new Date()) !== "CLAIMED") return;
+
+      // Start the mailer under the same row lock used to replace claims.
+      // The transaction releases the lock without waiting for SMTP's reply.
+      submission = submitInvitationEmail(claim, mailer);
+    });
+    if (!submission) return {};
+    return { journal: await completeDelivery(claim, await submission, employeeId) };
+  } catch (error) {
+    if (!submission) throw error;
+    return { warning: INVITATION_DELIVERY_WARNINGS.outcome };
   }
 }
 export async function retry(
@@ -446,19 +478,19 @@ export async function retry(
     confirmUncertainAttempt?: number;
   } = {},
 ) {
-  const actorId = await transaction(async (tx) => {
+  const previous = await transaction(async (tx) => {
     const actor = await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
-    const found = await repository.findProgramInvitation(tx, program, id);
+    const found = await repository.invitationDetail(tx, program, id);
     if (!found)
       throw api(
         404,
         "INVITATION_NOT_FOUND",
         "The invitation was not found in this program.",
       );
-    return actor.id;
-  });
-  const warning = await attemptDelivery(id, actorId, mailer, confirmUncertainAttempt);
-  return withDeliveryWarning(await detail(token, program, id), warning);
+    return { actorId: actor.id, invitation: dto(found.row, found.delivery, found.response) };
+  }, "RepeatableRead");
+  const attempt = await attemptDelivery(id, previous.actorId, mailer, confirmUncertainAttempt);
+  return readAfterDelivery(token, program, previous.invitation, attempt);
 }
 export async function withdraw(
   token: string,

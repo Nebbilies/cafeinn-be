@@ -32,7 +32,7 @@ export const INVITATION_DELIVERY_WARNINGS = {
   },
   state: {
     code: "DELIVERY_STATE_UNAVAILABLE",
-    message: "The invitation was saved. Its current delivery state is unavailable. Reload the invitation before resending.",
+    message: "The latest invitation details could not be loaded. Reload the invitation before resending.",
   },
 } as const;
 
