@@ -12,6 +12,7 @@ import {
 } from "../programs/programs.public.ts";
 import type {
   CreateInvitationInput,
+  DeliveryAttempt,
   DeliveryJournalEntry,
   DeliveryOutcome,
   InvitationDto,
@@ -64,8 +65,7 @@ export type DeliveryClaim = {
   recipient: string;
   subject: string;
   context: DeliveryJournalEntry["context"];
-  acceptSeed: string;
-  declineSeed: string;
+  links: ReturnType<typeof invitationLinks>;
 };
 function responseTime(details: unknown, createdAt?: Date) {
   if (
@@ -93,7 +93,7 @@ type InvitationApiRow = {
   createdAt: Date;
 };
 
-function deliveryDto(history: ReadonlyMap<number, DeliveryJournalEntry>, now = new Date()) {
+function deliveryDto(history: ReadonlyMap<number, DeliveryAttempt>, now = new Date()) {
   const { latest, status } = invitationDeliveryState(history, now);
   return {
     status,
@@ -108,7 +108,7 @@ function effectiveInvitationStatus(status: InvitationStatus, deadline: Date, now
 
 function dto(
   row: InvitationApiRow,
-  history: ReadonlyMap<number, DeliveryJournalEntry>,
+  history: ReadonlyMap<number, DeliveryAttempt>,
   response?: { createdAt: Date; details: unknown } | null,
   now = new Date(),
 ) {
@@ -190,7 +190,7 @@ export async function list(
                 createdAt: row.createdAt!,
                 artistName: row.artistName,
               },
-              repository.parseDeliveryHistory(row.delivery),
+              repository.parseDeliveryAttempts(row.delivery),
               row.response
                 ? {
                     details: row.response,
@@ -370,6 +370,7 @@ async function claimDelivery(
       throw api(409, "DELIVERY_CONFIRMATION_REQUIRED", "The previous email may have been accepted. Reload the invitation and explicitly confirm a resend of the current attempt.");
     }
     if (!deliveryMayBeClaimed(status, confirmUncertainAttempt !== undefined)) return null;
+    const links = invitationLinks(id, invitation.acceptToken, invitation.declineToken);
     const claimId = randomUUID(),
       attempt = last.attempt + 1;
     const journal: DeliveryJournalEntry = {
@@ -394,8 +395,7 @@ async function claimDelivery(
         recipient: last.recipient,
         subject: last.subject,
         context: last.context,
-        acceptSeed: invitation.acceptToken,
-        declineSeed: invitation.declineToken,
+        links,
       },
     };
   });
@@ -447,12 +447,7 @@ export async function submitInvitationEmail(
 ): Promise<DeliveryOutcome> {
   let message: ReturnType<typeof invitationEmail>;
   try {
-    const links = invitationLinks(
-      claim.id,
-      claim.acceptSeed,
-      claim.declineSeed,
-    );
-    message = invitationEmail(claim.context, links);
+    message = invitationEmail(claim.context, claim.links);
   } catch {
     return "FAILED";
   }

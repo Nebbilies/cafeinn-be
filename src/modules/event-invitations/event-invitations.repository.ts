@@ -1,8 +1,9 @@
+import type { ZodType } from "zod";
 import { Prisma } from "../../generated/prisma/client.ts";
 import type { Transaction } from "../../database/transaction.ts";
 import { pageOffset } from "../../common/pagination.ts";
-import { deliveryJournalSchema, type DeliveryJournalEntry, type InvitationListQuery } from "./event-invitations.schema.ts";
-import { INVITATION_ENTITY, INVITATION_DELIVERY_ENTITY } from "./constants/event-invitations.constants.ts";
+import { deliveryAttemptSchema, deliveryJournalSchema, type DeliveryAttempt, type DeliveryJournalEntry, type InvitationListQuery } from "./event-invitations.schema.ts";
+import { INVITATION_ENTITY, INVITATION_DELIVERY_ENTITY, INVITATION_DELIVERY_SCHEMA } from "./constants/event-invitations.constants.ts";
 import { audit } from "../../common/audit/audit.ts";
 import { lockArtist as lockArtistContext } from "../artists/artists.public.ts";
 
@@ -168,10 +169,15 @@ export async function deliveryHistory(tx: Transaction, id: number) {
     },
     select: { details: true },
   });
-  return parseDeliveryHistory(rows.map((row) => row.details));
+  return parseDeliveryEntries(rows.map((row) => row.details), deliveryJournalSchema);
 }
-export function parseDeliveryHistory(value: unknown) {
-  const history = new Map<number, DeliveryJournalEntry>();
+
+export function parseDeliveryAttempts(value: unknown) {
+  return parseDeliveryEntries(value, deliveryAttemptSchema);
+}
+
+function parseDeliveryEntries<T extends DeliveryAttempt>(value: unknown, schema: ZodType<T>) {
+  const history = new Map<number, T>();
   if (typeof value === "string") {
     try {
       value = JSON.parse(value) as unknown;
@@ -181,7 +187,7 @@ export function parseDeliveryHistory(value: unknown) {
   }
   if (!Array.isArray(value)) return history;
   for (const details of value) {
-    const entry = deliveryJournalSchema.safeParse(details);
+    const entry = schema.safeParse(details);
     if (!entry.success) continue;
     const existing = history.get(entry.data.attempt);
     // Each attempt has one claim and at most one outcome. SQL aggregation can return them in either order.
@@ -261,8 +267,14 @@ export async function invitationPage(
     SELECT total.totalItems,p.id,p.program_id AS programId,p.artist_id AS artistId,p.starts_at AS startsAt,
       p.ends_at AS endsAt,p.content,p.fee,p.response_deadline AS responseDeadline,p.status,p.created_at AS createdAt,
       p.updated_at AS updatedAt,a.stage_name AS artistName,a.email AS artistEmail,
-      (SELECT JSON_ARRAYAGG(d.details) FROM audit_logs d
+      (SELECT JSON_ARRAYAGG(JSON_OBJECT(
+          'state', JSON_EXTRACT(d.details, '$.state'),
+          'attempt', JSON_EXTRACT(d.details, '$.attempt'),
+          'changedAt', JSON_EXTRACT(d.details, '$.changedAt'),
+          'leaseExpiresAt', JSON_EXTRACT(d.details, '$.leaseExpiresAt')
+        )) FROM audit_logs d
         WHERE d.entity_type=${INVITATION_DELIVERY_ENTITY}
+          AND JSON_UNQUOTE(JSON_EXTRACT(d.details,'$.schema'))=${INVITATION_DELIVERY_SCHEMA}
           AND JSON_UNQUOTE(JSON_EXTRACT(d.entity_key,'$.invitationId'))=CAST(p.id AS CHAR)) AS delivery,
       response.details AS response,response.created_at AS respondedAt
     FROM (SELECT COUNT(*) AS totalItems FROM filtered) total

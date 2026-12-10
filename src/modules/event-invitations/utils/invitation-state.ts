@@ -1,8 +1,8 @@
 import type { InvitationChoice } from "../constants/event-invitations.constants.ts";
-import type { DeliveryJournalEntry } from "../event-invitations.schema.ts";
+import type { DeliveryAttempt, DeliveryJournalEntry } from "../event-invitations.schema.ts";
 
 export function deliveryStatus(
-  last: DeliveryJournalEntry | undefined,
+  last: Pick<DeliveryAttempt, "state" | "leaseExpiresAt"> | undefined,
   now: Date,
 ) {
   if (
@@ -14,8 +14,8 @@ export function deliveryStatus(
   return last?.state ?? "PENDING";
 }
 
-export function invitationDeliveryState(history: ReadonlyMap<number, DeliveryJournalEntry>, now: Date) {
-  let latest: DeliveryJournalEntry | undefined;
+export function invitationDeliveryState<T extends DeliveryAttempt>(history: ReadonlyMap<number, T>, now: Date) {
+  let latest: T | undefined;
   let accepted = false;
   let uncertain = false;
   for (const entry of history.values()) {

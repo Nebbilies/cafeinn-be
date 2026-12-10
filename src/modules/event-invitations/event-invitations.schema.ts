@@ -51,7 +51,7 @@ export const withdrawInvitation = z
   .strict();
 export const retryInvitationEmail = z.object({
   confirmUncertainAttempt: z.int().positive().optional().describe(
-    "Confirm a resend when any previous attempt has an uncertain outcome. Send the current delivery.attempts value.",
+    "Confirmation is required only when delivery.status is UNKNOWN. Send the current delivery.attempts value. Resending is refused when any attempt was accepted and delivery.status is SENT.",
   ),
 }).strict();
 export const invitationListParameters = {
@@ -125,6 +125,14 @@ export const deliveryJournalSchema = z
   })
   .strict();
 
+export const deliveryAttemptSchema = deliveryJournalSchema.pick({
+  state: true,
+  attempt: true,
+  changedAt: true,
+  leaseExpiresAt: true,
+}).extend({ leaseExpiresAt: deliveryJournalSchema.shape.leaseExpiresAt.nullable() });
+
+export type DeliveryAttempt = z.infer<typeof deliveryAttemptSchema>;
 export type DeliveryJournalEntry = z.infer<typeof deliveryJournalSchema>;
 export type DeliveryOutcome = Extract<DeliveryJournalEntry["state"], "SENT" | "FAILED" | "UNKNOWN">;
 export type ResponseOutcome = z.infer<typeof responseOutputSchema>;

@@ -9,7 +9,7 @@ import mariadb from "mariadb";
 import { createDatabaseOptions } from "../src/database/connection-options.ts";
 import { programTestDatabaseUrl } from "./support/program-test-database.ts";
 import { withRollbackTrigger } from "./support/rollback-trigger.ts";
-import { appendDeliveryJournal, commitResponse, invitationPage, parseDeliveryHistory } from "../src/modules/event-invitations/event-invitations.repository.ts";
+import { appendDeliveryJournal, commitResponse, deliveryHistory, invitationPage, parseDeliveryAttempts } from "../src/modules/event-invitations/event-invitations.repository.ts";
 import { listInvitations, type DeliveryJournalEntry } from "../src/modules/event-invitations/event-invitations.schema.ts";
 import { createTokenSeed } from "../src/modules/event-invitations/utils/invitation-links.ts";
 import { invitationDeliveryState } from "../src/modules/event-invitations/utils/invitation-state.ts";
@@ -891,11 +891,12 @@ test("program contracts, transactions and concurrent writes on isolated MySQL", 
       assert.deepEqual(page.rows.map((row) => row.id), [expectedId]);
       assert.equal(page.totalItems, 1);
       if (status === "PENDING") {
-        const delivery = invitationDeliveryState(parseDeliveryHistory(page.rows[0]?.delivery), now);
+        const delivery = invitationDeliveryState(parseDeliveryAttempts(page.rows[0]?.delivery), now);
         assert.equal(delivery.status, "SENT");
-        assert.equal(delivery.latest?.attempt, 2);
+        assert.deepEqual(delivery.latest, { attempt: 2, state: "FAILED", changedAt: journal.changedAt, leaseExpiresAt: null });
       }
     }
+    assert.deepEqual((await deliveryHistory(db, pending.id)).get(2), { ...journal, attempt: 2, state: "FAILED" });
 
     await db.$transaction(async (tx) => {
       await tx.$executeRaw`UPDATE artist_invitations SET response_deadline = CURRENT_TIMESTAMP(3) WHERE id = ${expired.id}`;

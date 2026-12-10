@@ -8,7 +8,7 @@ import {pageResult} from '../src/common/pagination.ts';
 import {serve} from './support/http-fixture.ts';
 import {createInvitation,listInvitations,type DeliveryJournalEntry} from '../src/modules/event-invitations/event-invitations.schema.ts';
 import {INVITATION_DELIVERY_LEASE_MS} from '../src/modules/event-invitations/constants/event-invitations.constants.ts';
-import {responseToken,validResponseToken} from '../src/modules/event-invitations/utils/invitation-links.ts';
+import {invitationLinks,responseToken,validResponseToken} from '../src/modules/event-invitations/utils/invitation-links.ts';
 import {responseHtml} from '../src/modules/event-invitations/utils/invitation-messages.ts';
 import {confirmedMailFailure,deliveryMayBeClaimed,deliveryStatus,firstResponseDecision,responseIsAvailable} from '../src/modules/event-invitations/utils/invitation-state.ts';
 import {submitInvitationEmail,type DeliveryClaim,create as createInvitationService,detail as invitationDetailService,list as listInvitationService,respond as respondToInvitation,retry as retryInvitationService,withdraw as withdrawInvitationService} from '../src/modules/event-invitations/event-invitations.service.ts';
@@ -54,7 +54,7 @@ test('response links are action-specific, constant-time checked, and seeded plac
 test('delivery retries reuse frozen context and links, recording failure without changing response state',async()=>{
   process.env.EVENT_INVITATION_SECRET='f'.repeat(64);
   process.env.PUBLIC_APP_ORIGIN='https://events.example/';
-  const claim:DeliveryClaim={id:42,artistId:7,claimId:'claim-1',attempt:1,recipient:'artist@example.com',subject:'Artist invitation: Acoustic night',context:{artist:'A & B',program:'Acoustic night',startsAt:'2026-12-20T12:00:00.000Z',endsAt:'2026-12-20T13:00:00.000Z',content:'Songs <and> stories',fee:0,deadline:'2026-12-20T11:00:00.000Z'},acceptSeed:'1'.repeat(64),declineSeed:'2'.repeat(64)};
+  const claim:DeliveryClaim={id:42,artistId:7,claimId:'claim-1',attempt:1,recipient:'artist@example.com',subject:'Artist invitation: Acoustic night',context:{artist:'A & B',program:'Acoustic night',startsAt:'2026-12-20T12:00:00.000Z',endsAt:'2026-12-20T13:00:00.000Z',content:'Songs <and> stories',fee:0,deadline:'2026-12-20T11:00:00.000Z'},links:invitationLinks(42,'1'.repeat(64),'2'.repeat(64))};
   const sent:Parameters<typeof sendMail>[0][]=[];
   let calls=0;
   const mailer:typeof sendMail=async(message)=>{sent.push(message);calls++;if(calls===1)throw Object.assign(new Error('test SMTP rejection'), { responseCode: 451 });};
@@ -145,13 +145,12 @@ test('expired links are unavailable without a response write and the first respo
 
 test('delivery recovery requires confirmation for an expired claim',()=>{
   const now=new Date('2026-12-20T12:00:00.000Z');
-  const base={schema:'artist-invitation-delivery/v1' as const,attempt:1,recipient:'artist@example.com',subject:'Invitation',context:{artist:'Artist',program:'Program',startsAt:'2026-12-20T12:00:00.000Z',endsAt:'2026-12-20T13:00:00.000Z',content:'Set',fee:0,deadline:'2026-12-20T11:00:00.000Z'},changedAt:now.toISOString()};
   assert.equal(deliveryMayBeClaimed('FAILED', false), true);
   assert.equal(deliveryMayBeClaimed('SENT', true), false);
-  const current = deliveryStatus({...base,state:'CLAIMED',claimId:'claim',leaseExpiresAt:'2026-12-20T12:01:00.000Z'},now);
+  const current = deliveryStatus({state:'CLAIMED',leaseExpiresAt:'2026-12-20T12:01:00.000Z'},now);
   assert.equal(current, 'CLAIMED');
   assert.equal(deliveryMayBeClaimed(current, true), false);
-  const abandoned = deliveryStatus({...base,state:'CLAIMED',claimId:'claim',leaseExpiresAt:'2026-12-20T11:59:00.000Z'},now);
+  const abandoned = deliveryStatus({state:'CLAIMED',leaseExpiresAt:'2026-12-20T11:59:00.000Z'},now);
   assert.equal(abandoned, 'UNKNOWN');
   assert.equal(deliveryMayBeClaimed(abandoned, false), false);
   assert.equal(deliveryMayBeClaimed(abandoned, true), true);
@@ -336,7 +335,8 @@ test('invitation listing returns filtered totals and empty beyond-end items from
 
 test('listing uses the same post-authorization time for its expiry filter and DTO', async (context) => {
   const deadline = new Date('2030-01-01T11:00:00Z');
-  useInvitationClock(context, '2030-01-01T10:59:59Z');
+  const beforeDeadline = new Date('2030-01-01T10:59:59Z');
+  useInvitationClock(context, beforeDeadline.toISOString());
   const row = {
     totalItems: 1n, id: 42, programId: 2, artistId: 7, startsAt: deadline, endsAt: deadline,
     content: 'Set', fee: 0, responseDeadline: deadline, status: 'PENDING', createdAt: deadline,
@@ -349,6 +349,16 @@ test('listing uses the same post-authorization time for its expiry filter and DT
   const result = await listInvitationService(staffToken, 2, listInvitations.parse({ status: 'EXPIRED' }));
   assert.equal(result.items[0]?.status, 'EXPIRED');
   assert.equal(result.pagination.totalItems, 1);
+
+  context.mock.timers.setTime(beforeDeadline.getTime());
+  controls.onAuthorize = undefined;
+  controls.onInvitationPage = (filter) => {
+    assert.deepEqual(filter.values, [2, beforeDeadline]);
+    context.mock.timers.setTime(deadline.getTime() + 1);
+  };
+  const pending = await listInvitationService(staffToken, 2, listInvitations.parse({ status: 'PENDING' }));
+  assert.equal(pending.items[0]?.status, 'PENDING');
+  assert.equal(pending.pagination.totalItems, 1);
 });
 
 const performance = {
@@ -402,6 +412,45 @@ test('creation returns the committed ID and journal state when the delivery clai
   assert.equal(created.delivery.attempts, 0);
   assert.equal(created.deliveryWarning?.code, 'DELIVERY_ATTEMPT_UNAVAILABLE');
   assert.equal(mailer.mock.callCount(), 0);
+});
+
+test('retry returns a missing public origin error before claiming a delivery attempt', async (context) => {
+  useInvitationClock(context);
+  process.env.EVENT_INVITATION_SECRET = 'f'.repeat(64);
+  const publicOrigin = 'https://events.example';
+  process.env.PUBLIC_APP_ORIGIN = publicOrigin;
+  const { state } = mockInvitationDatabase(context);
+  context.after(disconnectDatabase);
+  const created = await createInvitationService(staffToken, 2, performance, async () => {
+    throw Object.assign(new Error('SMTP rejected the message'), { responseCode: 451 });
+  });
+  assert.equal(created.delivery.status, 'FAILED');
+  const auditCount = state.audit.length;
+  const base = await serve(createApp(), context);
+
+  delete process.env.PUBLIC_APP_ORIGIN;
+  try {
+    const response = await fetch(`${base}/api/v1/programs/2/invitations/${created.id}/retry-email`, {
+      method: 'POST', headers: { cookie: `cafeinn_session=${staffToken}` },
+    });
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), {
+      error: {
+        code: 'PUBLIC_ORIGIN_UNAVAILABLE',
+        message: 'Set PUBLIC_APP_ORIGIN to the trusted public backend origin before sending invitations.',
+      },
+    });
+    assert.equal(state.audit.length, auditCount);
+    assert.deepEqual((await invitationDetailService(staffToken, 2, created.id)).delivery, created.delivery);
+  } finally {
+    process.env.PUBLIC_APP_ORIGIN = publicOrigin;
+  }
+
+  const mailer = context.mock.fn<typeof sendMail>(async () => {});
+  const retried = await retryInvitationService(staffToken, 2, created.id, { mailer });
+  assert.equal(retried.delivery.status, 'SENT');
+  assert.equal(retried.delivery.attempts, 2);
+  assert.equal(mailer.mock.callCount(), 1);
 });
 
 test('an accepted email without saved bookkeeping requires confirmation of the current attempt', async (context) => {
@@ -856,6 +905,9 @@ test('Swagger lists every invitation endpoint with declared path parameters and 
   assert.ok(pathNames.includes('/invitation-response/{invitationId}/{choice}'));
   assert.ok(pathNames.includes('/api/v1/programs/{programId}/invitations'));
   const response = paths['/invitation-response/{invitationId}/{choice}'];
+  const retry = paths['/api/v1/programs/{programId}/invitations/{invitationId}/retry-email'].post;
+  assert.ok(retry.responses[503]);
+  assert.match(retry.description, /SUPERSEDED/);
   assert.match(response.get.description, /read-only/);
   assert.ok(response.post.requestBody.content['application/x-www-form-urlencoded']);
   for(const [path,methods] of Object.entries(paths)){

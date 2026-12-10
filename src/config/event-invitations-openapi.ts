@@ -27,7 +27,7 @@ const staffErrors = {
   409: "The invitation or program state conflicts with this operation.",
   422: "The artist, venue area, or performance interval is ineligible.",
   500: "Unexpected application error.",
-  503: "Invitation link configuration is unavailable.",
+  503: "Invitation link configuration is unavailable. PUBLIC_ORIGIN_UNAVAILABLE indicates a missing public origin. INVITATION_LINKS_UNAVAILABLE indicates a missing or placeholder signing secret.",
 };
 
 function schemaFor(schema: z.ZodType, io: "input" | "output") {
@@ -158,10 +158,10 @@ export const eventInvitationPaths = {
     post: operation("Retry email delivery for the same invitation", {
       operationId: "retryProgramInvitationEmail",
       invitation: true,
-      description: "If the artist's email changed, withdraw this invitation and issue a new one to the current address.",
+      description: "If the artist's email changed, withdraw the invitation only if it is still unanswered. Check that the withdrawal response has status SUPERSEDED before issuing a new invitation to the current address.",
       input: retryInvitationEmail,
       bodyRequired: false,
-      errors: [409],
+      errors: [409, 503],
     }),
   },
   "/invitation-response/{invitationId}/{choice}": {
