@@ -65,7 +65,7 @@ export async function transferHeldBookingForMaintenance(
   },
 ): Promise<HeldBookingMaintenanceSummary> {
   const booking = await findRoomBookingForMaintenance(tx, input.bookingId);
-  if (!booking || booking.status !== 'HELD') {
+  if (booking?.status !== 'HELD') {
     throw new ApiError(409, 'BOOKING_NOT_RESOLVABLE');
   }
   const previousRoomId = booking.roomId;
@@ -98,7 +98,7 @@ export async function cancelHeldBookingForMaintenance(
 ): Promise<HeldBookingMaintenanceSummary> {
   const reason = maintenanceCancellationReason.parse(input.reason);
   const booking = await findRoomBookingForMaintenance(tx, input.bookingId);
-  if (!booking || booking.status !== 'HELD') {
+  if (booking?.status !== 'HELD') {
     throw new ApiError(409, 'BOOKING_NOT_RESOLVABLE');
   }
   const updated = await cancelRoomBookingRecord(tx, booking.id);

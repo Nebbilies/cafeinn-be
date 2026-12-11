@@ -43,7 +43,7 @@ export async function lockRoomContext(
 ): Promise<RoomContext> {
   await lockStudyRooms(tx, [roomId]);
   const room = await findStudyRoomById(tx, roomId);
-  if (!room || room.deletedAt !== null) {
+  if (room?.deletedAt !== null) {
     throw new ApiError(404, 'ROOM_NOT_FOUND');
   }
   return {
@@ -100,7 +100,7 @@ export async function readEffectiveRoomPricing(
   roomId: number,
 ): Promise<EffectiveRoomPricing> {
   const room = await findStudyRoomById(tx, roomId);
-  if (!room || room.deletedAt !== null) {
+  if (room?.deletedAt !== null) {
     throw new ApiError(404, 'ROOM_NOT_FOUND');
   }
   const settingValues = await findRoundingSettingValues(tx, room.id);

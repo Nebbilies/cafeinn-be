@@ -264,7 +264,7 @@ async function applyMaintenanceResolution(
   }
 
   const targetRoom = await findStudyRoomById(tx, resolution.targetRoomId);
-  if (!targetRoom || targetRoom.deletedAt !== null) {
+  if (targetRoom?.deletedAt !== null) {
     throw new ApiError(422, 'ROOM_UNAVAILABLE');
   }
   assertRoomServiceable(targetRoom);
@@ -308,9 +308,9 @@ async function applyMaintenanceResolutions(
   for (const resolution of resolutions) {
     const booking = affectedById.get(resolution.bookingId);
     if (!booking) throw new ApiError(409, 'ROOM_MAINTENANCE_PLAN_CHANGED');
-    notifications.push(
-      await applyMaintenanceResolution(tx, sourceRoom, actorId, resolution, booking),
-    );
+    // Sequential execution is required so later transfers see earlier in-batch transfers on the same transaction.
+    const item = await applyMaintenanceResolution(tx, sourceRoom, actorId, resolution, booking); // NOSONAR
+    notifications.push(item);
   }
   return notifications;
 }

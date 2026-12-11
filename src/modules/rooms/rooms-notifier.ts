@@ -74,16 +74,16 @@ function summarizeResolution(
   return items[0]?.kind ?? 'CANCEL';
 }
 
+const MAINTENANCE_SUBJECTS: Record<'TRANSFER' | 'CANCEL' | 'MIXED', string> = {
+  TRANSFER: 'Study room booking transferred due to maintenance',
+  CANCEL: 'Study room booking cancelled due to maintenance',
+  MIXED: 'Study room booking updates due to maintenance',
+};
+
 function buildMessage(
   items: readonly MaintenanceNotificationItem[],
 ): { subject: string; text: string } {
-  const resolution = summarizeResolution(items);
-  const subject =
-    resolution === 'TRANSFER'
-      ? 'Study room booking transferred due to maintenance'
-      : resolution === 'CANCEL'
-        ? 'Study room booking cancelled due to maintenance'
-        : 'Study room booking updates due to maintenance';
+  const subject = MAINTENANCE_SUBJECTS[summarizeResolution(items)];
 
   const lines = items.map((item) => {
     const interval = formatInterval(
