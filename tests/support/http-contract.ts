@@ -65,6 +65,30 @@ export async function expectInvalidQueries(
   );
 }
 
+export async function expectInvalidBodies(
+  base: string,
+  method: 'POST' | 'PATCH',
+  path: string,
+  bodies: readonly unknown[],
+  cookie?: string,
+) {
+  await Promise.all(
+    bodies.map(async (body) => {
+      const label = `${method} ${path} ${JSON.stringify(body)}`;
+      const response = await fetch(base + path, {
+        method,
+        headers: {
+          'content-type': 'application/json',
+          ...(cookie ? { cookie } : {}),
+        },
+        body: JSON.stringify(body),
+      });
+      assert.equal(response.status, 400, label);
+      assert.equal((await response.json()).error.code, 'INVALID_INPUT', label);
+    }),
+  );
+}
+
 export function openApiParameters(operation: {
   parameters: readonly { name: string; schema: Record<string, unknown> }[];
 }): Record<string, Record<string, unknown>> {

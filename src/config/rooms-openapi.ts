@@ -113,13 +113,62 @@ const roomIdParameter = {
   schema: { type: 'integer', minimum: 1, maximum: MAX_ROOM_ID },
 };
 
-const roomErrorDescriptions: Record<number, string> = {
-  400: 'Invalid input, query parameters, or identifier.',
-  401: 'Authentication session required or expired.',
-  403: `Origin rejected or missing ${ROOMS_MANAGE_PERMISSION} permission.`,
-  404: 'Study room not found.',
-  409: 'Duplicate room code, active rental, future booking, outstanding charge, or invalid maintenance state.',
-  422: 'Target study room is unavailable or in maintenance.',
+const roomListErrorDescriptions: Record<number, string> = {
+  400: 'Invalid query parameters (INVALID_INPUT).',
+  401: 'Authentication session required or expired (SESSION_REQUIRED).',
+};
+
+const roomCreateErrorDescriptions: Record<number, string> = {
+  400: 'Invalid request body (INVALID_INPUT).',
+  401: 'Authentication session required or expired (SESSION_REQUIRED).',
+  403: `Origin rejected or missing ${ROOMS_MANAGE_PERMISSION} permission (FORBIDDEN).`,
+  409: 'Duplicate room code across live and soft-deleted rooms (ROOM_CODE_EXISTS).',
+};
+
+const roomDetailErrorDescriptions: Record<number, string> = {
+  400: 'Invalid room identifier (INVALID_INPUT).',
+  401: 'Authentication session required or expired (SESSION_REQUIRED).',
+  404: 'Study room not found (ROOM_NOT_FOUND).',
+};
+
+const roomPatchErrorDescriptions: Record<number, string> = {
+  400: 'Invalid room identifier or request body (INVALID_INPUT).',
+  401: 'Authentication session required or expired (SESSION_REQUIRED).',
+  403: `Origin rejected or missing ${ROOMS_MANAGE_PERMISSION} permission (FORBIDDEN).`,
+  404: 'Study room not found (ROOM_NOT_FOUND).',
+  409: 'Duplicate room code (ROOM_CODE_EXISTS).',
+};
+
+const roomDeleteErrorDescriptions: Record<number, string> = {
+  400: 'Invalid room identifier (INVALID_INPUT).',
+  401: 'Authentication session required or expired (SESSION_REQUIRED).',
+  403: `Origin rejected or missing ${ROOMS_MANAGE_PERMISSION} permission (FORBIDDEN).`,
+  404: 'Study room not found (ROOM_NOT_FOUND).',
+  409: 'Active rental (ROOM_IN_USE), future booking (ROOM_HAS_FUTURE_BOOKING), or outstanding rental charge (ROOM_HAS_OUTSTANDING_CHARGE).',
+};
+
+const maintenanceImpactErrorDescriptions: Record<number, string> = {
+  400: 'Invalid room identifier or maintenance window query (INVALID_INPUT).',
+  401: 'Authentication session required or expired (SESSION_REQUIRED).',
+  403: `Missing ${ROOMS_MANAGE_PERMISSION} permission (FORBIDDEN).`,
+  404: 'Study room not found (ROOM_NOT_FOUND).',
+};
+
+const enterMaintenanceErrorDescriptions: Record<number, string> = {
+  400: 'Invalid room identifier, maintenance window, or resolutions (INVALID_INPUT).',
+  401: 'Authentication session required or expired (SESSION_REQUIRED).',
+  403: `Origin rejected or missing ${ROOMS_MANAGE_PERMISSION} permission (FORBIDDEN).`,
+  404: 'Study room not found (ROOM_NOT_FOUND).',
+  409: 'Room already in maintenance (ROOM_ALREADY_IN_MAINTENANCE), resolution set out of sync (ROOM_MAINTENANCE_PLAN_CHANGED), overlapping active rental or unclosed checked-in booking (ROOM_IN_USE), booking no longer resolvable (BOOKING_NOT_RESOLVABLE), target room capacity exceeded (ROOM_CAPACITY_EXCEEDED), or target slot conflict (BOOKING_SLOT_TAKEN).',
+  422: 'Target study room is missing, deleted, or in maintenance (ROOM_UNAVAILABLE).',
+};
+
+const exitMaintenanceErrorDescriptions: Record<number, string> = {
+  400: 'Invalid room identifier (INVALID_INPUT).',
+  401: 'Authentication session required or expired (SESSION_REQUIRED).',
+  403: `Origin rejected or missing ${ROOMS_MANAGE_PERMISSION} permission (FORBIDDEN).`,
+  404: 'Study room not found (ROOM_NOT_FOUND).',
+  409: 'Room is not in maintenance (ROOM_NOT_IN_MAINTENANCE).',
 };
 
 const roomErrorExamples: Record<number, { error: { code: string; message: string } }> = {
@@ -133,7 +182,7 @@ const roomErrorExamples: Record<number, { error: { code: string; message: string
 
 function errorResponses(
   codes: readonly number[],
-  descriptions: Record<number, string> = roomErrorDescriptions,
+  descriptions: Record<number, string>,
   exampleOverrides: Record<number, { error: { code: string; message: string } }> = {},
 ) {
   return Object.fromEntries(
@@ -169,7 +218,7 @@ export const roomPaths = {
           description: 'Paginated study-room directory.',
           content: content(paginatedResponse(roomOutput)),
         },
-        ...errorResponses([400, 401]),
+        ...errorResponses([400, 401], roomListErrorDescriptions),
       },
     },
     post: {
@@ -186,7 +235,7 @@ export const roomPaths = {
           description: 'Created study room.',
           content: content(roomOutput),
         },
-        ...errorResponses([400, 401, 403, 409]),
+        ...errorResponses([400, 401, 403, 409], roomCreateErrorDescriptions),
       },
     },
   },
@@ -203,7 +252,7 @@ export const roomPaths = {
           description: 'Study room detail.',
           content: content(roomOutput),
         },
-        ...errorResponses([400, 401, 404]),
+        ...errorResponses([400, 401, 404], roomDetailErrorDescriptions),
       },
     },
     patch: {
@@ -221,7 +270,7 @@ export const roomPaths = {
           description: 'Updated study room.',
           content: content(roomOutput),
         },
-        ...errorResponses([400, 401, 403, 404, 409]),
+        ...errorResponses([400, 401, 403, 404, 409], roomPatchErrorDescriptions),
       },
     },
     delete: {
@@ -232,7 +281,7 @@ export const roomPaths = {
       parameters: [roomIdParameter],
       responses: {
         '204': { description: 'Study room soft-deleted.' },
-        ...errorResponses([400, 401, 403, 404, 409], roomErrorDescriptions, {
+        ...errorResponses([400, 401, 403, 404, 409], roomDeleteErrorDescriptions, {
           409: { error: { code: 'ROOM_HAS_FUTURE_BOOKING', message: 'ROOM_HAS_FUTURE_BOOKING' } },
         }),
       },
@@ -257,7 +306,7 @@ export const roomPaths = {
           description: 'Affected bookings and active rentals.',
           content: content(maintenanceImpactOutput),
         },
-        ...errorResponses([400, 401, 403, 404]),
+        ...errorResponses([400, 401, 403, 404], maintenanceImpactErrorDescriptions),
       },
     },
   },
@@ -277,7 +326,7 @@ export const roomPaths = {
           description:
             'Room moved to MAINTENANCE and affected bookings resolved.',
         },
-        ...errorResponses([400, 401, 403, 404, 409, 422], roomErrorDescriptions, {
+        ...errorResponses([400, 401, 403, 404, 409, 422], enterMaintenanceErrorDescriptions, {
           409: { error: { code: 'ROOM_MAINTENANCE_PLAN_CHANGED', message: 'ROOM_MAINTENANCE_PLAN_CHANGED' } },
         }),
       },
@@ -292,7 +341,7 @@ export const roomPaths = {
       parameters: [roomIdParameter],
       responses: {
         '204': { description: 'Room returned to ACTIVE.' },
-        ...errorResponses([400, 401, 403, 404, 409], roomErrorDescriptions, {
+        ...errorResponses([400, 401, 403, 404, 409], exitMaintenanceErrorDescriptions, {
           409: { error: { code: 'ROOM_NOT_IN_MAINTENANCE', message: 'ROOM_NOT_IN_MAINTENANCE' } },
         }),
       },

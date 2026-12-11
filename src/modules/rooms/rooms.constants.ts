@@ -36,8 +36,3 @@ export const DEFAULT_ROUNDING_MINUTES = 15;
 export const GLOBAL_ROUNDING_SETTING_KEY = 'rooms.rounding_minutes';
 export const roomRoundingSettingKey = (roomId: number) =>
   `rooms.${roomId}.rounding_minutes`;
-
-export type TimeWindow = {
-  readonly start: Date;
-  readonly end: Date;
-};

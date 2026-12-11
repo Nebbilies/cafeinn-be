@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { once } from 'node:events';
+import { type AddressInfo, createServer } from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createApp } from '../src/app.ts';
 import { ApiError } from '../src/common/api-error.ts';
 import { disconnectDatabase, getPrisma } from '../src/database/prisma.ts';
-import { transaction } from '../src/database/transaction.ts';
+import { type Transaction, transaction } from '../src/database/transaction.ts';
 import { hashPassword } from '../src/modules/auth/auth-password.ts';
 import {
   cancelHeldBookingForMaintenance,
@@ -18,7 +21,6 @@ import {
   lockRooms,
   readEffectiveRoomPricing,
 } from '../src/modules/rooms/rooms.public.ts';
-import { enterMaintenance } from '../src/modules/rooms/rooms.service.ts';
 import { serve } from './support/http-fixture.ts';
 import { roomsTestDatabaseUrl } from './support/rooms-test-database.ts';
 
@@ -59,6 +61,92 @@ async function login(base: string, identifier: string, password: string) {
   assert.ok(setCookie);
   const cookie = setCookie.split(';')[0] ?? '';
   return { cookie, token: cookie.replace(/^cafeinn_session=/, '') };
+}
+
+/**
+ * True when the raw call is the `FOR UPDATE` row lock on `table` for the given row ID.
+ * A `Prisma.join` interpolation arrives as one value wrapping the joined ID list.
+ */
+function isRowLockOn(
+  strings: TemplateStringsArray,
+  values: unknown[],
+  table: string,
+  id: number,
+) {
+  const rendered = strings.join('?');
+  if (!/\bFOR\s+UPDATE\b/i.test(rendered) || !rendered.includes(table)) {
+    return false;
+  }
+  const bound = values[0] as { values?: unknown[] } | undefined;
+  const ids = Array.isArray(bound?.values) ? bound.values : [values[0]];
+  return ids.includes(id);
+}
+
+/**
+ * Arms `arm` on every transaction Prisma opens while `run` is in flight, so the in-process
+ * HTTP workers pass through the probe. The original client method is restored in `finally`.
+ */
+async function withArmedTransactions<T>(
+  arm: (tx: Transaction) => Transaction,
+  run: () => Promise<T>,
+): Promise<T> {
+  const db = getPrisma();
+  type TxWork = (tx: Transaction) => Promise<unknown>;
+  const original = db.$transaction as (
+    work: TxWork,
+    options?: unknown,
+  ) => Promise<unknown>;
+  const armed = (work: TxWork, options?: unknown) =>
+    original.call(db, (tx: Transaction) => work(arm(tx)), options);
+  db.$transaction = armed as unknown as typeof db.$transaction;
+  try {
+    return await run();
+  } finally {
+    db.$transaction = original as unknown as typeof db.$transaction;
+  }
+}
+
+/** Waits for a coordination signal, failing fast when the worker settles first or never signals. */
+async function waitForLockPoint(
+  signal: Promise<void>,
+  worker: Promise<unknown>,
+  label: string,
+) {
+  const outcome = await Promise.race([
+    signal.then(() => 'reached' as const),
+    worker.then(() => {
+      throw new Error(`${label} settled before reaching its lock query`);
+    }),
+    delay(5_000, 'timeout' as const, { ref: false }),
+  ]);
+  if (outcome === 'timeout') {
+    throw new Error(`${label} did not reach its lock query within 5000 ms`);
+  }
+}
+
+/**
+ * Runs `run` while an ephemeral loopback TCP endpoint drops every accepted connection,
+ * so post-commit maintenance notifications fail without a real SMTP server.
+ */
+async function withDroppingSmtp<T>(run: () => Promise<T>): Promise<T> {
+  const server = createServer((socket) => socket.destroy());
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const previousHost = process.env.SMTP_HOST;
+  const previousPort = process.env.SMTP_PORT;
+  process.env.SMTP_HOST = '127.0.0.1';
+  process.env.SMTP_PORT = String((server.address() as AddressInfo).port);
+  try {
+    return await run();
+  } finally {
+    if (previousHost === undefined) delete process.env.SMTP_HOST;
+    else process.env.SMTP_HOST = previousHost;
+    if (previousPort === undefined) delete process.env.SMTP_PORT;
+    else process.env.SMTP_PORT = previousPort;
+    await new Promise<void>((resolve, reject) => {
+      server.close((error) => (error ? reject(error) : resolve()));
+    });
+  }
 }
 
 test('study-room directory, pricing seam, booking maintenance seam, and maintenance lifecycle on isolated MySQL', async (context) => {
@@ -105,10 +193,23 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
       employeeRoles: { create: { roleId: staffRole.id } },
     },
   });
+  // Second manager session: authorization locks the caller's own employee row, so one shared
+  // session would block the second worker before it reaches the study_rooms row lock.
+  await db.employee.create({
+    data: {
+      username: 'rooms-admin-two',
+      fullName: 'Rooms Admin Two',
+      email: 'rooms-admin-two@example.test',
+      passwordHash,
+      status: 'ACTIVE',
+      employeeRoles: { create: { roleId: adminRole.id } },
+    },
+  });
 
   const base = await serve(createApp(), context);
   const adminSession = await login(base, 'rooms-admin', password);
   const staffSession = await login(base, 'rooms-staff', password);
+  const secondManagerSession = await login(base, 'rooms-admin-two', password);
 
   // --- 1. Directory create, duplicate race, search, list, detail, permissions ---
   const staffCreate = await requestJson(
@@ -335,6 +436,12 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
   );
   assert.equal(patchA.status, 200);
   assert.equal(patchA.body.hourlyRate, 75_000);
+
+  // The repriced room hands its new rate to the next rental while the historical rental keeps its snapshot
+  const repricedPricing = await transaction((tx) =>
+    readEffectiveRoomPricing(tx, roomA.id),
+  );
+  assert.equal(repricedPricing.hourlyRate, 75_000);
 
   const histAfter = await db.roomRental.findUniqueOrThrow({
     where: { id: histRental.id },
@@ -766,21 +873,25 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
     },
   });
 
-  // Enter maintenance with failing mail sender: commit stands and does not throw
-  await enterMaintenance(
-    adminSession.token,
-    roomA.id,
-    {
-      windowStart: winStart.toISOString(),
-      windowEnd: winEnd.toISOString(),
-      resolutions: [
-        { bookingId: bookingBoundaryStart.id, action: 'TRANSFER', targetRoomId: roomB.id },
-        { bookingId: bookingMiddle.id, action: 'CANCEL', reason: 'AC servicing' },
-        { bookingId: bookingBoundaryEnd.id, action: 'TRANSFER', targetRoomId: roomB.id },
-      ],
-    },
-    () => Promise.reject(new Error('Simulated SMTP outage')),
+  // Enter maintenance over HTTP while SMTP delivery fails: the 204 commit stands and is not rolled back
+  const enterWithFailingMail = await withDroppingSmtp(() =>
+    requestJson(
+      base,
+      'POST',
+      `/api/v1/rooms/${roomA.id}/enter-maintenance`,
+      adminSession.cookie,
+      {
+        windowStart: winStart.toISOString(),
+        windowEnd: winEnd.toISOString(),
+        resolutions: [
+          { bookingId: bookingBoundaryStart.id, action: 'TRANSFER', targetRoomId: roomB.id },
+          { bookingId: bookingMiddle.id, action: 'CANCEL', reason: 'AC servicing' },
+          { bookingId: bookingBoundaryEnd.id, action: 'TRANSFER', targetRoomId: roomB.id },
+        ],
+      },
+    ),
   );
+  assert.equal(enterWithFailingMail.status, 204);
 
   assert.equal(
     (await db.studyRoom.findUniqueOrThrow({ where: { id: roomA.id } })).status,
@@ -840,37 +951,97 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
   assert.equal(exitAgain.status, 409);
   assert.equal(exitAgain.body.error.code, 'ROOM_NOT_IN_MAINTENANCE');
 
-  // Concurrent enter-maintenance contention on roomSmall: 1 succeeds (204), 1 conflicts (409 ROOM_ALREADY_IN_MAINTENANCE)
-  const [maintRace1, maintRace2] = await Promise.all([
-    requestJson(
-      base,
-      'POST',
-      `/api/v1/rooms/${roomSmall.id}/enter-maintenance`,
-      adminSession.cookie,
-      {
-        windowStart: winStart.toISOString(),
-        windowEnd: winEnd.toISOString(),
-        resolutions: [],
+  // Concurrent enter-maintenance contention on roomSmall, gated on the real study_rooms row lock:
+  // the first request holds the lock, the second blocks on it, then observes the committed status.
+  let signalFirstLocked!: () => void;
+  const firstLocked = new Promise<void>((resolve) => {
+    signalFirstLocked = resolve;
+  });
+  let signalSecondReachedLock!: () => void;
+  const secondReachedLock = new Promise<void>((resolve) => {
+    signalSecondReachedLock = resolve;
+  });
+  let releaseFirstLock!: () => void;
+  const firstLockGate = new Promise<void>((resolve) => {
+    releaseFirstLock = resolve;
+  });
+  let matchedLocks = 0;
+
+  function armEnterMaintenanceLock(tx: Transaction) {
+    return new Proxy(tx, {
+      get(target, prop, receiver) {
+        if (prop !== '$queryRaw') return Reflect.get(target, prop, receiver);
+        return async (strings: TemplateStringsArray, ...values: unknown[]) => {
+          if (!isRowLockOn(strings, values, 'FROM study_rooms', roomSmall.id)) {
+            return target.$queryRaw(strings, ...values);
+          }
+          matchedLocks += 1;
+          if (matchedLocks > 1) {
+            signalSecondReachedLock();
+            return target.$queryRaw(strings, ...values);
+          }
+          const rows = await target.$queryRaw(strings, ...values);
+          signalFirstLocked();
+          await firstLockGate;
+          return rows;
+        };
       },
-    ),
-    requestJson(
-      base,
-      'POST',
-      `/api/v1/rooms/${roomSmall.id}/enter-maintenance`,
-      adminSession.cookie,
-      {
-        windowStart: winStart.toISOString(),
-        windowEnd: winEnd.toISOString(),
-        resolutions: [],
-      },
-    ),
-  ]);
-  assert.deepEqual(
-    [maintRace1.status, maintRace2.status].sort((a, b) => a - b),
-    [204, 409],
-  );
-  const maintConflict = maintRace1.status === 409 ? maintRace1.body : maintRace2.body;
-  assert.equal(maintConflict.error.code, 'ROOM_ALREADY_IN_MAINTENANCE');
+    });
+  }
+
+  const enterSmallBody = {
+    windowStart: winStart.toISOString(),
+    windowEnd: winEnd.toISOString(),
+    resolutions: [],
+  };
+  let firstEnterSmall: ReturnType<typeof requestJson> | undefined;
+  let secondEnterSmall: ReturnType<typeof requestJson> | undefined;
+  try {
+    await withArmedTransactions(armEnterMaintenanceLock, async () => {
+      firstEnterSmall = requestJson(
+        base,
+        'POST',
+        `/api/v1/rooms/${roomSmall.id}/enter-maintenance`,
+        adminSession.cookie,
+        enterSmallBody,
+      );
+      await waitForLockPoint(firstLocked, firstEnterSmall, 'first enter-maintenance request');
+      secondEnterSmall = requestJson(
+        base,
+        'POST',
+        `/api/v1/rooms/${roomSmall.id}/enter-maintenance`,
+        secondManagerSession.cookie,
+        enterSmallBody,
+      );
+      await waitForLockPoint(
+        secondReachedLock,
+        secondEnterSmall,
+        'second enter-maintenance request',
+      );
+    });
+    if (!firstEnterSmall || !secondEnterSmall) {
+      throw new Error('enter-maintenance workers were not started');
+    }
+    releaseFirstLock();
+    const [maintRace1, maintRace2] = await Promise.all([
+      firstEnterSmall,
+      secondEnterSmall,
+    ]);
+    assert.deepEqual(
+      [maintRace1.status, maintRace2.status].sort((a, b) => a - b),
+      [204, 409],
+    );
+    const maintConflict = maintRace1.status === 409 ? maintRace1.body : maintRace2.body;
+    assert.equal(maintConflict.error.code, 'ROOM_ALREADY_IN_MAINTENANCE');
+    assert.equal(
+      (await db.studyRoom.findUniqueOrThrow({ where: { id: roomSmall.id } })).status,
+      'MAINTENANCE',
+    );
+  } finally {
+    releaseFirstLock();
+    await firstEnterSmall?.catch(() => {});
+    await secondEnterSmall?.catch(() => {});
+  }
 
   // --- 5. Soft delete guards (future booking, active rental, outstanding charges, historical allowed) ---
   // roomA has future disjoint HELD booking -> 409 ROOM_HAS_FUTURE_BOOKING
@@ -1071,6 +1242,58 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
     after: { status: 'MAINTENANCE' },
     windowStart: winStart.toISOString(),
     windowEnd: winEnd.toISOString(),
+  });
+
+  // RECORD_CREATED from POST /api/v1/rooms
+  const createAudit = audits.find(
+    (row) =>
+      row.action === 'RECORD_CREATED' &&
+      row.entityType === 'study_rooms' &&
+      (row.entityKey as { id?: number } | null)?.id === roomA.id,
+  );
+  assert.ok(createAudit);
+  assert.equal(createAudit.employeeId, admin.id);
+  assert.deepEqual(createAudit.entityKey, { id: roomA.id });
+  assert.equal(
+    (createAudit.details as { after: { code: string } }).after.code,
+    'R101',
+  );
+
+  // RECORD_UPDATED from PATCH /api/v1/rooms/{id}
+  const repriceAudit = audits.find(
+    (row) =>
+      row.action === 'RECORD_UPDATED' &&
+      row.entityType === 'study_rooms' &&
+      (row.details as { after?: { name?: string } } | null)?.after?.name ===
+        'Alpha Repriced',
+  );
+  assert.ok(repriceAudit);
+  assert.equal(repriceAudit.employeeId, admin.id);
+  assert.deepEqual(repriceAudit.entityKey, { id: roomA.id });
+  const repriceDetails = repriceAudit.details as {
+    before: { hourlyRate: number };
+    after: { hourlyRate: number; name: string };
+  };
+  assert.equal(repriceDetails.before.hourlyRate, 60_000);
+  assert.equal(repriceDetails.after.hourlyRate, 75_000);
+  assert.equal(repriceDetails.after.name, 'Alpha Repriced');
+
+  // RECORD_UPDATED from POST /api/v1/rooms/{id}/exit-maintenance
+  const exitAudit = audits.find(
+    (row) =>
+      row.action === 'RECORD_UPDATED' &&
+      row.entityType === 'study_rooms' &&
+      (row.details as { before?: { status?: string } } | null)?.before?.status ===
+        'MAINTENANCE' &&
+      (row.details as { after?: { status?: string } } | null)?.after?.status ===
+        'ACTIVE',
+  );
+  assert.ok(exitAudit);
+  assert.equal(exitAudit.employeeId, admin.id);
+  assert.deepEqual(exitAudit.entityKey, { id: roomA.id });
+  assert.deepEqual(exitAudit.details, {
+    before: { status: 'MAINTENANCE' },
+    after: { status: 'ACTIVE' },
   });
 
   const softDeleteAudit = audits.find(

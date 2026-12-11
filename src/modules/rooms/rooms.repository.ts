@@ -7,8 +7,8 @@ import {
   roomRoundingSettingKey,
   type StudyRoomSort,
   type StudyRoomStatusValue,
-  type TimeWindow,
 } from './rooms.constants.ts';
+import type { TimeWindow } from '../../common/utils/time-interval.ts';
 import type {
   CreateStudyRoomInput,
   PatchStudyRoomInput,

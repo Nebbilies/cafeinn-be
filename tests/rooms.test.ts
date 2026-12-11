@@ -18,6 +18,7 @@ import {
 } from '../src/modules/rooms/rooms.schema.ts';
 import {
   expectForeignOriginRejected,
+  expectInvalidBodies,
   expectInvalidQueries,
   expectStaffSessionRequired,
   openApiParameters,
@@ -106,39 +107,30 @@ test('room list and maintenance-impact reject invalid query parameters before st
 
 test('room create, patch, and enter-maintenance reject invalid bodies before storage access', async (context) => {
   const base = await serve(createApp(), context);
-  const invalidCreateBodies = [
-    {},
-    { code: '  ', name: 'A', capacity: 2, hourlyRate: 10, minimumDurationMinutes: 30 },
-    { code: 'A'.repeat(11), name: 'A', capacity: 2, hourlyRate: 10, minimumDurationMinutes: 30 },
-    { code: 'R1', name: 'A', capacity: 0, hourlyRate: 10, minimumDurationMinutes: 30 },
-    { code: 'R1', name: 'A', capacity: 256, hourlyRate: 10, minimumDurationMinutes: 30 },
-    { code: 'R1', name: 'A', capacity: 2, hourlyRate: -1, minimumDurationMinutes: 30 },
-    { code: 'R1', name: 'A', capacity: 2, hourlyRate: 10, minimumDurationMinutes: 0 },
-    { code: 'R1', name: 'A', capacity: 2, hourlyRate: 10, minimumDurationMinutes: 65_536 },
-    { code: 'R1', name: 'A', capacity: 2, hourlyRate: 10, minimumDurationMinutes: 30, extra: 1 },
-  ];
-  await Promise.all(
-    invalidCreateBodies.map(async (body) => {
-      const res = await fetch(`${base}/api/v1/rooms`, {
-        method: 'POST',
-        headers: { cookie: VALID_COOKIE, 'content-type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      assert.equal(res.status, 400);
-      assert.equal((await res.json()).error.code, 'INVALID_INPUT');
-    }),
+  await expectInvalidBodies(
+    base,
+    'POST',
+    '/api/v1/rooms',
+    [
+      {},
+      { code: '  ', name: 'A', capacity: 2, hourlyRate: 10, minimumDurationMinutes: 30 },
+      { code: 'A'.repeat(11), name: 'A', capacity: 2, hourlyRate: 10, minimumDurationMinutes: 30 },
+      { code: 'R1', name: 'A', capacity: 0, hourlyRate: 10, minimumDurationMinutes: 30 },
+      { code: 'R1', name: 'A', capacity: 256, hourlyRate: 10, minimumDurationMinutes: 30 },
+      { code: 'R1', name: 'A', capacity: 2, hourlyRate: -1, minimumDurationMinutes: 30 },
+      { code: 'R1', name: 'A', capacity: 2, hourlyRate: 10, minimumDurationMinutes: 0 },
+      { code: 'R1', name: 'A', capacity: 2, hourlyRate: 10, minimumDurationMinutes: 65_536 },
+      { code: 'R1', name: 'A', capacity: 2, hourlyRate: 10, minimumDurationMinutes: 30, extra: 1 },
+    ],
+    VALID_COOKIE,
   );
 
-  await Promise.all(
-    [{}, { status: 'MAINTENANCE' }, { extra: true }].map(async (body) => {
-      const res = await fetch(`${base}/api/v1/rooms/1`, {
-        method: 'PATCH',
-        headers: { cookie: VALID_COOKIE, 'content-type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      assert.equal(res.status, 400);
-      assert.equal((await res.json()).error.code, 'INVALID_INPUT');
-    }),
+  await expectInvalidBodies(
+    base,
+    'PATCH',
+    '/api/v1/rooms/1',
+    [{}, { status: 'MAINTENANCE' }, { extra: true }],
+    VALID_COOKIE,
   );
 
   // Transfer to source room itself is rejected before DB access
@@ -327,7 +319,7 @@ test('OpenAPI documents all study-room endpoints with staff cookie security and 
 
   assert.ok(document.paths['/api/v1/rooms']?.get);
   assert.ok(document.paths['/api/v1/rooms']?.post);
-  openApiStaffOnlyOperations(document, '/api/v1/rooms/{id}');
+  const roomDetail = openApiStaffOnlyOperations(document, '/api/v1/rooms/{id}');
   assert.ok(document.paths['/api/v1/rooms/{id}/maintenance-impact']?.get);
   assert.ok(document.paths['/api/v1/rooms/{id}/enter-maintenance']?.post);
   assert.ok(document.paths['/api/v1/rooms/{id}/exit-maintenance']?.post);
@@ -349,6 +341,32 @@ test('OpenAPI documents all study-room endpoints with staff cookie security and 
     document.paths['/api/v1/rooms/{id}/enter-maintenance'].post.responses['409'].content['application/json'].example.error.code,
     'ROOM_MAINTENANCE_PLAN_CHANGED',
   );
+
+  const impactForbiddenDescription: string =
+    document.paths['/api/v1/rooms/{id}/maintenance-impact'].get.responses['403'].description;
+  assert.doesNotMatch(impactForbiddenDescription, /Origin rejected/i);
+
+  const deleteConflictDescription: string =
+    roomDetail.delete.responses['409'].description;
+  for (const code of [
+    'ROOM_IN_USE',
+    'ROOM_HAS_FUTURE_BOOKING',
+    'ROOM_HAS_OUTSTANDING_CHARGE',
+  ]) {
+    assert.match(deleteConflictDescription, new RegExp(code));
+  }
+
+  const enterConflictDescription: string =
+    document.paths['/api/v1/rooms/{id}/enter-maintenance'].post.responses['409'].description;
+  for (const code of [
+    'ROOM_ALREADY_IN_MAINTENANCE',
+    'ROOM_IN_USE',
+    'ROOM_CAPACITY_EXCEEDED',
+    'BOOKING_SLOT_TAKEN',
+    'BOOKING_NOT_RESOLVABLE',
+  ]) {
+    assert.match(enterConflictDescription, new RegExp(code));
+  }
 
   const uiResponse = await fetch(`${base}/api-docs/`);
   assert.equal(uiResponse.status, 200);

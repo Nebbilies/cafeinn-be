@@ -1,9 +1,9 @@
 import { ApiError } from '../../common/api-error.ts';
 import { audit } from '../../common/audit/audit.ts';
 import type { Transaction } from '../../database/transaction.ts';
+import type { TimeWindow } from '../../common/utils/time-interval.ts';
 import { ROOM_BOOKING_ENTITY_TYPE } from './bookings.constants.ts';
 import {
-  type BookingTimeWindow,
   cancelRoomBookingRecord,
   findRoomBookingForMaintenance,
   listOverlappingHeldBookingRows,
@@ -41,7 +41,7 @@ function toMaintenanceSummary(
 export async function listOverlappingHeldBookings(
   tx: Transaction,
   roomId: number,
-  window: BookingTimeWindow,
+  window: TimeWindow,
 ): Promise<HeldBookingMaintenanceSummary[]> {
   const rows = await listOverlappingHeldBookingRows(tx, roomId, window);
   return rows.map(toMaintenanceSummary);

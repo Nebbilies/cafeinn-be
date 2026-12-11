@@ -3,6 +3,7 @@ import { ApiError } from '../../common/api-error.ts';
 import { paginationQuery } from '../../common/pagination.ts';
 import { instant } from '../../common/schemas/instant.schema.ts';
 import { positiveIntId } from '../../common/schemas/positive-int-id.schema.ts';
+import { resourceIdValue } from '../../common/schemas/resource-id.schema.ts';
 import { maintenanceCancellationReason } from '../bookings/bookings.schema.ts';
 import {
   DEFAULT_ROOM_SORT,
@@ -10,7 +11,6 @@ import {
   MAX_HOURLY_RATE,
   MAX_ROOM_CAPACITY,
   MAX_ROOM_CODE_LENGTH,
-  MAX_ROOM_ID,
   MAX_ROOM_NAME_LENGTH,
   MIN_DURATION_MINUTES,
   MIN_HOURLY_RATE,
@@ -71,15 +71,15 @@ export const maintenanceImpactQuery = z
 
 const transferResolution = z
   .object({
-    bookingId: z.int().min(1).max(MAX_ROOM_ID),
+    bookingId: resourceIdValue,
     action: z.literal('TRANSFER'),
-    targetRoomId: z.int().min(1).max(MAX_ROOM_ID),
+    targetRoomId: resourceIdValue,
   })
   .strict();
 
 const cancelResolution = z
   .object({
-    bookingId: z.int().min(1).max(MAX_ROOM_ID),
+    bookingId: resourceIdValue,
     action: z.literal('CANCEL'),
     reason: maintenanceCancellationReason,
   })

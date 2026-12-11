@@ -1,5 +1,6 @@
 import { Prisma } from '../../generated/prisma/client.ts';
 import type { Transaction } from '../../database/transaction.ts';
+import type { TimeWindow } from '../../common/utils/time-interval.ts';
 
 const maintenanceBookingSelect = {
   id: true,
@@ -29,15 +30,10 @@ export async function lockRoomBookings(
   `;
 }
 
-export type BookingTimeWindow = {
-  readonly start: Date;
-  readonly end: Date;
-};
-
 export function listOverlappingHeldBookingRows(
   tx: Transaction,
   roomId: number,
-  window: BookingTimeWindow,
+  window: TimeWindow,
 ): Promise<MaintenanceBookingRow[]> {
   return tx.roomBooking.findMany({
     where: {

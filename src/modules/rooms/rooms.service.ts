@@ -10,13 +10,12 @@ import {
   lockBookings,
   transferHeldBookingForMaintenance,
 } from '../bookings/bookings.public.ts';
+import type { TimeWindow } from '../../common/utils/time-interval.ts';
 import {
   ROOMS_MANAGE_PERMISSION,
   STUDY_ROOM_ENTITY_TYPE,
-  type TimeWindow,
 } from './rooms.constants.ts';
 import {
-  type MailSender,
   type MaintenanceNotificationItem,
   notifyMaintenanceCustomers,
 } from './rooms-notifier.ts';
@@ -61,26 +60,22 @@ function isUniqueConstraintError(error: unknown): boolean {
   );
 }
 
-async function withUniqueRoomCode<T>(
+async function assertRoomCodeAvailable(
   tx: Transaction,
-  code: string | undefined,
+  code: string,
   excludeId: number | undefined,
-  write: () => Promise<T>,
-): Promise<T> {
-  if (code !== undefined) {
-    const existing = await findStudyRoomByCode(tx, code);
-    if (existing !== null && existing.id !== excludeId) {
-      throw new ApiError(409, 'ROOM_CODE_EXISTS');
-    }
+): Promise<void> {
+  const existing = await findStudyRoomByCode(tx, code);
+  if (existing !== null && existing.id !== excludeId) {
+    throw new ApiError(409, 'ROOM_CODE_EXISTS');
   }
-  try {
-    return await write();
-  } catch (error) {
-    if (isUniqueConstraintError(error)) {
-      throw new ApiError(409, 'ROOM_CODE_EXISTS');
-    }
-    throw error;
+}
+
+function mapRoomUniqueViolation(error: unknown): never {
+  if (isUniqueConstraintError(error)) {
+    throw new ApiError(409, 'ROOM_CODE_EXISTS');
   }
+  throw error;
 }
 
 export function listRooms(token: string, query: RoomListQuery) {
@@ -102,17 +97,23 @@ export function roomDetail(token: string, id: number) {
 export function createRoom(token: string, input: CreateStudyRoomInput) {
   return transaction(async (tx) => {
     const actor = await authorize(tx, token, ROOMS_MANAGE_PERMISSION);
-    return withUniqueRoomCode(tx, input.code, undefined, async () => {
-      const created = await createStudyRoomRecord(tx, input);
-      await audit(tx, {
-        employeeId: actor.id,
-        action: 'RECORD_CREATED',
-        entityType: STUDY_ROOM_ENTITY_TYPE,
-        entityKey: { id: created.id },
-        details: { after: studyRoomAuditState(created) },
-      });
-      return studyRoomDto(created);
+    await assertRoomCodeAvailable(tx, input.code, undefined);
+
+    let created;
+    try {
+      created = await createStudyRoomRecord(tx, input);
+    } catch (error) {
+      mapRoomUniqueViolation(error);
+    }
+
+    await audit(tx, {
+      employeeId: actor.id,
+      action: 'RECORD_CREATED',
+      entityType: STUDY_ROOM_ENTITY_TYPE,
+      entityKey: { id: created.id },
+      details: { after: studyRoomAuditState(created) },
     });
+    return studyRoomDto(created);
   });
 }
 
@@ -131,20 +132,28 @@ export function updateRoom(
       input.code !== undefined && input.code !== before.code
         ? input.code
         : undefined;
-    return withUniqueRoomCode(tx, candidateCode, id, async () => {
-      const updated = await updateStudyRoomRecord(tx, id, input);
-      await audit(tx, {
-        employeeId: actor.id,
-        action: 'RECORD_UPDATED',
-        entityType: STUDY_ROOM_ENTITY_TYPE,
-        entityKey: { id },
-        details: {
-          before: studyRoomAuditState(before),
-          after: studyRoomAuditState(updated),
-        },
-      });
-      return studyRoomDto(updated);
+    if (candidateCode !== undefined) {
+      await assertRoomCodeAvailable(tx, candidateCode, id);
+    }
+
+    let updated;
+    try {
+      updated = await updateStudyRoomRecord(tx, id, input);
+    } catch (error) {
+      mapRoomUniqueViolation(error);
+    }
+
+    await audit(tx, {
+      employeeId: actor.id,
+      action: 'RECORD_UPDATED',
+      entityType: STUDY_ROOM_ENTITY_TYPE,
+      entityKey: { id },
+      details: {
+        before: studyRoomAuditState(before),
+        after: studyRoomAuditState(updated),
+      },
     });
+    return studyRoomDto(updated);
   });
 }
 
@@ -166,8 +175,7 @@ export function deleteRoom(token: string, id: number) {
       throw new ApiError(409, 'ROOM_HAS_OUTSTANDING_CHARGE');
     }
 
-    const deletedAt = new Date();
-    const deleted = await softDeleteStudyRoomRecord(tx, id, deletedAt);
+    const deleted = await softDeleteStudyRoomRecord(tx, id, now);
     await audit(tx, {
       employeeId: actor.id,
       action: 'RECORD_SOFT_DELETED',
@@ -177,7 +185,7 @@ export function deleteRoom(token: string, id: number) {
         before: { ...studyRoomAuditState(before), deleted_at: null },
         after: {
           ...studyRoomAuditState(deleted),
-          deleted_at: deletedAt.toISOString(),
+          deleted_at: now.toISOString(),
         },
       },
     });
@@ -295,25 +303,16 @@ async function applyMaintenanceResolutions(
   actorId: number,
   resolutions: readonly MaintenanceResolutionInput[],
   affectedById: ReadonlyMap<number, HeldBookingMaintenanceSummary>,
-  index = 0,
-  collected: MaintenanceNotificationItem[] = [],
 ): Promise<MaintenanceNotificationItem[]> {
-  const resolution = resolutions[index];
-  if (!resolution) return collected;
-  const booking = affectedById.get(resolution.bookingId);
-  if (!booking) throw new ApiError(409, 'ROOM_MAINTENANCE_PLAN_CHANGED');
-  collected.push(
-    await applyMaintenanceResolution(tx, sourceRoom, actorId, resolution, booking),
-  );
-  return applyMaintenanceResolutions(
-    tx,
-    sourceRoom,
-    actorId,
-    resolutions,
-    affectedById,
-    index + 1,
-    collected,
-  );
+  const notifications: MaintenanceNotificationItem[] = [];
+  for (const resolution of resolutions) {
+    const booking = affectedById.get(resolution.bookingId);
+    if (!booking) throw new ApiError(409, 'ROOM_MAINTENANCE_PLAN_CHANGED');
+    notifications.push(
+      await applyMaintenanceResolution(tx, sourceRoom, actorId, resolution, booking),
+    );
+  }
+  return notifications;
 }
 
 async function lockAndVerifyAffectedBookings(
@@ -341,7 +340,6 @@ export async function enterMaintenance(
   token: string,
   id: number,
   input: EnterMaintenanceInput,
-  sender?: MailSender,
 ): Promise<void> {
   const selfTransfer = input.resolutions.some(
     (resolution) =>
@@ -367,6 +365,13 @@ export async function enterMaintenance(
       throw new ApiError(409, 'ROOM_ALREADY_IN_MAINTENANCE');
     }
 
+    const affectedById = await lockAndVerifyAffectedBookings(
+      tx,
+      id,
+      window,
+      input.resolutions,
+    );
+
     const activeRentals = await listOverlappingActiveRentals(tx, id, window.end);
     if (
       activeRentals.length > 0 ||
@@ -375,12 +380,6 @@ export async function enterMaintenance(
       throw new ApiError(409, 'ROOM_IN_USE');
     }
 
-    const affectedById = await lockAndVerifyAffectedBookings(
-      tx,
-      id,
-      window,
-      input.resolutions,
-    );
     const plannedNotifications = await applyMaintenanceResolutions(
       tx,
       sourceRoom,
@@ -406,7 +405,7 @@ export async function enterMaintenance(
     return plannedNotifications;
   });
 
-  await notifyMaintenanceCustomers(id, notifications, sender);
+  await notifyMaintenanceCustomers(id, notifications);
 }
 
 export function exitMaintenance(token: string, id: number) {
