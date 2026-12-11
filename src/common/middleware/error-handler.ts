@@ -3,24 +3,34 @@ import { ZodError } from 'zod';
 import { ApiError } from '../api-error.ts';
 import { Prisma } from '../../generated/prisma/client.ts';
 
-export const errorHandler: ErrorRequestHandler = (error, _request, response, next) => {
-  if (response.headersSent) {
-    next(error);
-    return;
+function expectedError(error: unknown) {
+  if (error instanceof ApiError) return error;
+  if (error instanceof ZodError ||
+    (typeof error === 'object' && error !== null && 'type' in error && error.type === 'entity.parse.failed')) {
+    return new ApiError(400, 'INVALID_INPUT');
   }
-  const expected =
-    error instanceof ApiError
-      ? error
-      : error instanceof ZodError || error?.type === 'entity.parse.failed'
-        ? new ApiError(400, 'INVALID_INPUT')
-        : error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002'
-          ? new ApiError(409, 'DUPLICATE_IDENTIFIER')
-          : undefined;
-  if (expected) {
-    response.status(expected.status).json({ error: { code: expected.code, message: expected.message } });
-    return;
+  if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+    return new ApiError(409, 'DUPLICATE_IDENTIFIER');
   }
-  response.status(500).json({
-    error: { code: 'INTERNAL_ERROR', message: 'An unexpected error occurred.' },
-  });
-};
+}
+
+export function createErrorHandler(messages?: Readonly<Record<string, string>>): ErrorRequestHandler {
+  return (error, _request, response, next) => {
+    if (response.headersSent) {
+      next(error);
+      return;
+    }
+    const expected = expectedError(error);
+    if (expected) {
+      const { status, code } = expected;
+      const message = expected.message === code ? messages?.[code] ?? code : expected.message;
+      response.status(status).json({ error: { code, message } });
+      return;
+    }
+    response.status(500).json({
+      error: { code: 'INTERNAL_ERROR', message: 'An unexpected error occurred.' },
+    });
+  };
+}
+
+export const errorHandler = createErrorHandler();

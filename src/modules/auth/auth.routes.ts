@@ -1,8 +1,9 @@
 import { Router } from 'express';
+import { rateLimit } from '../../common/middleware/rate-limit.ts';
 import { loginBody, requestBody, resetBody } from './auth.schema.ts';
 import { absoluteMs, authorize, login, logout } from './auth.service.ts';
 import { transaction } from '../../database/transaction.ts';
-import { cookieName, rateLimit, requireToken, sessionToken } from './auth-cookie.ts';
+import { cookieName, requireToken, sessionToken } from './auth-cookie.ts';
 import { requestRecovery, resetPassword } from './recovery.service.ts';
 
 export function authRoutes(secure: boolean) {

@@ -14,6 +14,8 @@ import { healthRoutes } from './modules/health/health.routes.ts';
 import { errorHandler } from './common/middleware/error-handler.ts';
 import { localPortalOrigin } from './config/env.ts';
 import { programsRoutes, recurringBatchRoutes } from './modules/programs/programs.routes.ts';
+import { invitationResponseRoutes, invitationStaffRoutes } from './modules/event-invitations/event-invitations.routes.ts';
+import { invitationStaffErrorHandler } from './modules/event-invitations/event-invitations.errors.ts';
 import { expensesRoutes } from './modules/expenses/expenses.routes.ts';
 import { profitReportsRoutes } from './modules/profit-reports/profit-reports.routes.ts';
 import { menuRoutes } from './modules/menu/menu.routes.ts';
@@ -33,6 +35,7 @@ export function createApp({ corsOrigin = localPortalOrigin, trustedProxyIp }: {c
     if (origin === staffOrigin) return callback(null, { origin: staffOrigin, credentials: true });
     callback(null, { origin: corsOrigin === '*' ? '*' : false });
   }));
+  app.use('/invitation-response', invitationResponseRoutes);
   app.use(express.json({ limit: '1mb' }));
   app.get('/api-docs.json', (_request, response) => {
     response.json(openApiDocument);
@@ -83,6 +86,7 @@ export function createApp({ corsOrigin = localPortalOrigin, trustedProxyIp }: {c
   app.use('/api/v1/audit-logs', auditLogRoutes);
   app.use('/api/v1/collection-refund-reports', collectionRefundRoutes);
   app.use('/api/v1/reports', operationalMetricsRoutes);
+  app.use('/api/v1/programs/:programId/invitations', invitationStaffRoutes, invitationStaffErrorHandler);
   app.use('/api/v1/programs', programsRoutes);
   app.use('/api/v1/recurring-batches', recurringBatchRoutes);
   app.use('/api/v1/expenses', expensesRoutes);

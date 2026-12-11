@@ -14,6 +14,12 @@ docker run --rm -p 127.0.0.1:1025:1025 -p 127.0.0.1:8025:8025 axllent/mailpit
 
 Set `RECOVERY_SECRET` in the backend `.env` to a per-environment key for password recovery codes. Changing it invalidates outstanding codes.
 
+Artist invitation emails use `PUBLIC_APP_ORIGIN` and `EVENT_INVITATION_SECRET`. Set the origin to the public backend origin (HTTPS in production) and use a unique random secret of at least 32 characters, such as the output of `openssl rand -hex 32`. The backend uses this key to derive each response token from its stored random seed, invitation ID and choice, so an email retry can regenerate the same links. Keep the key stable while invitations are outstanding. Rotating it invalidates existing links. `RECOVERY_SECRET` serves password recovery independently.
+
+The accept and decline links open a read-only confirmation page. The artist submits the displayed choice to record it. Both links then show the first recorded decision.
+
+The invitation's `SENT` status records SMTP acceptance. Inbox delivery may be delayed, filtered, or fail after acceptance. Check the recipient address, spam folder and mail provider's delivery or bounce logs if the artist reports a missing email. The resend endpoint retries confirmed failures for the existing invitation. For `UNKNOWN`, staff can check the relay and explicitly resend with `{"confirmUncertainAttempt": <delivery.attempts>}`. An attempt with an expired claim and no recorded outcome is also `UNKNOWN`. Resending may deliver a duplicate, so the confirmation applies only to the current attempt number. Creation still returns the saved invitation and a `deliveryWarning` if email processing fails after commit. The delivery journal in `audit_logs` retains the recipient and original message context without response URLs or bearer tokens. [SMTP delivery and failure reports](https://datatracker.ietf.org/doc/html/rfc5321#section-6.1)
+
 ```sh
 node -p "require('node:crypto').randomBytes(32).toString('hex')"
 ```
@@ -73,6 +79,10 @@ For `test:menu:db`, apply migrations to a fresh loopback MySQL schema named `caf
 | `PORT` | `4000`. |
 | `CORS_ORIGIN` | Defaults to `http://localhost:3000`. Use one HTTP(S) origin, or `*` for cookie-free cross-origin access with staff cookies limited to the default portal origin. |
 | `LOG_LEVEL` | `info`; supports Pino levels and `silent`. |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM` | Shared mail transport. Defaults target local Mailpit at `127.0.0.1:1025` with sender `cafeinn@example.com`. |
+| `PUBLIC_APP_ORIGIN` | Required for artist invitations. Use the backend origin and HTTPS in production. |
+| `EVENT_INVITATION_SECRET` | Required for artist invitations. Set a unique random key containing at least 32 characters. |
+| `RECOVERY_SECRET` | Required for staff password recovery. Use a separate key. |
 | `DATABASE_URL` | Optional for startup/liveness; required when database access is explicitly requested. |
 
 `DATABASE_URL` is the single source for connection configuration:
@@ -81,7 +91,7 @@ For `test:menu:db`, apply migrations to a fresh loopback MySQL schema named `caf
 mysql://USER:PASSWORD@HOST:3306/DATABASE
 ```
 
-`.env.example` also lists `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, and `DB_PASSWORD` as reference components for composing that URL. Runtime and Prisma read `DATABASE_URL`, not those individual values. The native environment loader does not interpolate variables; update the complete URL when changing the components. `DB_PORT` is the MySQL port, separate from the API's `PORT`.
+Set the complete URL in `.env`. The native environment loader does not interpolate variables.
 
 Percent-encode special characters in credentials. Configure TLS and any private CA according to the shared database provider; retain certificate verification. CLI and runtime adapter TLS options must both be checked against the selected provider and driver. Do not copy legacy connector parameters without confirming adapter support.
 

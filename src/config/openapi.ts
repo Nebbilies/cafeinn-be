@@ -7,6 +7,7 @@ import { auditLogPaths } from './audit-logs-openapi.ts';
 import { collectionRefundPaths } from './collection-refunds-openapi.ts';
 import { operationalMetricPaths } from './operational-metrics-openapi.ts';
 import { menuPaths } from './menu-openapi.ts';
+import { eventInvitationPaths } from './event-invitations-openapi.ts';
 import { tablePaths } from './tables-openapi.ts';
 import { roomPaths } from './rooms-openapi.ts';
 
@@ -41,6 +42,7 @@ export const openApiDocument = {
     ...collectionRefundPaths,
     ...operationalMetricPaths,
     ...menuPaths,
+    ...eventInvitationPaths,
     ...tablePaths,
     ...roomPaths,
     '/api/v1/health': {

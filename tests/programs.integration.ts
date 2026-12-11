@@ -9,6 +9,11 @@ import mariadb from "mariadb";
 import { createDatabaseOptions } from "../src/database/connection-options.ts";
 import { programTestDatabaseUrl } from "./support/program-test-database.ts";
 import { withRollbackTrigger } from "./support/rollback-trigger.ts";
+import { appendDeliveryJournal, deliveryHistory, invitationPage, parseDeliveryAttempts, updateUnexpiredPendingInvitation } from "../src/modules/event-invitations/event-invitations.repository.ts";
+import { listInvitations, type DeliveryJournalEntry } from "../src/modules/event-invitations/event-invitations.schema.ts";
+import { createTokenSeed } from "../src/modules/event-invitations/utils/invitation-links.ts";
+import { invitationDeliveryState } from "../src/modules/event-invitations/utils/invitation-state.ts";
+import { INVITATION_DELIVERY_SCHEMA } from "../src/modules/event-invitations/constants/event-invitations.constants.ts";
 import { findProgramPage } from "../src/modules/programs/programs.repository.ts";
 import { listPrograms } from "../src/modules/programs/programs.schema.ts";
 
@@ -816,6 +821,92 @@ test("program contracts, transactions and concurrent writes on isolated MySQL", 
       assert.ok(page.pagination.totalItems > 0);
     },
   );
+
+  await context.test("invitation listing and response updates respect expiry and delivery history", async () => {
+    const program = await db.program.create({
+      data: {
+        areaId: area.id,
+        name: "Invitation filter program",
+        kind: "SPECIAL",
+        startsAt: new Date("2026-12-24T12:00:00.000Z"),
+        endsAt: new Date("2026-12-24T14:00:00.000Z"),
+        status: "DRAFT",
+      },
+    });
+    const artist = await db.artist.create({
+      data: {
+        stageName: "Invitation filter artist",
+        kind: "SOLO",
+        email: "invitation-filter@example.test",
+        status: "ACTIVE",
+      },
+    });
+    const now = new Date("2026-12-24T11:00:00.000Z");
+    const baseInvitation = {
+      programId: program.id,
+      artistId: artist.id,
+      startsAt: program.startsAt,
+      endsAt: program.endsAt,
+      content: "Acoustic performance",
+      fee: 0,
+      status: "PENDING" as const,
+    };
+    const expired = await db.artistInvitation.create({
+      data: {
+        ...baseInvitation,
+        responseDeadline: now,
+        acceptToken: createTokenSeed(),
+        declineToken: createTokenSeed(),
+      },
+    });
+    const pending = await db.artistInvitation.create({
+      data: {
+        ...baseInvitation,
+        responseDeadline: new Date("2026-12-24T11:30:00.000Z"),
+        acceptToken: createTokenSeed(),
+        declineToken: createTokenSeed(),
+      },
+    });
+
+    const journal = {
+      schema: INVITATION_DELIVERY_SCHEMA,
+      recipient: artist.email,
+      subject: "Artist invitation",
+      context: {
+        artist: artist.stageName,
+        program: program.name,
+        startsAt: program.startsAt.toISOString(),
+        endsAt: program.endsAt.toISOString(),
+        content: pending.content,
+        fee: pending.fee,
+        deadline: pending.responseDeadline.toISOString(),
+      },
+      changedAt: now.toISOString(),
+    } satisfies Omit<DeliveryJournalEntry, "attempt" | "state">;
+    await appendDeliveryJournal(db, pending.id, { ...journal, attempt: 2, state: "FAILED" });
+    await appendDeliveryJournal(db, pending.id, { ...journal, attempt: 1, state: "SENT" });
+
+    for (const [status, expectedId] of [["EXPIRED", expired.id], ["PENDING", pending.id]] as const) {
+      const page = await invitationPage(db, program.id, listInvitations.parse({ status }), now);
+      assert.deepEqual(page.rows.map((row) => row.id), [expectedId]);
+      assert.equal(page.totalItems, 1);
+      if (status === "PENDING") {
+        const delivery = invitationDeliveryState(parseDeliveryAttempts(page.rows[0]?.delivery), now);
+        assert.equal(delivery.status, "SENT");
+        assert.deepEqual(delivery.latest, { attempt: 2, state: "FAILED", changedAt: journal.changedAt, leaseExpiresAt: null });
+      }
+    }
+    assert.deepEqual((await deliveryHistory(db, pending.id)).get(2), { ...journal, attempt: 2, state: "FAILED" });
+
+    await db.$transaction(async (tx) => {
+      await tx.$executeRaw`UPDATE artist_invitations SET response_deadline = CURRENT_TIMESTAMP(3) WHERE id = ${expired.id}`;
+      await tx.$executeRaw`UPDATE artist_invitations SET response_deadline = CURRENT_TIMESTAMP(3) + INTERVAL 1 HOUR WHERE id = ${pending.id}`;
+      assert.equal(await updateUnexpiredPendingInvitation(tx, expired.id, "SUPERSEDED"), 0);
+      assert.equal(await updateUnexpiredPendingInvitation(tx, expired.id, "ACCEPTED"), 0);
+      assert.equal(await updateUnexpiredPendingInvitation(tx, pending.id, "DECLINED"), 1);
+      assert.equal(await updateUnexpiredPendingInvitation(tx, pending.id, "ACCEPTED"), 0);
+    });
+  });
 
   await context.test(
     "special programs and recurring batches enforce missing and unavailable area rules",
