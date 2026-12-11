@@ -128,8 +128,14 @@ async function waitForLockPoint(
  * Runs `run` while an ephemeral loopback TCP endpoint drops every accepted connection,
  * so post-commit maintenance notifications fail without a real SMTP server.
  */
-async function withDroppingSmtp<T>(run: () => Promise<T>): Promise<T> {
-  const server = createServer((socket) => socket.destroy());
+async function withDroppingSmtp<T>(
+  run: () => Promise<T>,
+): Promise<{ result: T; connections: number }> {
+  let connections = 0;
+  const server = createServer((socket) => {
+    connections += 1;
+    socket.destroy();
+  });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const previousHost = process.env.SMTP_HOST;
@@ -137,7 +143,8 @@ async function withDroppingSmtp<T>(run: () => Promise<T>): Promise<T> {
   process.env.SMTP_HOST = '127.0.0.1';
   process.env.SMTP_PORT = String((server.address() as AddressInfo).port);
   try {
-    return await run();
+    const result = await run();
+    return { result, connections };
   } finally {
     if (previousHost === undefined) delete process.env.SMTP_HOST;
     else process.env.SMTP_HOST = previousHost;
@@ -195,7 +202,7 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
   });
   // Second manager session: authorization locks the caller's own employee row, so one shared
   // session would block the second worker before it reaches the study_rooms row lock.
-  await db.employee.create({
+  const secondManager = await db.employee.create({
     data: {
       username: 'rooms-admin-two',
       fullName: 'Rooms Admin Two',
@@ -235,7 +242,7 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
       hourlyRate: 60_000,
       minimumDurationMinutes: 60,
     }),
-    requestJson(base, 'POST', '/api/v1/rooms', adminSession.cookie, {
+    requestJson(base, 'POST', '/api/v1/rooms', secondManagerSession.cookie, {
       code: 'R101',
       name: 'Alpha Race',
       capacity: 4,
@@ -246,6 +253,7 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
   const raceStatuses = [race1.status, race2.status].sort((a, b) => a - b);
   assert.deepEqual(raceStatuses, [201, 409]);
   const roomA = race1.status === 201 ? race1.body : race2.body;
+  const roomACreatorId = race1.status === 201 ? admin.id : secondManager.id;
   const raceConflict = race1.status === 409 ? race1.body : race2.body;
   assert.equal(roomA.code, 'R101');
   assert.equal(roomA.status, 'ACTIVE');
@@ -465,8 +473,12 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
   });
 
   // --- 3. Bookings maintenance seam & preview (both boundaries, rentals, ordering, empty) ---
-  const winStart = new Date('2026-12-25T10:00:00.000Z');
-  const winEnd = new Date('2026-12-25T14:00:00.000Z');
+  const futureDay = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000)
+    .toISOString()
+    .slice(0, 10);
+  const atFutureUtc = (time: string) => new Date(`${futureDay}T${time}.000Z`);
+  const winStart = atFutureUtc('10:00:00');
+  const winEnd = atFutureUtc('14:00:00');
 
   const bookingBoundaryStart = await db.roomBooking.create({
     data: {
@@ -476,7 +488,7 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
       email: 'alice@example.test',
       channel: 'ONLINE',
       guestCount: 3,
-      expectedCheckinAt: new Date('2026-12-25T08:00:00.000Z'),
+      expectedCheckinAt: atFutureUtc('08:00:00'),
       expectedCheckoutAt: winStart,
       status: 'HELD',
     },
@@ -489,8 +501,8 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
       email: 'bob@example.test',
       channel: 'STAFF_ASSISTED',
       guestCount: 4,
-      expectedCheckinAt: new Date('2026-12-25T11:00:00.000Z'),
-      expectedCheckoutAt: new Date('2026-12-25T13:00:00.000Z'),
+      expectedCheckinAt: atFutureUtc('11:00:00'),
+      expectedCheckoutAt: atFutureUtc('13:00:00'),
       status: 'HELD',
     },
   });
@@ -503,7 +515,7 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
       channel: 'ONLINE',
       guestCount: 3,
       expectedCheckinAt: winEnd,
-      expectedCheckoutAt: new Date('2026-12-25T16:00:00.000Z'),
+      expectedCheckoutAt: atFutureUtc('16:00:00'),
       status: 'HELD',
     },
   });
@@ -514,8 +526,8 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
       phone: '0900000014',
       channel: 'ONLINE',
       guestCount: 2,
-      expectedCheckinAt: new Date('2026-12-25T11:00:00.000Z'),
-      expectedCheckoutAt: new Date('2026-12-25T12:00:00.000Z'),
+      expectedCheckinAt: atFutureUtc('11:00:00'),
+      expectedCheckoutAt: atFutureUtc('12:00:00'),
       status: 'CANCELLED',
     },
   });
@@ -526,8 +538,8 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
       phone: '0900000015',
       channel: 'ONLINE',
       guestCount: 2,
-      expectedCheckinAt: new Date('2026-12-25T11:00:00.000Z'),
-      expectedCheckoutAt: new Date('2026-12-25T12:00:00.000Z'),
+      expectedCheckinAt: atFutureUtc('11:00:00'),
+      expectedCheckoutAt: atFutureUtc('12:00:00'),
       status: 'NO_SHOW',
     },
   });
@@ -539,8 +551,8 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
       email: 'carol@example.test',
       channel: 'ONLINE',
       guestCount: 2,
-      expectedCheckinAt: new Date('2026-12-25T14:01:00.000Z'),
-      expectedCheckoutAt: new Date('2026-12-25T16:00:00.000Z'),
+      expectedCheckinAt: atFutureUtc('14:01:00'),
+      expectedCheckoutAt: atFutureUtc('16:00:00'),
       status: 'HELD',
     },
   });
@@ -589,8 +601,8 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
       phone: '0900000098',
       channel: 'ONLINE',
       guestCount: 2,
-      expectedCheckinAt: new Date('2026-12-25T09:00:00.000Z'),
-      expectedCheckoutAt: new Date('2026-12-25T11:00:00.000Z'),
+      expectedCheckinAt: atFutureUtc('09:00:00'),
+      expectedCheckoutAt: atFutureUtc('11:00:00'),
       status: 'CHECKED_IN',
     },
   });
@@ -599,8 +611,8 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
       roomId: roomA.id,
       roomBookingId: linkedBooking.id,
       guestCount: 2,
-      checkedInAt: new Date('2026-12-25T09:00:00.000Z'),
-      expectedCheckoutAt: new Date('2026-12-25T11:00:00.000Z'),
+      checkedInAt: atFutureUtc('09:00:00'),
+      expectedCheckoutAt: atFutureUtc('11:00:00'),
       hourlyRate: 75_000,
       minimumDurationMinutes: 60,
       roundingMinutes: 15,
@@ -612,8 +624,8 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
       contactName: 'Active Walkin',
       phone: '0900000099',
       guestCount: 2,
-      checkedInAt: new Date('2026-12-25T09:30:00.000Z'),
-      expectedCheckoutAt: new Date('2026-12-25T11:30:00.000Z'),
+      checkedInAt: atFutureUtc('09:30:00'),
+      expectedCheckoutAt: atFutureUtc('11:30:00'),
       hourlyRate: 75_000,
       minimumDurationMinutes: 60,
       roundingMinutes: 15,
@@ -658,7 +670,7 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
   await db.roomRental.updateMany({
     where: { id: { in: [activeLinkedRental.id, activeWalkinRental.id] } },
     data: {
-      checkedOutAt: new Date('2026-12-25T09:45:00.000Z'),
+      checkedOutAt: atFutureUtc('09:45:00'),
       roomChargeOrderId: paidOrder.id,
       amount: 75_000,
     },
@@ -672,8 +684,8 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
       phone: '0900000097',
       channel: 'ONLINE',
       guestCount: 2,
-      expectedCheckinAt: new Date('2026-12-25T11:30:00.000Z'),
-      expectedCheckoutAt: new Date('2026-12-25T12:30:00.000Z'),
+      expectedCheckinAt: atFutureUtc('11:30:00'),
+      expectedCheckoutAt: atFutureUtc('12:30:00'),
       status: 'CHECKED_IN',
     },
   });
@@ -768,7 +780,7 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
       phone: '0900000050',
       channel: 'ONLINE',
       guestCount: 2,
-      expectedCheckinAt: new Date('2026-12-25T12:00:00.000Z'),
+      expectedCheckinAt: atFutureUtc('12:00:00'),
       expectedCheckoutAt: winEnd,
       status: 'HELD',
     },
@@ -803,8 +815,8 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
       phone: '0900000051',
       channel: 'ONLINE',
       guestCount: 2,
-      expectedCheckinAt: new Date('2026-12-25T12:00:00.000Z'),
-      expectedCheckoutAt: new Date('2026-12-25T13:30:00.000Z'),
+      expectedCheckinAt: atFutureUtc('12:00:00'),
+      expectedCheckoutAt: atFutureUtc('13:30:00'),
       status: 'HELD',
     },
   });
@@ -840,7 +852,7 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
       phone: '0900000052',
       channel: 'ONLINE',
       guestCount: 2,
-      expectedCheckinAt: new Date('2026-12-25T12:00:00.000Z'),
+      expectedCheckinAt: atFutureUtc('12:00:00'),
       expectedCheckoutAt: winEnd,
       status: 'HELD',
     },
@@ -852,7 +864,7 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
       phone: '0900000053',
       channel: 'ONLINE',
       guestCount: 2,
-      expectedCheckinAt: new Date('2026-12-25T08:00:00.000Z'),
+      expectedCheckinAt: atFutureUtc('08:00:00'),
       expectedCheckoutAt: winStart,
       status: 'CHECKED_IN',
     },
@@ -862,8 +874,8 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
       roomId: roomB.id,
       roomBookingId: checkedOutTargetBooking.id,
       guestCount: 2,
-      checkedInAt: new Date('2026-12-25T08:00:00.000Z'),
-      checkedOutAt: new Date('2026-12-25T08:30:00.000Z'),
+      checkedInAt: atFutureUtc('08:00:00'),
+      checkedOutAt: atFutureUtc('08:30:00'),
       expectedCheckoutAt: winStart,
       roomChargeOrderId: paidOrder.id,
       hourlyRate: 120_000,
@@ -874,24 +886,26 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
   });
 
   // Enter maintenance over HTTP while SMTP delivery fails: the 204 commit stands and is not rolled back
-  const enterWithFailingMail = await withDroppingSmtp(() =>
-    requestJson(
-      base,
-      'POST',
-      `/api/v1/rooms/${roomA.id}/enter-maintenance`,
-      adminSession.cookie,
-      {
-        windowStart: winStart.toISOString(),
-        windowEnd: winEnd.toISOString(),
-        resolutions: [
-          { bookingId: bookingBoundaryStart.id, action: 'TRANSFER', targetRoomId: roomB.id },
-          { bookingId: bookingMiddle.id, action: 'CANCEL', reason: 'AC servicing' },
-          { bookingId: bookingBoundaryEnd.id, action: 'TRANSFER', targetRoomId: roomB.id },
-        ],
-      },
-    ),
-  );
+  const { result: enterWithFailingMail, connections: smtpConnections } =
+    await withDroppingSmtp(() =>
+      requestJson(
+        base,
+        'POST',
+        `/api/v1/rooms/${roomA.id}/enter-maintenance`,
+        adminSession.cookie,
+        {
+          windowStart: winStart.toISOString(),
+          windowEnd: winEnd.toISOString(),
+          resolutions: [
+            { bookingId: bookingBoundaryStart.id, action: 'TRANSFER', targetRoomId: roomB.id },
+            { bookingId: bookingMiddle.id, action: 'CANCEL', reason: 'AC servicing' },
+            { bookingId: bookingBoundaryEnd.id, action: 'TRANSFER', targetRoomId: roomB.id },
+          ],
+        },
+      ),
+    );
   assert.equal(enterWithFailingMail.status, 204);
+  assert.ok(smtpConnections >= 1, 'Expected post-commit notifier to attempt SMTP delivery');
 
   assert.equal(
     (await db.studyRoom.findUniqueOrThrow({ where: { id: roomA.id } })).status,
@@ -977,8 +991,9 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
           }
           matchedLocks += 1;
           if (matchedLocks > 1) {
+            const query = target.$queryRaw(strings, ...values);
             signalSecondReachedLock();
-            return target.$queryRaw(strings, ...values);
+            return query;
           }
           const rows = await target.$queryRaw(strings, ...values);
           signalFirstLocked();
@@ -1252,7 +1267,7 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
       (row.entityKey as { id?: number } | null)?.id === roomA.id,
   );
   assert.ok(createAudit);
-  assert.equal(createAudit.employeeId, admin.id);
+  assert.equal(createAudit.employeeId, roomACreatorId);
   assert.deepEqual(createAudit.entityKey, { id: roomA.id });
   assert.equal(
     (createAudit.details as { after: { code: string } }).after.code,

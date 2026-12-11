@@ -304,7 +304,6 @@ test('maintenance notifier deduplicates by email, skips missing email, and logs 
     {
       roomId: 4,
       bookingIds: [14],
-      recipient: 'fail@example.com',
       resolution: 'CANCEL',
       errorClass: 'TypeError',
     },

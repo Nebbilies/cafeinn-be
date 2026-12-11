@@ -30,7 +30,6 @@ export type MaintenanceNotificationItem =
 export type MaintenanceNotificationFailure = {
   roomId: number;
   bookingIds: number[];
-  recipient: string;
   resolution: 'TRANSFER' | 'CANCEL' | 'MIXED';
   errorClass: string;
 };
@@ -64,7 +63,12 @@ function resolveLogLevel(): LogLevel {
   }
 }
 
-const logger = createLogger(resolveLogLevel());
+let cachedLogger: ReturnType<typeof createLogger> | undefined;
+
+function getLogger() {
+  cachedLogger ??= createLogger(resolveLogLevel());
+  return cachedLogger;
+}
 
 function summarizeResolution(
   items: readonly MaintenanceNotificationItem[],
@@ -105,7 +109,7 @@ export async function notifyMaintenanceCustomers(
   items: readonly MaintenanceNotificationItem[],
   sender: MailSender = sendMail,
   logFailure: (failure: MaintenanceNotificationFailure) => void = (failure) => {
-    logger.error(
+    getLogger().error(
       { event: 'maintenance_notification_failed', ...failure },
       'Failed to send maintenance notification email',
     );
@@ -123,8 +127,8 @@ export async function notifyMaintenanceCustomers(
 
   await Promise.all(
     [...grouped.values()].map(async ({ recipient, items: recipientItems }) => {
-      const message = buildMessage(recipientItems);
       try {
+        const message = buildMessage(recipientItems);
         await sender({
           to: recipient,
           subject: message.subject,
@@ -134,7 +138,6 @@ export async function notifyMaintenanceCustomers(
         logFailure({
           roomId,
           bookingIds: recipientItems.map((entry) => entry.bookingId),
-          recipient,
           resolution: summarizeResolution(recipientItems),
           errorClass: error instanceof Error ? error.name : 'UnknownError',
         });
