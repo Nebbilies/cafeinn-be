@@ -234,22 +234,87 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
   );
   assert.equal(staffCreate.status, 403);
 
-  const [race1, race2] = await Promise.all([
-    requestJson(base, 'POST', '/api/v1/rooms', adminSession.cookie, {
-      code: ' r101 ',
-      name: 'Alpha Study',
-      capacity: 4,
-      hourlyRate: 60_000,
-      minimumDurationMinutes: 60,
-    }),
-    requestJson(base, 'POST', '/api/v1/rooms', secondManagerSession.cookie, {
-      code: 'R101',
-      name: 'Alpha Race',
-      capacity: 4,
-      hourlyRate: 60_000,
-      minimumDurationMinutes: 60,
-    }),
-  ]);
+  // Barrier after both code-availability pre-checks return null so both workers proceed
+  // into INSERT concurrently and exercise the P2002 -> 409 ROOM_CODE_EXISTS mapping.
+  let signalFirstChecked!: () => void;
+  const firstChecked = new Promise<void>((resolve) => {
+    signalFirstChecked = resolve;
+  });
+  let signalSecondChecked!: () => void;
+  const secondChecked = new Promise<void>((resolve) => {
+    signalSecondChecked = resolve;
+  });
+  let releaseCodeCheckGate!: () => void;
+  const codeCheckGate = new Promise<void>((resolve) => {
+    releaseCodeCheckGate = resolve;
+  });
+  let codeChecks = 0;
+
+  function armDuplicateCodeBarrier(tx: Transaction) {
+    const studyRoomProxy = new Proxy(tx.studyRoom, {
+      get(target, prop, receiver) {
+        if (prop !== 'findUnique') return Reflect.get(target, prop, receiver);
+        return async (args: { where?: { code?: string } }) => {
+          const row = await (
+            target.findUnique as (input: unknown) => Promise<unknown>
+          )(args);
+          if (args?.where?.code === 'R101') {
+            codeChecks += 1;
+            if (codeChecks === 1) signalFirstChecked();
+            else if (codeChecks === 2) signalSecondChecked();
+            await codeCheckGate;
+          }
+          return row;
+        };
+      },
+    });
+    return new Proxy(tx, {
+      get(target, prop, receiver) {
+        if (prop === 'studyRoom') return studyRoomProxy;
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+  }
+
+  let race1Promise: ReturnType<typeof requestJson> | undefined;
+  let race2Promise: ReturnType<typeof requestJson> | undefined;
+  let race1!: Awaited<ReturnType<typeof requestJson>>;
+  let race2!: Awaited<ReturnType<typeof requestJson>>;
+  try {
+    await withArmedTransactions(armDuplicateCodeBarrier, async () => {
+      race1Promise = requestJson(base, 'POST', '/api/v1/rooms', adminSession.cookie, {
+        code: ' r101 ',
+        name: 'Alpha Study',
+        capacity: 4,
+        hourlyRate: 60_000,
+        minimumDurationMinutes: 60,
+      });
+      race2Promise = requestJson(
+        base,
+        'POST',
+        '/api/v1/rooms',
+        secondManagerSession.cookie,
+        {
+          code: 'R101',
+          name: 'Alpha Race',
+          capacity: 4,
+          hourlyRate: 60_000,
+          minimumDurationMinutes: 60,
+        },
+      );
+      await waitForLockPoint(firstChecked, race1Promise, 'first create-room pre-check');
+      await waitForLockPoint(secondChecked, race2Promise, 'second create-room pre-check');
+    });
+    if (!race1Promise || !race2Promise) {
+      throw new Error('duplicate-code workers were not started');
+    }
+    releaseCodeCheckGate();
+    [race1, race2] = await Promise.all([race1Promise, race2Promise]);
+  } finally {
+    releaseCodeCheckGate();
+    await Promise.allSettled([race1Promise, race2Promise]);
+  }
+  assert.equal(codeChecks, 2);
   const raceStatuses = [race1.status, race2.status].sort((a, b) => a - b);
   assert.deepEqual(raceStatuses, [201, 409]);
   const roomA = race1.status === 201 ? race1.body : race2.body;
