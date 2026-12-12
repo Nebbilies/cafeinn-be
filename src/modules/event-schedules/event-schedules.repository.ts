@@ -31,9 +31,9 @@ export async function listVersions(
   return pageResult(rows.map(versionSummary), page, total);
 }
 
-export function latestVersion(tx: Transaction, programId: number) {
+export function latestVersion(tx: Transaction, programId: number, status?: "FINALIZED") {
   return tx.scheduleVersion.findFirst({
-    where: { programId },
+    where: { programId, ...(status && { status }) },
     orderBy: [{ version: "desc" }, { id: "desc" }],
   });
 }
@@ -126,9 +126,26 @@ export function freezeAssignments(tx: Transaction, versionId: number) {
   });
 }
 
+function supersedableVersions(programId: number, versionId: number): Prisma.ScheduleVersionWhereInput {
+  return { programId, id: { not: versionId }, status: { in: ["FINALIZED", "PUBLISHED"] } };
+}
+
+export async function supersededProposalIds(
+  tx: Transaction, programId: number, versionId: number, retainedIds: number[],
+) {
+  const assignments = await tx.artistAssignment.findMany({
+    where: {
+      invitationId: { not: null, notIn: retainedIds },
+      scheduleSlot: { scheduleVersion: supersedableVersions(programId, versionId) },
+    },
+    select: { invitationId: true },
+  });
+  return [...new Set(assignments.flatMap(({ invitationId }) => invitationId === null ? [] : [invitationId]))];
+}
+
 export function supersedePriorVersions(tx: Transaction, programId: number, versionId: number) {
   return tx.scheduleVersion.updateMany({
-    where: { programId, id: { not: versionId }, status: { in: ["FINALIZED", "PUBLISHED"] } },
+    where: supersedableVersions(programId, versionId),
     data: { status: "SUPERSEDED" },
   });
 }

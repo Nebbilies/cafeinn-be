@@ -52,7 +52,7 @@ const errorDescriptions = {
   401: "Staff session required. Code SESSION_REQUIRED.",
   403: "Permission or staff request origin rejected. Codes FORBIDDEN, ORIGIN_REJECTED.",
   404: "Program or scoped resource not found.",
-  409: "State or revision conflict, missing music cutoff, or failed checklist. PROGRAM_REVISION_LIMIT indicates an exhausted program revision. NOTIFICATION_SUPERSEDED indicates an obsolete publication notice.",
+  409: "State or revision conflict, missing music cutoff, or failed checklist. PROGRAM_NOT_ELIGIBLE indicates an ended or cancelled program. PROGRAM_REVISION_LIMIT indicates an exhausted program revision. NOTIFICATION_SUPERSEDED indicates an obsolete publication notice.",
   413: "The request body exceeds the size limit.",
   422: "An interval, slot identity, program area, or matching proposal is invalid.",
   500: "An unexpected error occurred.",

@@ -7,6 +7,7 @@ Confirmed on 2026-12-11.
 - Keep acoustic overlap checks scoped to the selected area, across both program kinds. Adjacent intervals are valid.
 - Apply the cafe-wide music cutoff to performance and soundcheck on the program's Vietnam calendar date. A version may choose an earlier cutoff. A schedule without music marks this condition not applicable.
 - Freeze schedule content and reviewed program information at finalization. Publication selects the latest finalized version for the program and updates the public pointer. Artist responses remain authoritative.
+- A newer draft does not block publication of the latest finalized version. Publication releases omitted artist commitments from every version it supersedes. Retained commitments stay active.
 - If the active published schedule cannot proceed, guests see **Updating** and new reservations are paused until the replacement is published. Retain the former publication for history.
 - When a published replacement changes the date, time, area, or booking terms, cancel the unadmitted portion of affected reservations and notify their contacts. Preserve recorded check-ins, attendance, and payment history. Event cancellation also blocks new admission and cancels unadmitted places.
 - Prepare additive migration artifacts for slot content, version snapshots, the disruption marker, release of artist commitments, delivery records, and uniqueness of program version numbers. This approval covers repository changes. Applying the migration and entering the cafe music cutoff require separate authorization.
@@ -19,7 +20,11 @@ Schedule staff operations require `events.manage` and use `programRevision` to r
 
 The API server resumes pending schedule notifications from the database at startup and polls while it is running. It suppresses publication and update announcements that the current program state has superseded. Delivery records for completed booking cancellations remain eligible for sending. An attempt that skipped SMTP because its lease was nearly exhausted is retryable without an uncertainty confirmation. An interrupted attempt that might have started SMTP still requires confirmation.
 
+Artist schedule emails summarize each assigned slot with its time, stage, and kind. Full slot notes remain in the schedule details. The email summary fits the existing notification body column at the supported slot limit.
+
 Booking and admission writers must acquire the shared program lock before evaluating eligibility. Booking uses `bookingAllowedFor` to apply the disruption gate. Admission must reject cancelled programs. The cancellation audit records both admitted and cancelled counts when a booking has previous check-ins.
+
+Hold expiry releases every unadmitted place, including the remainder of a partially arrived booking. Only unexpired holds are eligible for cancellation and reservation-impact notifications. Fully arrived bookings can receive event updates as attendees. Existing check-ins remain recorded.
 
 ## BL-064 Collection and Refund Reporting and Operational Audit History
 

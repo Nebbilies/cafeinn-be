@@ -6,9 +6,14 @@ import { getPrisma, disconnectDatabase } from "../src/database/prisma.ts";
 import type { Transaction } from "../src/database/transaction.ts";
 import type { StoredVersion } from "../src/modules/event-schedules/event-schedules.repository.ts";
 import { programSnapshot, type DraftSlot } from "../src/modules/event-schedules/event-schedules.schema.ts";
+import {
+  MAX_SCHEDULE_SLOT_CONTENT_LENGTH, MAX_SCHEDULE_SLOTS, MAX_SCHEDULE_STAGE_LENGTH,
+} from "../src/modules/event-schedules/constants/event-schedule-limits.constants.ts";
 import { scheduleChecks } from "../src/modules/event-schedules/utils/schedule-checklist.ts";
+import { scheduleEmail } from "../src/modules/event-schedules/utils/schedule-email.ts";
 import { slotsForReplacement } from "../src/modules/event-schedules/utils/schedule-snapshot.ts";
 import { bookingAllowedFor } from "../src/modules/programs/programs.public.ts";
+import { MAX_PROGRAM_NAME_LENGTH } from "../src/modules/programs/constants/program-limits.constants.ts";
 import { expectForeignOriginRejected, expectStaffSessionRequired, openApiParameters } from "./support/http-contract.ts";
 import { serve } from "./support/http-fixture.ts";
 
@@ -25,6 +30,24 @@ const snapshot = programSnapshot.parse({
 const slot: DraftSlot = {
   id: 1, kind: "PREPARATION", stage: "Main", startsAt: start, endsAt: end, assignments: [],
 };
+
+test("even a full schedule with maximum UTF-8 notes fits in a TEXT email summary", () => {
+  const stage = "場".repeat(MAX_SCHEDULE_STAGE_LENGTH);
+  const note = "音".repeat(MAX_SCHEDULE_SLOT_CONTENT_LENGTH);
+  const name = "楽".repeat(MAX_PROGRAM_NAME_LENGTH);
+  const slotDuration = (Date.parse(end) - Date.parse(start)) / MAX_SCHEDULE_SLOTS;
+  const slots = Array.from({ length: MAX_SCHEDULE_SLOTS }, (_, index): DraftSlot => ({
+    ...slot, stage, kind: "PERFORMANCE", content: note,
+    startsAt: new Date(Date.parse(start) + index * slotDuration).toISOString(),
+    endsAt: new Date(Date.parse(start) + (index + 1) * slotDuration).toISOString(),
+  }));
+  const body = scheduleEmail({ ...snapshot, program: { ...snapshot.program, name } }, slots);
+  assert.ok(Buffer.byteLength(body, "utf8") <= 65_535);
+  assert.deepEqual(body.split("\n"), [
+    name,
+    ...slots.map(({ startsAt, endsAt }) => `${startsAt} | ${endsAt} | ${stage} | PERFORMANCE`),
+  ]);
+});
 
 test("artist-free preparation and intentional breaks do not require a music cutoff", () => {
   const report = scheduleChecks(snapshot, [
@@ -49,6 +72,14 @@ test("soundcheck uses the earlier cutoff with millisecond precision", () => {
     assert.deepEqual(report.find(({ code }) => code === "MUSIC_CUTOFF_EXCEEDED")?.slotIds, [1]);
   }
   assert.equal(reports[3].some(({ code }) => code === "MUSIC_CUTOFF_NOT_CONFIGURED"), true);
+});
+
+test("a first slot before the program start is outside the program without a stage overlap", () => {
+  const report = scheduleChecks(snapshot, [{ ...slot, startsAt: "2027-12-20T18:45:00+07:00" }], undefined);
+  assert.ok(report.some(({ code, status }) => code === "SLOT_OUTSIDE_PROGRAM" && status === "FAIL"));
+  assert.ok(!report.some(({ code }) => code === "STAGE_TIME_CONFLICT"));
+  const leadingGap = scheduleChecks(snapshot, [{ ...slot, startsAt: middle }], undefined);
+  assert.ok(leadingGap.some(({ code }) => code === "SCHEDULE_GAP"));
 });
 
 test("joint artists in one slot are valid, and artist conflicts span stages", () => {
@@ -87,8 +118,18 @@ test("a replacement keeps a legacy artist assignment that needs a new proposal",
   assert.deepEqual(slotsForReplacement(legacy)[0]?.assignments, [{ artistId: 2, invitationId: null }]);
 });
 
-async function serveScheduleVersion(context: TestContext, version: object, revision = 1) {
-  const program = { id: 1, areaId: 1, kind: "RECURRING", status: "PUBLISHED", endsAt: new Date(end), revision };
+async function serveScheduleVersion(
+  context: TestContext, version: { id: number; status: string; version?: number }, revision = 1,
+  options: {
+    programStatus?: string; newer?: { id: number; status: string; version: number };
+    publicationFixture?: object;
+  } = {},
+) {
+  const program = {
+    ...snapshot.program, id: 1, status: options.programStatus ?? "PUBLISHED",
+    startsAt: new Date(start), endsAt: new Date(end), specialEvent: null,
+    publishedScheduleVersionId: null, revision,
+  };
   const employee = {
     id: 1, status: "ACTIVE", deletedAt: null,
     employeeRoles: [{ role: { name: "EVENT_STAFF", rolePermissions: [{ permission: { code: "events.manage" } }] } }],
@@ -99,9 +140,16 @@ async function serveScheduleVersion(context: TestContext, version: object, revis
       findUnique: async () => ({ employee, expiresAt: new Date(Date.now() + 60_000), updatedAt: new Date() }),
       update: async () => ({}),
     },
-    program: { findUnique: async () => program, findMany: async () => [] },
-    scheduleVersion: { findFirst: async () => version },
-    auditLog: { findMany: async () => [] },
+    program: { findUnique: async () => program, findMany: async () => [], update: async () => program },
+    scheduleVersion: {
+      findFirst: async ({ where }: { where: { id?: number; status?: string } }) =>
+        [options.newer, version].find((row) => row &&
+        (where.id === undefined || row.id === where.id) &&
+        (where.status === undefined || row.status === where.status)) ?? null,
+      update: async () => { version.status = "PUBLISHED"; },
+      updateMany: async () => ({ count: 2 }),
+    },
+    auditLog: { findMany: async () => [], create: async () => ({}) },
     serviceArea: { findUnique: async () => ({ kind: "ACOUSTIC", status: "ACTIVE", deletedAt: null }) },
     systemSetting: { findUnique: async () => null },
     artistInvitation: { findMany: async () => [] },
@@ -109,7 +157,8 @@ async function serveScheduleVersion(context: TestContext, version: object, revis
   context.mock.timers.enable({ apis: ["Date"], now: new Date("2027-12-20T10:00:00Z") });
   const client = getPrisma("mysql://user:password@127.0.0.1:3306/unused");
   Object.defineProperty(client, "$transaction", {
-    value: async (run: (value: Transaction) => Promise<unknown>) => run(tx as unknown as Transaction),
+    value: async (run: (value: Transaction) => Promise<unknown>) =>
+      run({ ...tx, ...options.publicationFixture } as unknown as Transaction),
     configurable: true,
   });
   context.after(disconnectDatabase);
@@ -134,6 +183,106 @@ test("a passing checklist blocks both actions when the program revision is exhau
   }
 });
 
+test("checklist shows why a cancelled program cannot publish even before its end", async (context) => {
+  const version = { id: 1, status: "FINALIZED", snapshot,
+    scheduleSlots: [{ ...slot, startsAt: new Date(start), endsAt: new Date(end), artistAssignments: [] }] };
+  const { url, headers } = await serveScheduleVersion(context, version, 1, { programStatus: "CANCELLED" });
+  const checklist = await fetch(url + "/checklist", { headers });
+  assert.equal(checklist.status, 200);
+  const result = await checklist.json();
+  assert.equal(result.canPublish, false);
+  assert.ok(result.items.some((item: { code: string; status: string }) =>
+    item.code === "PROGRAM_NOT_ELIGIBLE" && item.status === "FAIL"));
+  const publish = await fetch(url + "/publish", {
+    method: "POST", headers: { ...headers, "content-type": "application/json" },
+    body: JSON.stringify({ programRevision: 1 }),
+  });
+  assert.equal(publish.status, 409);
+  assert.equal((await publish.json()).error.code, "PROGRAM_NOT_ELIGIBLE");
+});
+
+test("a newer draft leaves the previous finalized version publishable until the newer version finalizes", async (context) => {
+  const version = { id: 1, programId: 1, version: 1, status: "FINALIZED", snapshot,
+    scheduleSlots: [{ ...slot, startsAt: new Date(start), endsAt: new Date(end), artistAssignments: [] }] };
+  const newer = { id: 2, version: 2, status: "DRAFT" };
+  const { url, headers } = await serveScheduleVersion(context, version, 1, { newer });
+  const first = await fetch(url + "/checklist", { headers });
+  assert.equal(first.status, 200);
+  assert.equal((await first.json()).canPublish, true);
+  newer.status = "FINALIZED";
+  const stale = await fetch(url + "/checklist", { headers });
+  assert.equal(stale.status, 200);
+  assert.equal((await stale.json()).canPublish, false);
+  const publish = await fetch(url + "/publish", {
+    method: "POST", headers: { ...headers, "content-type": "application/json" },
+    body: JSON.stringify({ programRevision: 1 }),
+  });
+  assert.equal(publish.status, 409);
+  assert.equal((await publish.json()).error.code, "SCHEDULE_VERSION_LOCKED");
+});
+
+test("publication releases each omitted commitment across superseded versions and preserves retained commitments", async (context) => {
+  const artistLocks: unknown[] = [];
+  const released: number[] = [];
+  const proposals = [8, 9, 10].map((id) => ({
+    id, programId: 1, artistId: id, status: "ACCEPTED", commitmentReleasedAt: null,
+    startsAt: new Date(start), endsAt: new Date(end),
+    artist: { email: `artist${id}@example.test`, status: "ACTIVE", deletedAt: null },
+  }));
+  const version = {
+    id: 1, programId: 1, version: 3, status: "FINALIZED", reason: "Replace the previous schedule",
+    snapshot, createdAt: new Date(start), updatedAt: new Date(start),
+    scheduleSlots: [{
+      ...slot, kind: "PERFORMANCE", startsAt: new Date(start), endsAt: new Date(end),
+      artistAssignments: [{ artistId: 8, invitationId: 8, invitation: proposals[0], status: "PARTICIPATING",
+        artist: { stageName: "Retained performer", email: "artist8@example.test" } }],
+    }],
+  };
+  const { url, headers } = await serveScheduleVersion(context, version, 1, {
+    newer: { id: 2, version: 4, status: "DRAFT" },
+    publicationFixture: {
+      $queryRaw: async (query: TemplateStringsArray, ...params: unknown[]) => {
+        if (query.join("").includes("FROM artists ")) artistLocks.push(params[0]);
+        return [{ id: 1 }];
+      },
+      systemSetting: { findUnique: async () => ({ value: "22:00" }) },
+      artistAssignment: {
+        findFirst: async () => null,
+        findMany: async ({ where }: { where: {
+          invitationId: { notIn: number[] };
+          scheduleSlot: { scheduleVersion: { programId: number; id: { not: number }; status: { in: string[] } } };
+        } }) => {
+          assert.deepEqual(where.scheduleSlot.scheduleVersion, {
+            programId: 1, id: { not: 1 }, status: { in: ["FINALIZED", "PUBLISHED"] },
+          });
+          assert.deepEqual(where.invitationId.notIn, [8]);
+          return [9, 10, 9].map((invitationId) => ({ invitationId }));
+        },
+      },
+      artistInvitation: {
+        findMany: async ({ where }: { where: { id: { in: number[] } } }) =>
+          proposals.filter(({ id }) => where.id.in.includes(id)),
+        findFirst: async ({ where }: { where: { id: number | object } }) =>
+          proposals.find(({ id }) => id === where.id) ?? null,
+        update: async ({ where }: { where: { id: number } }) => {
+          assert.ok(artistLocks.includes(where.id));
+          released.push(where.id);
+        },
+      },
+      eventScheduleNotification: { createMany: async () => ({ count: 1 }), findMany: async () => [] },
+    },
+  });
+  const response = await fetch(url + "/publish", {
+    method: "POST", headers: { ...headers, "content-type": "application/json" },
+    body: JSON.stringify({ programRevision: 1 }),
+  });
+  const result = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(result));
+  assert.equal(result.version.status, "PUBLISHED");
+  assert.deepEqual(artistLocks, [8, 9, 10]);
+  assert.deepEqual(released, [9, 10]);
+});
+
 test("draft detail reports pending only when the assignment has an unanswered proposal", async (context) => {
   const artistAssignments = [
     { artistId: 2, invitationId: null, invitation: null, status: "PENDING",
@@ -142,11 +291,12 @@ test("draft detail reports pending only when the assignment has an unanswered pr
       invitation: { status: "PENDING", responseDeadline: new Date("2027-12-20T11:00:00Z"), commitmentReleasedAt: null },
       artist: { stageName: "Invited performer", email: "invited@example.test" } },
   ];
-  const { url, headers } = await serveScheduleVersion(context, {
+  const version = {
     id: 1, version: 1, reason: null, snapshot, status: "DRAFT",
     createdAt: new Date(start), updatedAt: new Date(start),
     scheduleSlots: [{ ...slot, kind: "PERFORMANCE", startsAt: new Date(start), endsAt: new Date(end), artistAssignments }],
-  });
+  };
+  const { url, headers } = await serveScheduleVersion(context, version);
   const response = await fetch(url, { headers });
   assert.equal(response.status, 200);
   const { slots } = await response.json();
@@ -159,11 +309,12 @@ test("draft detail reports pending only when the assignment has an unanswered pr
 
 test("a draft from a legacy program keeps its snapshot and requires a description before finalization", async (context) => {
   const legacySnapshot = { ...snapshot, program: { ...snapshot.program, description: "" } };
-  const { url, headers } = await serveScheduleVersion(context, {
+  const version = {
     id: 1, version: 1, reason: null, snapshot: legacySnapshot, status: "DRAFT",
     createdAt: new Date(start), updatedAt: new Date(start),
     scheduleSlots: [{ ...slot, startsAt: new Date(start), endsAt: new Date(end), artistAssignments: [] }],
-  });
+  };
+  const { url, headers } = await serveScheduleVersion(context, version);
   const detail = await fetch(url, { headers });
   assert.equal(detail.status, 200);
   assert.deepEqual((await detail.json()).snapshot, legacySnapshot);

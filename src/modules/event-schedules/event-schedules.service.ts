@@ -70,16 +70,27 @@ async function detailDto(tx: Transaction, version: repo.StoredVersion, revision:
   };
 }
 
+function liveProgramIssue(program: Program) {
+  if (program.status === "CANCELLED" || program.endsAt.getTime() <= Date.now()) {
+    return check("PROGRAM_NOT_ELIGIBLE", "FAIL", "Choose a current program that has not been cancelled.");
+  }
+}
+
 function requireRevision(program: Program, revision: number) {
   if (program.revision !== revision) throw new ApiError(409, "STALE_PROGRAM");
   if (program.revision >= MAX_UNSIGNED_INT)
     throw new ApiError(409, "PROGRAM_REVISION_LIMIT", PROGRAM_REVISION_LIMIT_MESSAGE);
-  if (program.status === "CANCELLED" || program.endsAt.getTime() <= Date.now())
-    throw new ApiError(409, "PROGRAM_NOT_ELIGIBLE", "Choose a current program that has not been cancelled.");
+  const issue = liveProgramIssue(program);
+  if (issue) throw new ApiError(409, issue.code, issue.message);
+}
+
+async function isLatestInWorkflow(tx: Transaction, version: repo.StoredVersion, status: "DRAFT" | "FINALIZED") {
+  return version.status === status &&
+    (await repo.latestVersion(tx, version.programId, status === "FINALIZED" ? status : undefined))?.id === version.id;
 }
 
 async function requireLatest(tx: Transaction, version: repo.StoredVersion, status: "DRAFT" | "FINALIZED") {
-  if (version.status !== status || (await repo.latestVersion(tx, version.programId))?.id !== version.id) {
+  if (!await isLatestInWorkflow(tx, version, status)) {
     throw new ApiError(409, "SCHEDULE_VERSION_LOCKED", "Choose the latest schedule version in the required state.");
   }
 }
@@ -281,9 +292,11 @@ export function checklist(token: string, programId: number, versionId: number) {
     if (program.revision >= MAX_UNSIGNED_INT) {
       items.push(check("PROGRAM_REVISION_LIMIT", "FAIL", PROGRAM_REVISION_LIMIT_MESSAGE));
     }
-    const latest = (await repo.latestVersion(tx, programId))?.id === versionId;
-    const eligible = latest && program.status !== "CANCELLED" && program.endsAt.getTime() > Date.now() &&
-      !items.some(({ status }) => status === "FAIL");
+    const issue = liveProgramIssue(program);
+    if (issue) items.push(issue);
+    const { status } = version;
+    const eligible = !items.some(({ status }) => status === "FAIL") &&
+      (status === "DRAFT" || status === "FINALIZED") && await isLatestInWorkflow(tx, version, status);
     return {
       versionId, items,
       canFinalize: eligible && version.status === "DRAFT",
@@ -309,12 +322,8 @@ export async function transition(
     await requireLatest(tx, version, publish ? "FINALIZED" : "DRAFT");
     const slots = slotsFromVersion(version);
     assertChecks(missingProposals(version), false);
-    const selectedIds = new Set(slots.flatMap((slot) => slot.assignments.map(({ invitationId }) => invitationId)));
-    const previous = publish && program.publishedScheduleVersionId
-      ? await requireVersion(tx, programId, program.publishedScheduleVersionId) : null;
-    const priorIds = [...new Set(previous?.scheduleSlots.flatMap((slot) => slot.artistAssignments.flatMap(
-      ({ invitationId }) => invitationId !== null && !selectedIds.has(invitationId) ? [invitationId] : [],
-    )))];
+    const selectedIds = [...new Set(slots.flatMap((slot) => slot.assignments.map(({ invitationId }) => invitationId)))];
+    const priorIds = publish ? await repo.supersededProposalIds(tx, programId, versionId, selectedIds) : [];
     const retired = (priorIds.length ? await proposalsForSchedule(tx, programId, priorIds) : [])
       .filter((proposal) => confirmation(proposal) === "PARTICIPATING");
     await lockArtists(tx, [

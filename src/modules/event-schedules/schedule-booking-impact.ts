@@ -1,9 +1,14 @@
 import { audit } from "../../common/audit/audit.ts";
 import type { Transaction } from "../../database/transaction.ts";
+import type { Prisma } from "../../generated/prisma/client.ts";
+
+function activeBookingHolds(now: Date): Prisma.EventBookingWhereInput {
+  return { status: { in: ["HELD", "PARTIALLY_ARRIVED"] }, holdUntil: { gt: now } };
+}
 
 function unadmittedBookings(tx: Transaction, programId: number, now: Date) {
   return tx.eventBooking.findMany({
-    where: { specialEventId: programId, status: { in: ["HELD", "PARTIALLY_ARRIVED"] }, holdUntil: { gt: now } },
+    where: { specialEventId: programId, ...activeBookingHolds(now) },
     include: { eventAttendance: { include: { eventCheckIns: { select: { guestCount: true } } } } },
   });
 }
@@ -14,8 +19,8 @@ export async function affectedGuestEmails(tx: Transaction, programId: number, no
     where: {
       specialEventId: programId,
       OR: [
-        { status: "HELD", holdUntil: { gt: now } },
-        { status: { in: ["PARTIALLY_ARRIVED", "ARRIVED"] } },
+        activeBookingHolds(now),
+        { status: "ARRIVED" },
       ],
     },
     select: { email: true },

@@ -12,6 +12,7 @@ test("expired holds are excluded, and cancellation preserves check-in history", 
     { id: 1, status: "HELD", holdUntil: now, email: "expired@example.test", guestCount: 2 },
     { id: 2, status: "PARTIALLY_ARRIVED", holdUntil: future, email: "partial@example.test", guestCount: 4, eventAttendance: { eventCheckIns: checkIns } },
     { id: 3, status: "HELD", holdUntil: future, email: "active@example.test", guestCount: 1 },
+    { id: 4, status: "PARTIALLY_ARRIVED", holdUntil: now, email: "expired-partial@example.test", guestCount: 4, eventAttendance: { eventCheckIns: checkIns } },
   ];
   const updated: number[] = [];
   const audited: { admittedGuestCount: number; cancelledGuestCount: number }[] = [];

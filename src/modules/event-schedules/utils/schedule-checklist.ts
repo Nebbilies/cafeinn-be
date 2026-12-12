@@ -45,10 +45,10 @@ export function scheduleChecks(snapshot: Snapshot, slots: DraftSlot[], venueCuto
     if (!validInterval(startsAt, endsAt) || startsAt < start || endsAt > end) {
       checks.push(check("SLOT_OUTSIDE_PROGRAM", "FAIL", "A slot must fit inside the program.", ids(slot)));
     }
-    const priorEnd = stageEnds.get(stage) ?? start;
-    if (startsAt < priorEnd) checks.push(check("STAGE_TIME_CONFLICT", "FAIL", "Slots overlap on " + slot.stage + ".", ids(slot)));
-    if (startsAt > priorEnd) checks.push(check("SCHEDULE_GAP", "FAIL", "Fill the gap on " + slot.stage + " or add an intentional break.", ids(slot)));
-    if (endsAt > priorEnd) stageEnds.set(stage, endsAt);
+    const priorEnd = stageEnds.get(stage);
+    if (priorEnd && startsAt < priorEnd) checks.push(check("STAGE_TIME_CONFLICT", "FAIL", "Slots overlap on " + slot.stage + ".", ids(slot)));
+    if (startsAt > start && (!priorEnd || startsAt > priorEnd)) checks.push(check("SCHEDULE_GAP", "FAIL", "Fill the gap on " + slot.stage + " or add an intentional break.", ids(slot)));
+    if (!priorEnd || endsAt > priorEnd) stageEnds.set(stage, endsAt);
     if (slot.assignments.length && slot.kind !== "PERFORMANCE" && slot.kind !== "SOUNDCHECK") {
       checks.push(check("ASSIGNMENT_SLOT_KIND", "FAIL", "Assign artists to performance or soundcheck slots.", ids(slot)));
     }
