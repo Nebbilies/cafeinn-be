@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createApp } from '../src/app.ts';
+import { openApiDocument } from '../src/config/openapi.ts';
 import { disconnectDatabase, getPrisma } from '../src/database/prisma.ts';
 import type { Prisma } from '../src/generated/prisma/client.ts';
 import { auditDetail } from '../src/modules/audit-logs/audit-logs.presenter.ts';
@@ -36,6 +37,9 @@ test('audit HTTP reads require a session, validate queries and prevent caching',
   assert.equal(detailSchema.id.type, 'string');
   assert.equal(detailSchema.details.properties.oldExpectedCheckout.type, 'string');
   assert.equal(detailSchema.details.properties.newRentalId.type, 'integer');
+  assert.equal(detailSchema.details.properties.tableId.type, 'integer');
+  assert.equal(detailSchema.details.properties.areaId.type, 'integer');
+  assert.equal(detailSchema.details.properties.code.type, 'string');
   assert.deepEqual(detailSchema.related.required, ['orderIds', 'transactionIds', 'shiftIds']);
   assert.equal(paths['/api/v1/audit-logs'].get.responses['200'].content['application/json'].schema.additionalProperties, false);
 });
@@ -83,6 +87,188 @@ test('audit details preserve exact IDs and return only approved fields', () => {
     entityId: '35',
     details: { after: { roles: ['ADMIN'] } },
   });
+});
+
+test('service-area audit details preserve approved fields and soft-delete timestamps', () => {
+  const baseRow = {
+    id: 501n,
+    createdAt: new Date('2026-12-06T12:00:00Z'),
+    employee: { id: 2, fullName: 'Admin' },
+    entityType: 'service_areas',
+    entityKey: { id: 9 },
+  };
+  assert.deepEqual(
+    auditDetail({
+      ...baseRow,
+      action: 'RECORD_CREATED',
+      details: {
+        after: { name: 'Acoustic Hall', kind: 'ACOUSTIC', status: 'ACTIVE' },
+        token: 'hidden',
+      },
+    }).details,
+    { after: { name: 'Acoustic Hall', kind: 'ACOUSTIC', status: 'ACTIVE' } },
+  );
+  assert.deepEqual(
+    auditDetail({
+      ...baseRow,
+      action: 'RECORD_UPDATED',
+      details: {
+        before: { name: 'Acoustic Hall', kind: 'ACOUSTIC', status: 'ACTIVE' },
+        after: { name: 'Quiet Hall', kind: 'REGULAR', status: 'INACTIVE' },
+      },
+    }).details,
+    {
+      before: { name: 'Acoustic Hall', kind: 'ACOUSTIC', status: 'ACTIVE' },
+      after: { name: 'Quiet Hall', kind: 'REGULAR', status: 'INACTIVE' },
+    },
+  );
+  assert.deepEqual(
+    auditDetail({
+      ...baseRow,
+      action: 'RECORD_SOFT_DELETED',
+      details: {
+        before: { name: 'Quiet Hall', kind: 'REGULAR', status: 'INACTIVE', deleted_at: null },
+        after: {
+          name: 'Quiet Hall',
+          kind: 'REGULAR',
+          status: 'INACTIVE',
+          deleted_at: '2026-12-06T12:30:00.000Z',
+        },
+        secret: 'hidden',
+      },
+    }).details,
+    {
+      before: { name: 'Quiet Hall', kind: 'REGULAR', status: 'INACTIVE', deleted_at: null },
+      after: {
+        name: 'Quiet Hall',
+        kind: 'REGULAR',
+        status: 'INACTIVE',
+        deleted_at: '2026-12-06T12:30:00.000Z',
+      },
+    },
+  );
+});
+
+test('dining-table audit details preserve approved fields and soft-delete timestamps', () => {
+  const baseRow = {
+    id: 502n,
+    createdAt: new Date('2026-12-06T12:00:00Z'),
+    employee: { id: 2, fullName: 'Admin' },
+    entityType: 'dining_tables',
+    entityKey: { id: 14 },
+  };
+  assert.deepEqual(
+    auditDetail({
+      ...baseRow,
+      action: 'RECORD_CREATED',
+      details: {
+        after: { areaId: 3, code: 'A1', seats: 4, status: 'ACTIVE', occupancy: 'VACANT' },
+        token: 'hidden',
+      },
+    }).details,
+    { after: { areaId: 3, code: 'A1', seats: 4, status: 'ACTIVE', occupancy: 'VACANT' } },
+  );
+  assert.deepEqual(
+    auditDetail({
+      ...baseRow,
+      action: 'RECORD_UPDATED',
+      details: {
+        before: { areaId: 3, code: 'A1', seats: 4, status: 'ACTIVE', occupancy: 'VACANT' },
+        after: { areaId: 5, code: 'B2', seats: 6, status: 'INACTIVE', occupancy: 'VACANT' },
+      },
+    }).details,
+    {
+      before: { areaId: 3, code: 'A1', seats: 4, status: 'ACTIVE', occupancy: 'VACANT' },
+      after: { areaId: 5, code: 'B2', seats: 6, status: 'INACTIVE', occupancy: 'VACANT' },
+    },
+  );
+  assert.deepEqual(
+    auditDetail({
+      ...baseRow,
+      action: 'RECORD_SOFT_DELETED',
+      details: {
+        before: {
+          areaId: 5,
+          code: 'B2',
+          seats: 6,
+          status: 'ACTIVE',
+          occupancy: 'VACANT',
+          deleted_at: null,
+        },
+        after: {
+          areaId: 5,
+          code: 'B2',
+          seats: 6,
+          status: 'INACTIVE',
+          occupancy: 'VACANT',
+          deleted_at: '2026-12-06T12:30:00.000Z',
+        },
+        secret: 'hidden',
+      },
+    }).details,
+    {
+      before: {
+        areaId: 5,
+        code: 'B2',
+        seats: 6,
+        status: 'ACTIVE',
+        occupancy: 'VACANT',
+        deleted_at: null,
+      },
+      after: {
+        areaId: 5,
+        code: 'B2',
+        seats: 6,
+        status: 'INACTIVE',
+        occupancy: 'VACANT',
+        deleted_at: '2026-12-06T12:30:00.000Z',
+      },
+    },
+  );
+  assert.deepEqual(
+    auditDetail({
+      ...baseRow,
+      action: 'TABLE_RELEASED',
+      details: {
+        tableId: 14,
+        areaId: 5,
+        code: 'B2',
+        before: { occupancy: 'OCCUPIED' },
+        after: { occupancy: 'VACANT' },
+        secret: 'hidden',
+      },
+    }),
+    {
+      id: '502',
+      createdAt: '2026-12-06T12:00:00.000Z',
+      actor: { id: 2, fullName: 'Admin' },
+      action: 'TABLE_RELEASED',
+      entityType: 'dining_tables',
+      entityId: '14',
+      details: {
+        tableId: 14,
+        areaId: 5,
+        code: 'B2',
+        before: { occupancy: 'OCCUPIED' },
+        after: { occupancy: 'VACANT' },
+      },
+    },
+  );
+
+  const detailSchema = openApiDocument.paths['/api/v1/audit-logs/{id}'].get.responses[200]
+    .content['application/json'].schema as unknown as {
+    properties: {
+      details: {
+        anyOf?: { properties?: { before?: { properties?: { name?: { maxLength?: number } } }; after?: { properties?: { name?: { maxLength?: number } } } } }[];
+        properties?: { before?: { properties?: { name?: { maxLength?: number } } }; after?: { properties?: { name?: { maxLength?: number } } } };
+      };
+    };
+  };
+  const detailsProps =
+    detailSchema.properties.details.properties ??
+    detailSchema.properties.details.anyOf?.find((variant) => variant.properties)?.properties;
+  assert.equal(detailsProps?.before?.properties?.name?.maxLength, 150);
+  assert.equal(detailsProps?.after?.properties?.name?.maxLength, 150);
 });
 
 test('audit reads and exports honor the same filters and export writes only its own event', async (context) => {

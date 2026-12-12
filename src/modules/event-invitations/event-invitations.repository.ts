@@ -2,8 +2,18 @@ import type { ZodType } from "zod";
 import { Prisma } from "../../generated/prisma/client.ts";
 import type { Transaction } from "../../database/transaction.ts";
 import { pageOffset } from "../../common/pagination.ts";
-import { deliveryAttemptSchema, deliveryJournalSchema, type DeliveryAttempt, type DeliveryJournalEntry, type InvitationListQuery } from "./event-invitations.schema.ts";
-import { INVITATION_ENTITY, INVITATION_DELIVERY_ENTITY, INVITATION_DELIVERY_SCHEMA } from "./constants/event-invitations.constants.ts";
+import {
+  deliveryAttemptSchema,
+  deliveryJournalSchema,
+  type DeliveryAttempt,
+  type DeliveryJournalEntry,
+  type InvitationListQuery,
+} from "./event-invitations.schema.ts";
+import {
+  INVITATION_ENTITY,
+  INVITATION_DELIVERY_ENTITY,
+  INVITATION_DELIVERY_SCHEMA,
+} from "./constants/event-invitations.constants.ts";
 import { audit } from "../../common/audit/audit.ts";
 import { lockArtist as lockArtistContext } from "../artists/artists.public.ts";
 
@@ -23,19 +33,16 @@ export async function findProgramInvitation(
 export async function findArtist(tx: Transaction, id: number) {
   return tx.artist.findUnique({ where: { id } });
 }
-export async function programExists(tx: Transaction, id: number) {
-  return tx.program.findUnique({ where: { id }, select: { id: true } });
-}
-export async function withdrawPending(tx: Transaction, id: number) {
-  return tx.artistInvitation.updateMany({
-    where: { id, status: "PENDING" },
-    data: { status: "SUPERSEDED" },
+export async function findProgramSummary(tx: Transaction, id: number) {
+  return tx.program.findUnique({
+    where: { id },
+    select: { id: true, name: true },
   });
 }
-export async function commitResponse(
+export async function updateUnexpiredPendingInvitation(
   tx: Transaction,
   id: number,
-  status: "ACCEPTED" | "DECLINED",
+  status: "ACCEPTED" | "DECLINED" | "SUPERSEDED",
 ) {
   return tx.$executeRaw`
     UPDATE artist_invitations
@@ -170,14 +177,20 @@ export async function deliveryHistory(tx: Transaction, id: number) {
     },
     select: { details: true },
   });
-  return parseDeliveryEntries(rows.map((row) => row.details), deliveryJournalSchema);
+  return parseDeliveryEntries(
+    rows.map((row) => row.details),
+    deliveryJournalSchema,
+  );
 }
 
 export function parseDeliveryAttempts(value: unknown) {
   return parseDeliveryEntries(value, deliveryAttemptSchema);
 }
 
-function parseDeliveryEntries<T extends DeliveryAttempt>(value: unknown, schema: ZodType<T>) {
+function parseDeliveryEntries<T extends DeliveryAttempt>(
+  value: unknown,
+  schema: ZodType<T>,
+) {
   const history = new Map<number, T>();
   if (typeof value === "string") {
     try {
@@ -192,7 +205,8 @@ function parseDeliveryEntries<T extends DeliveryAttempt>(value: unknown, schema:
     if (!entry.success) continue;
     const existing = history.get(entry.data.attempt);
     // Each attempt has one claim and at most one outcome. SQL aggregation can return them in either order.
-    if (!existing || existing.state === "CLAIMED") history.set(entry.data.attempt, entry.data);
+    if (!existing || existing.state === "CLAIMED")
+      history.set(entry.data.attempt, entry.data);
   }
   return history;
 }

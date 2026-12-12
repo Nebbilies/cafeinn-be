@@ -9,7 +9,7 @@ import mariadb from "mariadb";
 import { createDatabaseOptions } from "../src/database/connection-options.ts";
 import { programTestDatabaseUrl } from "./support/program-test-database.ts";
 import { withRollbackTrigger } from "./support/rollback-trigger.ts";
-import { appendDeliveryJournal, commitResponse, deliveryHistory, invitationPage, parseDeliveryAttempts } from "../src/modules/event-invitations/event-invitations.repository.ts";
+import { appendDeliveryJournal, deliveryHistory, invitationPage, parseDeliveryAttempts, updateUnexpiredPendingInvitation } from "../src/modules/event-invitations/event-invitations.repository.ts";
 import { listInvitations, type DeliveryJournalEntry } from "../src/modules/event-invitations/event-invitations.schema.ts";
 import { createTokenSeed } from "../src/modules/event-invitations/utils/invitation-links.ts";
 import { invitationDeliveryState } from "../src/modules/event-invitations/utils/invitation-state.ts";
@@ -901,11 +901,84 @@ test("program contracts, transactions and concurrent writes on isolated MySQL", 
     await db.$transaction(async (tx) => {
       await tx.$executeRaw`UPDATE artist_invitations SET response_deadline = CURRENT_TIMESTAMP(3) WHERE id = ${expired.id}`;
       await tx.$executeRaw`UPDATE artist_invitations SET response_deadline = CURRENT_TIMESTAMP(3) + INTERVAL 1 HOUR WHERE id = ${pending.id}`;
-      assert.equal(await commitResponse(tx, expired.id, "ACCEPTED"), 0);
-      assert.equal(await commitResponse(tx, pending.id, "DECLINED"), 1);
-      assert.equal(await commitResponse(tx, pending.id, "ACCEPTED"), 0);
+      assert.equal(await updateUnexpiredPendingInvitation(tx, expired.id, "SUPERSEDED"), 0);
+      assert.equal(await updateUnexpiredPendingInvitation(tx, expired.id, "ACCEPTED"), 0);
+      assert.equal(await updateUnexpiredPendingInvitation(tx, pending.id, "DECLINED"), 1);
+      assert.equal(await updateUnexpiredPendingInvitation(tx, pending.id, "ACCEPTED"), 0);
     });
   });
+
+  await context.test(
+    "special programs and recurring batches enforce missing and unavailable area rules",
+    async () => {
+      const regularArea = await db.serviceArea.create({
+        data: {
+          name: "Program integration regular",
+          kind: "REGULAR",
+          status: "ACTIVE",
+        },
+      });
+      const inactiveArea = await db.serviceArea.create({
+        data: {
+          name: "Program integration inactive",
+          kind: "ACOUSTIC",
+          status: "INACTIVE",
+        },
+      });
+      const deletedArea = await db.serviceArea.create({
+        data: {
+          name: "Program integration deleted",
+          kind: "ACOUSTIC",
+          status: "ACTIVE",
+          deletedAt: new Date("2026-12-01T00:00:00.000Z"),
+        },
+      });
+      const validProgram = await (
+        await request("/programs", "POST", input("2026-12-28"))
+      ).json();
+
+      await Promise.all(
+        (
+          [
+            [999999, 404, "AREA_NOT_FOUND"],
+            [regularArea.id, 422, "AREA_UNAVAILABLE"],
+            [inactiveArea.id, 422, "AREA_UNAVAILABLE"],
+            [deletedArea.id, 422, "AREA_UNAVAILABLE"],
+          ] as const
+        ).map(async ([areaId, expectedStatus, expectedCode]) => {
+          const created = await request(
+            "/programs",
+            "POST",
+            input("2026-12-29", { areaId }),
+          );
+          assert.equal(created.status, expectedStatus);
+          assert.equal((await created.json()).error.code, expectedCode);
+
+          const updated = await request("/programs/" + validProgram.id, "PATCH", {
+            revision: validProgram.revision,
+            areaId,
+          });
+          assert.equal(updated.status, expectedStatus);
+          assert.equal((await updated.json()).error.code, expectedCode);
+
+          const previewed = await request(
+            "/recurring-batches/preview",
+            "POST",
+            batch("2026-12-29", { areaId }),
+          );
+          assert.equal(previewed.status, expectedStatus);
+          assert.equal((await previewed.json()).error.code, expectedCode);
+
+          const batched = await request("/recurring-batches", "POST", {
+            input: batch("2026-12-29", { areaId }),
+            selectedDates: ["2026-12-29"],
+          });
+          assert.equal(batched.status, expectedStatus);
+          assert.equal((await batched.json()).error.code, expectedCode);
+        }),
+      );
+    },
+  );
 
   await context.test("BL-049 serializes draft creation and preserves check-ins across replacement", async () => {
     const stage = await db.serviceArea.create({

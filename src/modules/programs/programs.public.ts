@@ -2,12 +2,11 @@ import { ApiError } from "../../common/api-error.ts";
 import type { Transaction } from "../../database/transaction.ts";
 import { completeProgram } from "./programs.schema.ts";
 export { bookingAllowedFor } from "./program-booking-policy.ts";
+import { lockAreas, requireAcousticArea } from "../tables/tables.public.ts";
 import {
   findConflicts,
   findProgram,
-  lockAreas,
   lockProgram,
-  requireArea,
 } from "./programs.repository.ts";
 
 /** Call after authorizing the actor. Hold these locks until the caller's transaction commits.
@@ -32,8 +31,8 @@ export async function assertProgramAvailability(
   input: { areaId: number; startsAt: Date; endsAt: Date },
   exceptId?: number,
 ) {
-  // Writers must already hold the area lock. Read-only previews may use a consistent read snapshot.
-  await requireArea(tx, input.areaId);
+  // Caller must already hold the scope area lock. This is not a stand-alone check/write protocol.
+  await requireAcousticArea(tx, input.areaId);
   if (
     (
       await findConflicts(
@@ -50,8 +49,8 @@ export async function assertProgramAvailability(
 }
 
 /** Validate the current venue area under a transaction's existing area lock. */
-export function requireProgramArea(tx:Transaction,id:number) {
-  return requireArea(tx,id);
+export function requireProgramArea(tx: Transaction, id: number) {
+  return requireAcousticArea(tx, id);
 }
 
 export function requireProgramExists(tx: Transaction, id: number) {
@@ -59,16 +58,30 @@ export function requireProgramExists(tx: Transaction, id: number) {
 }
 
 /** Writers recheck the selected draft after acquiring the current and candidate area locks. */
-export async function requireLatestDraftInterval(tx: Transaction, programId: number, versionId: number) {
+export async function requireLatestDraftInterval(
+  tx: Transaction,
+  programId: number,
+  versionId: number,
+) {
   const latest = await tx.scheduleVersion.findFirst({
     where: { programId },
     orderBy: [{ version: "desc" }, { id: "desc" }],
   });
   const snapshot = latest?.snapshot;
-  const candidate = snapshot && typeof snapshot === "object" && "program" in snapshot
-    ? completeProgram.safeParse(snapshot.program) : null;
-  if (latest?.id !== versionId || latest.status !== "DRAFT" || !candidate?.success)
-    throw new ApiError(409, "SCHEDULE_DRAFT_UNAVAILABLE", "Choose the latest draft with valid program details.");
+  const candidate =
+    snapshot && typeof snapshot === "object" && "program" in snapshot
+      ? completeProgram.safeParse(snapshot.program)
+      : null;
+  if (
+    latest?.id !== versionId ||
+    latest.status !== "DRAFT" ||
+    !candidate?.success
+  )
+    throw new ApiError(
+      409,
+      "SCHEDULE_DRAFT_UNAVAILABLE",
+      "Choose the latest draft with valid program details.",
+    );
   return {
     areaId: candidate.data.areaId,
     startsAt: new Date(candidate.data.startsAt),

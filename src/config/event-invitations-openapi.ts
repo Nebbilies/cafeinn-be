@@ -98,11 +98,16 @@ function operation(
     tags,
     summary,
     operationId: options.operationId,
-    description: [`Requires ${EVENTS_MANAGE_PERMISSION}.`, options.description].filter(Boolean).join(" "),
+    description: [`Requires ${EVENTS_MANAGE_PERMISSION}.`, options.description]
+      .filter(Boolean)
+      .join(" "),
     security: [{ staffCookie: [] }],
     parameters,
     ...(options.input && {
-      requestBody: { required: options.bodyRequired ?? true, content: content(options.input, "input") },
+      requestBody: {
+        required: options.bodyRequired ?? true,
+        content: content(options.input, "input"),
+      },
     }),
     responses,
   };
@@ -150,6 +155,8 @@ export const eventInvitationPaths = {
     post: operation("Withdraw an unanswered invitation", {
       operationId: "withdrawProgramInvitation",
       invitation: true,
+      description:
+        "An expired or answered invitation returns 409 INVITATION_NOT_PENDING. A repeated withdrawal returns the existing SUPERSEDED invitation.",
       input: withdrawInvitation,
       errors: [409],
     }),
@@ -158,7 +165,8 @@ export const eventInvitationPaths = {
     post: operation("Retry email delivery for the same invitation", {
       operationId: "retryProgramInvitationEmail",
       invitation: true,
-      description: "If the artist's email changed, withdraw the invitation only if it is still unanswered. Check that the withdrawal response has status SUPERSEDED before issuing a new invitation to the current address.",
+      description:
+        "A delivery already accepted by the SMTP relay returns 409 DELIVERY_ALREADY_SUCCEEDED, including after the artist responds. If the artist's email changed, withdraw the invitation only if it is still unanswered. Check that the withdrawal response has status SUPERSEDED before issuing a new invitation to the current address.",
       input: retryInvitationEmail,
       bodyRequired: false,
       errors: [409, 503],
@@ -170,7 +178,7 @@ export const eventInvitationPaths = {
       operationId: "previewArtistInvitationResponse",
       summary: "Preview an artist's selected response",
       description:
-        "Displays a confirmation form for a pending invitation or the first recorded decision. This operation is read-only.",
+        "Displays the invitation terms and a confirmation form for a pending invitation, or the first recorded decision. This operation is read-only.",
       parameters: [
         ...responseParams,
         {
@@ -207,7 +215,9 @@ export const eventInvitationPaths = {
           "The artist has a conflicting commitment or the program changed.",
         ),
         413: htmlResponse("The confirmation form is too large."),
-        415: htmlResponse("Submit the confirmation as a URL-encoded form."),
+        415: htmlResponse(
+          "Submit the confirmation as a URL-encoded form with a supported character encoding.",
+        ),
       },
     },
     head: {

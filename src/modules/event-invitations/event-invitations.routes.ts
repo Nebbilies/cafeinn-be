@@ -1,6 +1,6 @@
 import { Router, urlencoded } from "express";
+import { rateLimit } from "../../common/middleware/rate-limit.ts";
 import * as controller from "./event-invitations.controller.ts";
-import { rateLimit } from "../auth/auth-cookie.ts";
 import { INVITATION_RESPONSE_LIMIT } from "./constants/event-invitations.constants.ts";
 
 export const invitationStaffRoutes = Router({ mergeParams: true });

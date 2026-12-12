@@ -72,11 +72,11 @@ export async function previewResponse(req: Request, res: Response) {
   const id = invitationId.parse(req.params.invitationId);
   const action = choice.parse(req.params.choice);
   const token = responseBearer.parse(req.query.token);
-  const recorded = await service.previewResponse(id, action, token);
+  const preview = await service.previewResponse(id, action, token);
   const html =
-    recorded === null
-      ? confirmationHtml(id, action, token)
-      : responseHtml(recorded);
+    preview.kind === "confirmation"
+      ? confirmationHtml(id, action, token, preview.context)
+      : responseHtml(preview.message);
   res.status(200).type("html").send(html);
 }
 
@@ -118,15 +118,19 @@ export function publicError(
   } else if (error instanceof ZodError) {
     status = 400;
     message = "The invitation link is incomplete or malformed.";
-  } else if (
-    typeof error === "object" &&
-    error !== null &&
-    "type" in error &&
-    (error.type === "entity.too.large" || error.type === "parameters.too.many")
-  ) {
-    status = 413;
-    message =
-      "The invitation response form is too large. Reopen the invitation link and try again.";
+  } else if (typeof error === "object" && error !== null && "type" in error) {
+    if (error.type === "charset.unsupported") {
+      status = 415;
+      message =
+        "The invitation response form uses an unsupported character encoding. Reopen the invitation link and try again.";
+    } else if (
+      error.type === "entity.too.large" ||
+      error.type === "parameters.too.many"
+    ) {
+      status = 413;
+      message =
+        "The invitation response form is too large. Reopen the invitation link and try again.";
+    }
   }
   res.status(status).type("html").send(responseHtml(message));
 }

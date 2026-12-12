@@ -4,6 +4,7 @@ import { createApp } from "../src/app.ts";
 import { programSnapshot, type DraftSlot } from "../src/modules/event-schedules/event-schedules.schema.ts";
 import { scheduleChecks } from "../src/modules/event-schedules/utils/schedule-checklist.ts";
 import { bookingAllowedFor } from "../src/modules/programs/programs.public.ts";
+import { expectForeignOriginRejected, expectStaffSessionRequired, openApiParameters } from "./support/http-contract.ts";
 import { serve } from "./support/http-fixture.ts";
 
 const start = "2027-12-20T19:00:00+07:00";
@@ -75,23 +76,17 @@ test("publication disruption gates reservations while cancelled and recurring pr
 
 test("schedule routes enforce session, origin and input boundaries and publish their contracts", async (context) => {
   const base = await serve(createApp(), context);
-  const staffPath = base + "/api/v1/programs/1/schedule-versions";
-  const anonymous = await fetch(staffPath);
-  assert.equal(anonymous.status, 401);
-  assert.deepEqual(await anonymous.json(), {
-    error: { code: "SESSION_REQUIRED", message: "Sign in with an active staff account to continue." },
-  });
-  const foreign = await fetch(staffPath, { method: "POST", headers: { origin: "https://example.test" } });
-  assert.equal(foreign.status, 403);
-  assert.equal((await foreign.json()).error.code, "ORIGIN_REJECTED");
-  const invalid = await fetch(staffPath + "/0/checklist", {
+  const staffPath = "/api/v1/programs/1/schedule-versions";
+  await expectStaffSessionRequired(base, [["GET", staffPath]], "Sign in with an active staff account to continue.");
+  await expectForeignOriginRejected(base, [["POST", staffPath]]);
+  const invalid = await fetch(base + staffPath + "/0/checklist", {
     headers: { cookie: "cafeinn_session=" + "a".repeat(64) },
   });
   assert.equal(invalid.status, 400);
   assert.deepEqual(await invalid.json(), { error: { code: "INVALID_INPUT", message: "Check the schedule request fields and try again." } });
   const invalidPublic = await fetch(base + "/api/v1/public/programs/0/schedule");
   assert.equal(invalidPublic.status, 400);
-  const malformed = await fetch(staffPath, {
+  const malformed = await fetch(base + staffPath, {
     method: "POST", headers: { "content-type": "application/json" }, body: "{",
   });
   assert.equal(malformed.status, 400);
@@ -99,7 +94,7 @@ test("schedule routes enforce session, origin and input boundaries and publish t
 
   const api = await (await fetch(base + "/api-docs.json")).json();
   const route = "/api/v1/programs/{programId}/schedule-versions";
-  assert.deepEqual(api.paths[route].get.parameters.map((param: { name: string }) => param.name), ["programId", "page", "pageSize"]);
+  assert.deepEqual(Object.keys(openApiParameters(api.paths[route].get)), ["programId", "page", "pageSize"]);
   assert.ok(api.paths[route + "/{versionId}/draft"].put.requestBody.content["application/json"]);
   assert.ok(api.paths[route + "/{versionId}/checklist"].get.responses["200"]);
   assert.deepEqual(api.paths["/api/v1/public/programs/{programId}/schedule"].get.security, []);

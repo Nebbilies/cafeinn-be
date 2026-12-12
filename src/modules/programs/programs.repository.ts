@@ -55,20 +55,6 @@ export function programDto(row: StoredProgram) {
   };
 }
 
-export async function lockAreas(tx: Transaction, ids: number[]) {
-  for (const id of [...new Set(ids)].sort((a, b) => a - b)) {
-    await tx.$queryRaw`SELECT id FROM service_areas WHERE id = ${id} FOR UPDATE`;
-  }
-}
-
-export async function requireArea(tx: Transaction, id: number) {
-  const area = await tx.serviceArea.findUnique({ where: { id } });
-  if (!area) throw new ApiError(404, "AREA_NOT_FOUND");
-  if (area.deletedAt || area.status !== "ACTIVE" || area.kind !== "ACOUSTIC") {
-    throw new ApiError(422, "AREA_UNAVAILABLE");
-  }
-}
-
 export async function lockProgram(tx: Transaction, id: number) {
   await tx.$queryRaw`SELECT id FROM programs WHERE id = ${id} FOR UPDATE`;
   return findProgram(tx, id);

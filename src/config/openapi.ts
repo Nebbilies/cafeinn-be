@@ -1,14 +1,15 @@
-import { staffPaths } from './staff-openapi.ts';
-import { artistPaths } from './artists-openapi.ts';
-import { programPaths } from './programs-openapi.ts';
+import { staffPaths } from "./staff-openapi.ts";
+import { artistPaths } from "./artists-openapi.ts";
+import { programPaths } from "./programs-openapi.ts";
 import { expensePaths } from "./expenses-openapi.ts";
 import { profitReportPaths } from "./profit-reports-openapi.ts";
-import { auditLogPaths } from './audit-logs-openapi.ts';
-import { collectionRefundPaths } from './collection-refunds-openapi.ts';
-import { operationalMetricPaths } from './operational-metrics-openapi.ts';
-import { menuPaths } from './menu-openapi.ts';
-import { eventInvitationPaths } from './event-invitations-openapi.ts';
+import { auditLogPaths } from "./audit-logs-openapi.ts";
+import { collectionRefundPaths } from "./collection-refunds-openapi.ts";
+import { operationalMetricPaths } from "./operational-metrics-openapi.ts";
+import { menuPaths } from "./menu-openapi.ts";
+import { eventInvitationPaths } from "./event-invitations-openapi.ts";
 import { eventSchedulePaths } from "./event-schedules-openapi.ts";
+import { tablePaths } from "./tables-openapi.ts";
 
 export const openApiDocument = {
   openapi: "3.0.3",
@@ -39,6 +40,7 @@ export const openApiDocument = {
       name: "Menu",
       description: "Staff menu categories, prices, and availability.",
     },
+    { name: "Tables", description: "Service areas and dining tables." },
   ],
   components: {
     securitySchemes: {
@@ -57,7 +59,8 @@ export const openApiDocument = {
     ...menuPaths,
     ...eventInvitationPaths,
     ...eventSchedulePaths,
-    '/api/v1/health': {
+    ...tablePaths,
+    "/api/v1/health": {
       get: {
         tags: ["Health"],
         operationId: "getHealth",
