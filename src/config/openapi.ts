@@ -1,35 +1,52 @@
-import { staffPaths } from './staff-openapi.ts';
-import { artistPaths } from './artists-openapi.ts';
-import { programPaths } from './programs-openapi.ts';
-import { expensePaths } from './expenses-openapi.ts';
-import { profitReportPaths } from './profit-reports-openapi.ts';
-import { auditLogPaths } from './audit-logs-openapi.ts';
-import { collectionRefundPaths } from './collection-refunds-openapi.ts';
-import { operationalMetricPaths } from './operational-metrics-openapi.ts';
-import { menuPaths } from './menu-openapi.ts';
-import { eventInvitationPaths } from './event-invitations-openapi.ts';
-import { tablePaths } from './tables-openapi.ts';
+import { staffPaths } from "./staff-openapi.ts";
+import { artistPaths } from "./artists-openapi.ts";
+import { programPaths } from "./programs-openapi.ts";
+import { expensePaths } from "./expenses-openapi.ts";
+import { profitReportPaths } from "./profit-reports-openapi.ts";
+import { auditLogPaths } from "./audit-logs-openapi.ts";
+import { collectionRefundPaths } from "./collection-refunds-openapi.ts";
+import { operationalMetricPaths } from "./operational-metrics-openapi.ts";
+import { menuPaths } from "./menu-openapi.ts";
+import { eventInvitationPaths } from "./event-invitations-openapi.ts";
+import { eventSchedulePaths } from "./event-schedules-openapi.ts";
+import { tablePaths } from "./tables-openapi.ts";
 
 export const openApiDocument = {
-  openapi: '3.0.3',
+  openapi: "3.0.3",
   info: {
-    title: 'CafeInn API',
-    version: '0.1.0',
-    description: 'HTTP API for CafeInn.',
+    title: "CafeInn API",
+    version: "0.1.0",
+    description: "HTTP API for CafeInn.",
   },
-  servers: [{ url: '/' }],
+  servers: [{ url: "/" }],
   tags: [
-    { name: 'Health', description: 'Service liveness.' },
-    { name: 'Artists', description: 'Event artist contacts.' },
-    { name: 'Expenses', description: 'Period expense records for BM28.' },
-    { name: 'Profit reports', description: 'Period snapshots, review and export for BM28.' },
-    { name: 'Audit logs', description: 'Operational audit history.' },
-    { name: 'Collection and refund reports', description: 'BM27 cash movements and reconciliation.' },
-    { name: 'Operational metrics', description: 'Recorded operational activity and evidence status.' },
-    { name: 'Menu', description: 'Staff menu categories, prices, and availability.' },
-    { name: 'Tables', description: 'Service areas and dining tables.' },
+    { name: "Health", description: "Service liveness." },
+    { name: "Artists", description: "Event artist contacts." },
+    { name: "Expenses", description: "Period expense records for BM28." },
+    {
+      name: "Profit reports",
+      description: "Period snapshots, review and export for BM28.",
+    },
+    { name: "Audit logs", description: "Operational audit history." },
+    {
+      name: "Collection and refund reports",
+      description: "BM27 cash movements and reconciliation.",
+    },
+    {
+      name: "Operational metrics",
+      description: "Recorded operational activity and evidence status.",
+    },
+    {
+      name: "Menu",
+      description: "Staff menu categories, prices, and availability.",
+    },
+    { name: "Tables", description: "Service areas and dining tables." },
   ],
-  components: {securitySchemes:{staffCookie:{type:'apiKey',in:'cookie',name:'cafeinn_session'}}},
+  components: {
+    securitySchemes: {
+      staffCookie: { type: "apiKey", in: "cookie", name: "cafeinn_session" },
+    },
+  },
   paths: {
     ...staffPaths,
     ...artistPaths,
@@ -41,27 +58,28 @@ export const openApiDocument = {
     ...operationalMetricPaths,
     ...menuPaths,
     ...eventInvitationPaths,
+    ...eventSchedulePaths,
     ...tablePaths,
-    '/api/v1/health': {
+    "/api/v1/health": {
       get: {
-        tags: ['Health'],
-        operationId: 'getHealth',
-        summary: 'Check service liveness',
-        description: 'Returns service status without accessing the database.',
+        tags: ["Health"],
+        operationId: "getHealth",
+        summary: "Check service liveness",
+        description: "Returns service status without accessing the database.",
         responses: {
-          '200': {
-            description: 'The service is running.',
+          "200": {
+            description: "The service is running.",
             content: {
-              'application/json': {
+              "application/json": {
                 schema: {
-                  type: 'object',
-                  required: ['status', 'service'],
+                  type: "object",
+                  required: ["status", "service"],
                   properties: {
-                    status: { type: 'string', enum: ['ok'] },
-                    service: { type: 'string', enum: ['cafeinn-be'] },
+                    status: { type: "string", enum: ["ok"] },
+                    service: { type: "string", enum: ["cafeinn-be"] },
                   },
                 },
-                example: { status: 'ok', service: 'cafeinn-be' },
+                example: { status: "ok", service: "cafeinn-be" },
               },
             },
           },

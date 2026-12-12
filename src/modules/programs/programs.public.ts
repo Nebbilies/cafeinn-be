@@ -1,5 +1,7 @@
 import { ApiError } from "../../common/api-error.ts";
 import type { Transaction } from "../../database/transaction.ts";
+import { completeProgram } from "./programs.schema.ts";
+export { bookingAllowedFor } from "./program-booking-policy.ts";
 import { lockAreas, requireAcousticArea } from "../tables/tables.public.ts";
 import {
   findConflicts,
@@ -44,4 +46,45 @@ export async function assertProgramAvailability(
   ) {
     throw new ApiError(409, "PROGRAM_TIME_CONFLICT");
   }
+}
+
+/** Validate the current venue area under a transaction's existing area lock. */
+export function requireProgramArea(tx: Transaction, id: number) {
+  return requireAcousticArea(tx, id);
+}
+
+export function requireProgramExists(tx: Transaction, id: number) {
+  return findProgram(tx, id);
+}
+
+/** Writers recheck the selected draft after acquiring the current and candidate area locks. */
+export async function requireLatestDraftInterval(
+  tx: Transaction,
+  programId: number,
+  versionId: number,
+) {
+  const latest = await tx.scheduleVersion.findFirst({
+    where: { programId },
+    orderBy: [{ version: "desc" }, { id: "desc" }],
+  });
+  const snapshot = latest?.snapshot;
+  const candidate =
+    snapshot && typeof snapshot === "object" && "program" in snapshot
+      ? completeProgram.safeParse(snapshot.program)
+      : null;
+  if (
+    latest?.id !== versionId ||
+    latest.status !== "DRAFT" ||
+    !candidate?.success
+  )
+    throw new ApiError(
+      409,
+      "SCHEDULE_DRAFT_UNAVAILABLE",
+      "Choose the latest draft with valid program details.",
+    );
+  return {
+    areaId: candidate.data.areaId,
+    startsAt: new Date(candidate.data.startsAt),
+    endsAt: new Date(candidate.data.endsAt),
+  };
 }

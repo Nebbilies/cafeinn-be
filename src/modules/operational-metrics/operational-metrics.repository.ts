@@ -28,10 +28,18 @@ export async function findPreparationStats(tx: Transaction, { start, end }: Metr
 export function findMetricPrograms(tx: Transaction, { start, end }: MetricPeriod, movementEventIds: number[]) {
   return tx.program.findMany({
     where: {
-      kind: 'SPECIAL', status: 'PUBLISHED', specialEvent: { isNot: null },
-      OR: [{ startsAt: { gte: start, lt: end } }, { id: { in: movementEventIds } }],
+      kind: 'SPECIAL', specialEvent: { isNot: null },
+      AND: [
+        { OR: [{ startsAt: { gte: start, lt: end } }, { id: { in: movementEventIds } }] },
+        { OR: [
+          { status: 'PUBLISHED' },
+          { status: 'CANCELLED', specialEvent: { is: {
+            eventAttendances: { some: { eventCheckIns: { some: { createdAt: { lt: end } } } } },
+          } } },
+        ] },
+      ],
     },
-    select: { id: true, name: true, startsAt: true, endsAt: true },
+    select: { id: true, name: true, startsAt: true, endsAt: true, status: true },
     orderBy: [{ startsAt: 'asc' }, { id: 'asc' }],
     take: MAX_METRIC_ROWS + 1,
   });

@@ -36,7 +36,8 @@ const vietnamTimeWithMilliseconds = new Intl.DateTimeFormat("vi-VN", {
 
 function formatVietnamTime(isoTime: string) {
   const time = new Date(isoTime);
-  if (time.getUTCMilliseconds()) return vietnamTimeWithMilliseconds.format(time);
+  if (time.getUTCMilliseconds())
+    return vietnamTimeWithMilliseconds.format(time);
   if (time.getUTCSeconds()) return vietnamTimeWithSeconds.format(time);
   return vietnamTime.format(time);
 }
@@ -108,10 +109,13 @@ export function confirmationHtml(
 ) {
   const label =
     choice === "accept" ? "Accept invitation" : "Decline invitation";
-  return invitationPage(`<p>Confirm your selected response.</p>
+  return invitationPage(
+    `<p>Confirm your selected response.</p>
 <dl>${detailsHtml(invitationDetails(input))}</dl>
 <form method="post" action="/invitation-response/${id}/${choice}">
 <input type="hidden" name="token" value="${escapeHtml(token)}">
 <button type="submit">${label}</button>
-</form>`, invitationTitle(input.program));
+</form>`,
+    invitationTitle(input.program),
+  );
 }

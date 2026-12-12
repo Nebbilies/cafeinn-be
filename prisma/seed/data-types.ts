@@ -17,13 +17,13 @@ export interface DemoData {
   studyRoom: StudyRoom[];
   roomBooking: RoomBooking[];
   eventBooking: EventBooking[];
-  program: Program[];
+  program: Omit<Program, "scheduleDisruptedAt">[];
   specialEvent: SpecialEvent[];
   recurringBatch: RecurringBatch[];
-  scheduleVersion: ScheduleVersion[];
-  scheduleSlot: ScheduleSlot[];
+  scheduleVersion: Omit<ScheduleVersion, "snapshot">[];
+  scheduleSlot: Omit<ScheduleSlot, "content">[];
   artist: Artist[];
-  artistInvitation: ArtistInvitation[];
+  artistInvitation: Omit<ArtistInvitation, "commitmentReleasedAt">[];
   artistAssignment: ArtistAssignment[];
   eventAttendance: EventAttendance[];
   eventCheckIn: EventCheckIn[];

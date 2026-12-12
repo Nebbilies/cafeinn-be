@@ -5,6 +5,7 @@ export type StaffRequestCase = readonly [method: string, path: string, body?: un
 export async function expectStaffSessionRequired(
   base: string,
   cases: readonly StaffRequestCase[],
+  expectedMessage?: string,
 ) {
   await Promise.all(
     cases.map(async ([method, path, body]) => {
@@ -15,7 +16,9 @@ export async function expectStaffSessionRequired(
         body: body ? JSON.stringify(body) : undefined,
       });
       assert.equal(response.status, 401, label);
-      assert.equal((await response.json()).error.code, 'SESSION_REQUIRED', label);
+      const { error } = await response.json();
+      assert.equal(error.code, 'SESSION_REQUIRED', label);
+      if (expectedMessage !== undefined) assert.equal(error.message, expectedMessage, label);
       assert.equal(response.headers.get('cache-control'), 'private, no-store', label);
     }),
   );
