@@ -9,6 +9,7 @@ import { operationalMetricPaths } from './operational-metrics-openapi.ts';
 import { menuPaths } from './menu-openapi.ts';
 import { eventInvitationPaths } from './event-invitations-openapi.ts';
 import { tablePaths } from './tables-openapi.ts';
+import { roomPaths } from './rooms-openapi.ts';
 
 export const openApiDocument = {
   openapi: '3.0.3',
@@ -28,6 +29,7 @@ export const openApiDocument = {
     { name: 'Operational metrics', description: 'Recorded operational activity and evidence status.' },
     { name: 'Menu', description: 'Staff menu categories, prices, and availability.' },
     { name: 'Tables', description: 'Service areas and dining tables.' },
+    { name: 'Rooms', description: 'Study-room directory, pricing policy, and maintenance.' },
   ],
   components: {securitySchemes:{staffCookie:{type:'apiKey',in:'cookie',name:'cafeinn_session'}}},
   paths: {
@@ -42,6 +44,7 @@ export const openApiDocument = {
     ...menuPaths,
     ...eventInvitationPaths,
     ...tablePaths,
+    ...roomPaths,
     '/api/v1/health': {
       get: {
         tags: ['Health'],

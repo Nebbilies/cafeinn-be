@@ -1,0 +1,1442 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { once } from 'node:events';
+import { type AddressInfo, createServer } from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
+import { createApp } from '../src/app.ts';
+import { ApiError } from '../src/common/api-error.ts';
+import { disconnectDatabase, getPrisma } from '../src/database/prisma.ts';
+import { type Transaction, transaction } from '../src/database/transaction.ts';
+import { hashPassword } from '../src/modules/auth/auth-password.ts';
+import {
+  cancelHeldBookingForMaintenance,
+  listUnexpiredHeldBookings,
+  lockBookings,
+  transferHeldBookingForMaintenance,
+} from '../src/modules/bookings/bookings.public.ts';
+import {
+  assertRoomCapacity,
+  assertRoomServiceable,
+  lockRoomContext,
+  lockRooms,
+  readEffectiveRoomPricing,
+} from '../src/modules/rooms/rooms.public.ts';
+import { serve } from './support/http-fixture.ts';
+import { roomsTestDatabaseUrl } from './support/rooms-test-database.ts';
+
+// Explicit runner only; never executed by the ordinary offline *.test.ts suite.
+const target = roomsTestDatabaseUrl(process.env.ROOMS_TEST_DATABASE_URL);
+process.env.DATABASE_URL = target;
+
+async function requestJson(
+  base: string,
+  method: string,
+  path: string,
+  cookie?: string,
+  body?: unknown,
+) {
+  const headers: Record<string, string> = {};
+  if (cookie) headers.cookie = cookie;
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  const response = await fetch(`${base}${path}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await response.text();
+  return {
+    status: response.status,
+    body: text ? JSON.parse(text) : null,
+    headers: response.headers,
+  };
+}
+
+async function login(base: string, identifier: string, password: string) {
+  const res = await requestJson(base, 'POST', '/api/v1/auth/login', undefined, {
+    identifier,
+    password,
+  });
+  assert.equal(res.status, 200);
+  const setCookie = res.headers.get('set-cookie');
+  assert.ok(setCookie);
+  const cookie = setCookie.split(';')[0] ?? '';
+  return { cookie, token: cookie.replace(/^cafeinn_session=/, '') };
+}
+
+/**
+ * True when the raw call is the `FOR UPDATE` row lock on `table` for the given row ID.
+ * A `Prisma.join` interpolation arrives as one value wrapping the joined ID list.
+ */
+function isRowLockOn(
+  strings: TemplateStringsArray,
+  values: unknown[],
+  table: string,
+  id: number,
+) {
+  const rendered = strings.join('?');
+  if (!/\bFOR\s+UPDATE\b/i.test(rendered) || !rendered.includes(table)) {
+    return false;
+  }
+  const bound = values[0] as { values?: unknown[] } | undefined;
+  const ids = Array.isArray(bound?.values) ? bound.values : [values[0]];
+  return ids.includes(id);
+}
+
+/**
+ * Arms `arm` on every transaction Prisma opens while `run` is in flight, so the in-process
+ * HTTP workers pass through the probe. The original client method is restored in `finally`.
+ */
+async function withArmedTransactions<T>(
+  arm: (tx: Transaction) => Transaction,
+  run: () => Promise<T>,
+): Promise<T> {
+  const db = getPrisma();
+  type TxWork = (tx: Transaction) => Promise<unknown>;
+  const original = db.$transaction as (
+    work: TxWork,
+    options?: unknown,
+  ) => Promise<unknown>;
+  const armed = (work: TxWork, options?: unknown) =>
+    original.call(db, (tx: Transaction) => work(arm(tx)), options);
+  db.$transaction = armed as unknown as typeof db.$transaction;
+  try {
+    return await run();
+  } finally {
+    db.$transaction = original as unknown as typeof db.$transaction;
+  }
+}
+
+/** Waits for a coordination signal, failing fast when the worker settles first or never signals. */
+async function waitForLockPoint(
+  signal: Promise<void>,
+  worker: Promise<unknown>,
+  label: string,
+) {
+  const outcome = await Promise.race([
+    signal.then(() => 'reached' as const),
+    worker.then(() => {
+      throw new Error(`${label} settled before reaching its lock query`);
+    }),
+    delay(5_000, 'timeout' as const, { ref: false }),
+  ]);
+  if (outcome === 'timeout') {
+    throw new Error(`${label} did not reach its lock query within 5000 ms`);
+  }
+}
+
+/**
+ * Runs `run` while an ephemeral loopback TCP endpoint drops every accepted connection,
+ * so post-commit maintenance notifications fail without a real SMTP server.
+ */
+async function withDroppingSmtp<T>(
+  run: () => Promise<T>,
+): Promise<{ result: T; connections: number }> {
+  let connections = 0;
+  const server = createServer((socket) => {
+    connections += 1;
+    socket.destroy();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const previousHost = process.env.SMTP_HOST;
+  const previousPort = process.env.SMTP_PORT;
+  process.env.SMTP_HOST = '127.0.0.1';
+  process.env.SMTP_PORT = String((server.address() as AddressInfo).port);
+  try {
+    const result = await run();
+    return { result, connections };
+  } finally {
+    if (previousHost === undefined) delete process.env.SMTP_HOST;
+    else process.env.SMTP_HOST = previousHost;
+    if (previousPort === undefined) delete process.env.SMTP_PORT;
+    else process.env.SMTP_PORT = previousPort;
+    await new Promise<void>((resolve, reject) => {
+      server.close((error) => (error ? reject(error) : resolve()));
+    });
+  }
+}
+
+test('study-room directory, pricing seam, booking maintenance seam, and maintenance lifecycle on isolated MySQL', async (context) => {
+  const db = getPrisma();
+  context.after(disconnectDatabase);
+
+  assert.equal(
+    await db.employee.count(),
+    0,
+    'Integration target must be freshly migrated and empty',
+  );
+  assert.equal(await db.studyRoom.count(), 0);
+
+  const roomsManage = await db.permission.create({
+    data: { code: 'rooms.manage' },
+  });
+  const adminRole = await db.role.create({
+    data: {
+      name: 'ADMIN',
+      rolePermissions: { create: { permissionId: roomsManage.id } },
+    },
+  });
+  const staffRole = await db.role.create({ data: { name: 'SALES_STAFF' } });
+  const password = 'test-Rooms-123';
+  const passwordHash = await hashPassword(password);
+
+  const admin = await db.employee.create({
+    data: {
+      username: 'rooms-admin',
+      fullName: 'Rooms Admin',
+      email: 'rooms-admin@example.test',
+      passwordHash,
+      status: 'ACTIVE',
+      employeeRoles: { create: { roleId: adminRole.id } },
+    },
+  });
+  await db.employee.create({
+    data: {
+      username: 'rooms-staff',
+      fullName: 'Rooms Staff',
+      email: 'rooms-staff@example.test',
+      passwordHash,
+      status: 'ACTIVE',
+      employeeRoles: { create: { roleId: staffRole.id } },
+    },
+  });
+  // Second manager session: authorization locks the caller's own employee row, so one shared
+  // session would block the second worker before it reaches the study_rooms row lock.
+  const secondManager = await db.employee.create({
+    data: {
+      username: 'rooms-admin-two',
+      fullName: 'Rooms Admin Two',
+      email: 'rooms-admin-two@example.test',
+      passwordHash,
+      status: 'ACTIVE',
+      employeeRoles: { create: { roleId: adminRole.id } },
+    },
+  });
+
+  const base = await serve(createApp(), context);
+  const adminSession = await login(base, 'rooms-admin', password);
+  const staffSession = await login(base, 'rooms-staff', password);
+  const secondManagerSession = await login(base, 'rooms-admin-two', password);
+
+  // --- 1. Directory create, duplicate race, search, list, detail, permissions ---
+  const staffCreate = await requestJson(
+    base,
+    'POST',
+    '/api/v1/rooms',
+    staffSession.cookie,
+    {
+      code: 'r101',
+      name: 'Quiet Pod',
+      capacity: 4,
+      hourlyRate: 60_000,
+      minimumDurationMinutes: 60,
+    },
+  );
+  assert.equal(staffCreate.status, 403);
+
+  // Barrier after both code-availability pre-checks return null so both workers proceed
+  // into INSERT concurrently and exercise the P2002 -> 409 ROOM_CODE_EXISTS mapping.
+  let signalFirstChecked!: () => void;
+  const firstChecked = new Promise<void>((resolve) => {
+    signalFirstChecked = resolve;
+  });
+  let signalSecondChecked!: () => void;
+  const secondChecked = new Promise<void>((resolve) => {
+    signalSecondChecked = resolve;
+  });
+  let releaseCodeCheckGate!: () => void;
+  const codeCheckGate = new Promise<void>((resolve) => {
+    releaseCodeCheckGate = resolve;
+  });
+  let codeChecks = 0;
+
+  function armDuplicateCodeBarrier(tx: Transaction) {
+    const studyRoomProxy = new Proxy(tx.studyRoom, {
+      get(target, prop, receiver) {
+        if (prop !== 'findUnique') return Reflect.get(target, prop, receiver);
+        return async (args: { where?: { code?: string } }) => {
+          const row = await (
+            target.findUnique as (input: unknown) => Promise<unknown>
+          )(args);
+          if (args?.where?.code === 'R101') {
+            codeChecks += 1;
+            if (codeChecks === 1) signalFirstChecked();
+            else if (codeChecks === 2) signalSecondChecked();
+            await codeCheckGate;
+          }
+          return row;
+        };
+      },
+    });
+    return new Proxy(tx, {
+      get(target, prop, receiver) {
+        if (prop === 'studyRoom') return studyRoomProxy;
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+  }
+
+  let race1Promise: ReturnType<typeof requestJson> | undefined;
+  let race2Promise: ReturnType<typeof requestJson> | undefined;
+  let race1!: Awaited<ReturnType<typeof requestJson>>;
+  let race2!: Awaited<ReturnType<typeof requestJson>>;
+  try {
+    await withArmedTransactions(armDuplicateCodeBarrier, async () => {
+      race1Promise = requestJson(base, 'POST', '/api/v1/rooms', adminSession.cookie, {
+        code: ' r101 ',
+        name: 'Alpha Study',
+        capacity: 4,
+        hourlyRate: 60_000,
+        minimumDurationMinutes: 60,
+      });
+      race2Promise = requestJson(
+        base,
+        'POST',
+        '/api/v1/rooms',
+        secondManagerSession.cookie,
+        {
+          code: 'R101',
+          name: 'Alpha Race',
+          capacity: 4,
+          hourlyRate: 60_000,
+          minimumDurationMinutes: 60,
+        },
+      );
+      await waitForLockPoint(firstChecked, race1Promise, 'first create-room pre-check');
+      await waitForLockPoint(secondChecked, race2Promise, 'second create-room pre-check');
+    });
+    if (!race1Promise || !race2Promise) {
+      throw new Error('duplicate-code workers were not started');
+    }
+    releaseCodeCheckGate();
+    [race1, race2] = await Promise.all([race1Promise, race2Promise]);
+  } finally {
+    releaseCodeCheckGate();
+    await Promise.allSettled([race1Promise, race2Promise]);
+  }
+  assert.equal(codeChecks, 2);
+  const raceStatuses = [race1.status, race2.status].sort((a, b) => a - b);
+  assert.deepEqual(raceStatuses, [201, 409]);
+  const roomA = race1.status === 201 ? race1.body : race2.body;
+  const roomACreatorId = race1.status === 201 ? admin.id : secondManager.id;
+  const raceConflict = race1.status === 409 ? race1.body : race2.body;
+  assert.equal(roomA.code, 'R101');
+  assert.equal(roomA.status, 'ACTIVE');
+  assert.equal('deletedAt' in roomA, false);
+  assert.equal(raceConflict.error.code, 'ROOM_CODE_EXISTS');
+
+  const createB = await requestJson(
+    base,
+    'POST',
+    '/api/v1/rooms',
+    adminSession.cookie,
+    {
+      code: 'R102',
+      name: 'Beta Large',
+      capacity: 8,
+      hourlyRate: 120_000,
+      minimumDurationMinutes: 30,
+    },
+  );
+  assert.equal(createB.status, 201);
+  const roomB = createB.body;
+
+  const createC = await requestJson(
+    base,
+    'POST',
+    '/api/v1/rooms',
+    adminSession.cookie,
+    {
+      code: 'R103',
+      name: 'Gamma Maint',
+      capacity: 6,
+      hourlyRate: 90_000,
+      minimumDurationMinutes: 30,
+      status: 'MAINTENANCE',
+    },
+  );
+  assert.equal(createC.status, 201);
+  const roomC = createC.body;
+
+  const createSmall = await requestJson(
+    base,
+    'POST',
+    '/api/v1/rooms',
+    adminSession.cookie,
+    {
+      code: 'R104',
+      name: 'Small Booth',
+      capacity: 2,
+      hourlyRate: 40_000,
+      minimumDurationMinutes: 30,
+    },
+  );
+  assert.equal(createSmall.status, 201);
+  const roomSmall = createSmall.body;
+
+  // Search by code and name, filter by status, sort with tie-breaker, page past end
+  const searchByName = await requestJson(
+    base,
+    'GET',
+    '/api/v1/rooms?search=Beta',
+    staffSession.cookie,
+  );
+  assert.equal(searchByName.status, 200);
+  assert.deepEqual(
+    searchByName.body.items.map((item: { code: string }) => item.code),
+    ['R102'],
+  );
+
+  const listActive = await requestJson(
+    base,
+    'GET',
+    '/api/v1/rooms?status=ACTIVE&sort=hourlyRate.desc',
+    staffSession.cookie,
+  );
+  assert.equal(listActive.status, 200);
+  assert.deepEqual(
+    listActive.body.items.map((item: { code: string }) => item.code),
+    ['R102', 'R101', 'R104'],
+  );
+
+  const pastPage = await requestJson(
+    base,
+    'GET',
+    '/api/v1/rooms?page=5&pageSize=10',
+    staffSession.cookie,
+  );
+  assert.equal(pastPage.status, 200);
+  assert.deepEqual(pastPage.body.items, []);
+  assert.equal(pastPage.body.pagination.totalItems, 4);
+
+  const detailRes = await requestJson(
+    base,
+    'GET',
+    `/api/v1/rooms/${roomA.id}`,
+    staffSession.cookie,
+  );
+  assert.equal(detailRes.status, 200);
+  assert.equal(detailRes.body.code, 'R101');
+
+  // --- 2. Rooms public seam & effective pricing policy + snapshot isolation ---
+  const shift = await db.cashierShift.create({
+    data: { employeeId: admin.id, openedAt: new Date(), openingCashAdjustment: 0 },
+  });
+
+  await transaction(async (tx) => {
+    await lockRooms(tx, [roomB.id, roomA.id, roomB.id]);
+    const ctxA = await lockRoomContext(tx, roomA.id);
+    assertRoomServiceable(ctxA);
+    assertRoomCapacity(ctxA, 4);
+    assert.throws(
+      () => assertRoomCapacity(ctxA, 5),
+      (err) => err instanceof ApiError && err.code === 'ROOM_CAPACITY_EXCEEDED',
+    );
+
+    const ctxC = await lockRoomContext(tx, roomC.id);
+    assert.throws(
+      () => assertRoomServiceable(ctxC),
+      (err) => err instanceof ApiError && err.code === 'ROOM_UNAVAILABLE',
+    );
+
+    await assert.rejects(
+      () => lockRoomContext(tx, 999_999),
+      (err) => err instanceof ApiError && err.code === 'ROOM_NOT_FOUND',
+    );
+    await assert.rejects(
+      () => readEffectiveRoomPricing(tx, 999_999),
+      (err) => err instanceof ApiError && err.code === 'ROOM_NOT_FOUND',
+    );
+
+    const defaultPricing = await readEffectiveRoomPricing(tx, roomA.id);
+    assert.deepEqual(defaultPricing, {
+      hourlyRate: 60_000,
+      minimumDurationMinutes: 60,
+      roundingMinutes: 15,
+    });
+  });
+
+  await db.systemSetting.create({
+    data: { key: 'rooms.rounding_minutes', value: '30' },
+  });
+  await transaction(async (tx) => {
+    assert.equal(
+      (await readEffectiveRoomPricing(tx, roomA.id)).roundingMinutes,
+      30,
+    );
+  });
+
+  await db.systemSetting.create({
+    data: { key: `rooms.${roomA.id}.rounding_minutes`, value: '10' },
+  });
+  const snapPricing = await transaction((tx) =>
+    readEffectiveRoomPricing(tx, roomA.id),
+  );
+  assert.equal(snapPricing.roundingMinutes, 10);
+
+  // Copy snapshot into a historical rental, then reprice roomA; rental snapshot stays unchanged
+  const paidOrder = await db.order.create({
+    data: {
+      createdInShiftId: shift.id,
+      serviceType: 'TAKEAWAY',
+      status: 'PAID',
+      totalAmount: 60_000,
+    },
+  });
+  const histRental = await db.roomRental.create({
+    data: {
+      roomId: roomA.id,
+      roomChargeOrderId: paidOrder.id,
+      contactName: 'Historic Guest',
+      phone: '0900000001',
+      guestCount: 2,
+      checkedInAt: new Date('2026-12-01T08:00:00.000Z'),
+      checkedOutAt: new Date('2026-12-01T09:00:00.000Z'),
+      expectedCheckoutAt: new Date('2026-12-01T09:00:00.000Z'),
+      hourlyRate: snapPricing.hourlyRate,
+      minimumDurationMinutes: snapPricing.minimumDurationMinutes,
+      roundingMinutes: snapPricing.roundingMinutes,
+      amount: 60_000,
+    },
+  });
+
+  const patchA = await requestJson(
+    base,
+    'PATCH',
+    `/api/v1/rooms/${roomA.id}`,
+    adminSession.cookie,
+    { hourlyRate: 75_000, name: 'Alpha Repriced' },
+  );
+  assert.equal(patchA.status, 200);
+  assert.equal(patchA.body.hourlyRate, 75_000);
+
+  // The repriced room hands its new rate to the next rental while the historical rental keeps its snapshot
+  const repricedPricing = await transaction((tx) =>
+    readEffectiveRoomPricing(tx, roomA.id),
+  );
+  assert.equal(repricedPricing.hourlyRate, 75_000);
+
+  const histAfter = await db.roomRental.findUniqueOrThrow({
+    where: { id: histRental.id },
+  });
+  assert.equal(histAfter.hourlyRate, 60_000);
+  assert.equal(histAfter.roundingMinutes, 10);
+
+  await db.systemSetting.update({
+    where: { key: `rooms.${roomA.id}.rounding_minutes` },
+    data: { value: 'invalid' },
+  });
+  await assert.rejects(
+    () => transaction((tx) => readEffectiveRoomPricing(tx, roomA.id)),
+    (err) =>
+      err instanceof ApiError &&
+      err.status === 500 &&
+      err.code === 'ROOM_POLICY_INVALID',
+  );
+  await db.systemSetting.delete({
+    where: { key: `rooms.${roomA.id}.rounding_minutes` },
+  });
+
+  // --- 3. Immediate maintenance impact (unexpired bookings, active rentals, contact details) ---
+  const futureDay = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000)
+    .toISOString()
+    .slice(0, 10);
+  const atFutureUtc = (time: string, daysLater = 0) =>
+    new Date(Date.parse(`${futureDay}T${time}.000Z`) + daysLater * 86_400_000);
+  const winStart = atFutureUtc('10:00:00');
+  const winEnd = atFutureUtc('14:00:00');
+
+  const bookingBoundaryStart = await db.roomBooking.create({
+    data: {
+      roomId: roomA.id,
+      contactName: 'Boundary Start',
+      phone: '0900000010',
+      email: 'alice@example.test',
+      channel: 'ONLINE',
+      guestCount: 3,
+      expectedCheckinAt: atFutureUtc('08:00:00'),
+      expectedCheckoutAt: winStart,
+      status: 'HELD',
+    },
+  });
+  const bookingMiddle = await db.roomBooking.create({
+    data: {
+      roomId: roomA.id,
+      contactName: 'Middle Guest',
+      phone: '0900000011',
+      channel: 'STAFF_ASSISTED',
+      guestCount: 4,
+      expectedCheckinAt: atFutureUtc('11:00:00'),
+      expectedCheckoutAt: atFutureUtc('13:00:00'),
+      status: 'HELD',
+    },
+  });
+  const bookingBoundaryEnd = await db.roomBooking.create({
+    data: {
+      roomId: roomA.id,
+      contactName: 'Boundary End',
+      phone: '0900000013',
+      email: 'dave@example.test',
+      channel: 'ONLINE',
+      guestCount: 3,
+      expectedCheckinAt: winEnd,
+      expectedCheckoutAt: atFutureUtc('16:00:00'),
+      status: 'HELD',
+    },
+  });
+  await db.roomBooking.create({
+    data: {
+      roomId: roomA.id,
+      contactName: 'Cancelled Ignored',
+      phone: '0900000014',
+      channel: 'ONLINE',
+      guestCount: 2,
+      expectedCheckinAt: atFutureUtc('11:00:00'),
+      expectedCheckoutAt: atFutureUtc('12:00:00'),
+      status: 'CANCELLED',
+    },
+  });
+  await db.roomBooking.create({
+    data: {
+      roomId: roomA.id,
+      contactName: 'NoShow Ignored',
+      phone: '0900000015',
+      channel: 'ONLINE',
+      guestCount: 2,
+      expectedCheckinAt: atFutureUtc('11:00:00'),
+      expectedCheckoutAt: atFutureUtc('12:00:00'),
+      status: 'NO_SHOW',
+    },
+  });
+  const farBooking = await db.roomBooking.create({
+    data: {
+      roomId: roomA.id,
+      contactName: 'Later Phone Guest',
+      phone: '0900000012',
+      channel: 'STAFF_ASSISTED',
+      guestCount: 2,
+      expectedCheckinAt: atFutureUtc('14:01:00', 7),
+      expectedCheckoutAt: atFutureUtc('16:00:00', 7),
+      status: 'HELD',
+    },
+  });
+  const transferFarBooking = {
+    bookingId: farBooking.id,
+    action: 'TRANSFER',
+    targetRoomId: roomB.id,
+  } as const;
+  await db.roomBooking.create({
+    data: {
+      roomId: roomA.id,
+      contactName: 'Expired Hold',
+      phone: '0900000016',
+      channel: 'ONLINE',
+      guestCount: 2,
+      expectedCheckinAt: new Date(Date.now() - 2 * 86_400_000),
+      expectedCheckoutAt: new Date(Date.now() - 86_400_000),
+      status: 'HELD',
+    },
+  });
+
+  await transaction(async (tx) => {
+    const unexpired = await listUnexpiredHeldBookings(tx, roomA.id, new Date());
+    assert.deepEqual(
+      unexpired.map((booking) => booking.id),
+      [bookingBoundaryStart.id, bookingMiddle.id, bookingBoundaryEnd.id, farBooking.id],
+    );
+    await lockBookings(tx, [
+      bookingBoundaryEnd.id,
+      bookingMiddle.id,
+      bookingBoundaryStart.id,
+    ]);
+  });
+
+  // Preview on unaffected room returns empty arrays
+  const emptyImpact = await requestJson(
+    base,
+    'GET',
+    `/api/v1/rooms/${roomSmall.id}/maintenance-impact`,
+    adminSession.cookie,
+  );
+  assert.equal(emptyImpact.status, 200);
+  assert.deepEqual(emptyImpact.body.bookings, []);
+  assert.deepEqual(emptyImpact.body.rentals, []);
+
+  // Preview requires rooms.manage
+  const impactForbidden = await requestJson(
+    base,
+    'GET',
+    `/api/v1/rooms/${roomA.id}/maintenance-impact`,
+    staffSession.cookie,
+  );
+  assert.equal(impactForbidden.status, 403);
+
+  const enterForbidden = await requestJson(
+    base,
+    'POST',
+    `/api/v1/rooms/${roomA.id}/enter-maintenance`,
+    staffSession.cookie,
+    { resolutions: [] },
+  );
+  assert.equal(enterForbidden.status, 403);
+
+  // Add one active walk-in rental and one active booking-linked rental to test preview effective contact & ordering
+  const linkedBooking = await db.roomBooking.create({
+    data: {
+      roomId: roomA.id,
+      contactName: 'Linked Rental Guest',
+      phone: '0900000098',
+      channel: 'ONLINE',
+      guestCount: 2,
+      expectedCheckinAt: atFutureUtc('09:00:00'),
+      expectedCheckoutAt: atFutureUtc('11:00:00'),
+      status: 'CHECKED_IN',
+    },
+  });
+  const activeLinkedRental = await db.roomRental.create({
+    data: {
+      roomId: roomA.id,
+      roomBookingId: linkedBooking.id,
+      guestCount: 2,
+      checkedInAt: atFutureUtc('09:00:00'),
+      expectedCheckoutAt: atFutureUtc('11:00:00'),
+      hourlyRate: 75_000,
+      minimumDurationMinutes: 60,
+      roundingMinutes: 15,
+    },
+  });
+  const activeWalkinRental = await db.roomRental.create({
+    data: {
+      roomId: roomA.id,
+      contactName: 'Active Walkin',
+      phone: '0900000099',
+      guestCount: 2,
+      checkedInAt: atFutureUtc('09:30:00'),
+      expectedCheckoutAt: atFutureUtc('11:30:00'),
+      hourlyRate: 75_000,
+      minimumDurationMinutes: 60,
+      roundingMinutes: 15,
+    },
+  });
+
+  const impactRes = await requestJson(
+    base,
+    'GET',
+    `/api/v1/rooms/${roomA.id}/maintenance-impact`,
+    adminSession.cookie,
+  );
+  assert.equal(impactRes.status, 200);
+  assert.deepEqual(
+    impactRes.body.bookings.map((booking: { id: number; manualContactPhone: string | null }) =>
+      [booking.id, booking.manualContactPhone]),
+    [
+      [bookingBoundaryStart.id, null],
+      [bookingMiddle.id, '0900000011'],
+      [bookingBoundaryEnd.id, null],
+      [farBooking.id, '0900000012'],
+    ],
+  );
+  assert.equal('email' in impactRes.body.bookings[0], false);
+  assert.deepEqual(
+    impactRes.body.rentals.map((r: { contactName: string }) => r.contactName),
+    ['Linked Rental Guest', 'Active Walkin'],
+  );
+
+  // Active rental blocks enter-maintenance with 409 ROOM_IN_USE
+  const inUseEnter = await requestJson(
+    base,
+    'POST',
+    `/api/v1/rooms/${roomA.id}/enter-maintenance`,
+    adminSession.cookie,
+    { resolutions: [] },
+  );
+  assert.equal(inUseEnter.status, 409);
+  assert.equal(inUseEnter.body.error.code, 'ROOM_IN_USE');
+  assert.equal(
+    (await db.studyRoom.findUniqueOrThrow({ where: { id: roomA.id } })).status,
+    'ACTIVE',
+  );
+
+  // Checkout both active rentals so roomA is no longer in use by rentals
+  await db.roomRental.updateMany({
+    where: { id: { in: [activeLinkedRental.id, activeWalkinRental.id] } },
+    data: {
+      checkedOutAt: atFutureUtc('09:45:00'),
+      roomChargeOrderId: paidOrder.id,
+      amount: 75_000,
+    },
+  });
+
+  // Unclosed CHECKED_IN booking without a rental also returns 409 ROOM_IN_USE
+  const unclosedCheckedIn = await db.roomBooking.create({
+    data: {
+      roomId: roomA.id,
+      contactName: 'Unclosed Checkin',
+      phone: '0900000097',
+      channel: 'ONLINE',
+      guestCount: 2,
+      expectedCheckinAt: atFutureUtc('11:30:00'),
+      expectedCheckoutAt: atFutureUtc('12:30:00'),
+      status: 'CHECKED_IN',
+    },
+  });
+  const unclosedInUse = await requestJson(
+    base,
+    'POST',
+    `/api/v1/rooms/${roomA.id}/enter-maintenance`,
+    adminSession.cookie,
+    { resolutions: [] },
+  );
+  assert.equal(unclosedInUse.status, 409);
+  assert.equal(unclosedInUse.body.error.code, 'ROOM_IN_USE');
+  await db.roomBooking.update({
+    where: { id: unclosedCheckedIn.id },
+    data: { status: 'CANCELLED' },
+  });
+
+  // --- 4. Enter maintenance validation, conflicts, rollback, and checked-out regression ---
+  // Omitting a later booking leaves the plan incomplete.
+  const staleEnter = await requestJson(
+    base,
+    'POST',
+    `/api/v1/rooms/${roomA.id}/enter-maintenance`,
+    adminSession.cookie,
+    {
+      resolutions: [
+        { bookingId: bookingBoundaryStart.id, action: 'CANCEL', reason: 'Maintenance' },
+        { bookingId: bookingMiddle.id, action: 'CANCEL', reason: 'Maintenance' },
+        { bookingId: bookingBoundaryEnd.id, action: 'CANCEL', reason: 'Maintenance' },
+      ],
+    },
+  );
+  assert.equal(staleEnter.status, 409);
+  assert.equal(staleEnter.body.error.code, 'ROOM_MAINTENANCE_PLAN_CHANGED');
+  assert.equal(
+    (await db.studyRoom.findUniqueOrThrow({ where: { id: roomA.id } })).status,
+    'ACTIVE',
+  );
+
+  // Target capacity exceeded -> 409 ROOM_CAPACITY_EXCEEDED and rolls back earlier resolution
+  const capExceeded = await requestJson(
+    base,
+    'POST',
+    `/api/v1/rooms/${roomA.id}/enter-maintenance`,
+    adminSession.cookie,
+    {
+      resolutions: [
+        { bookingId: bookingBoundaryStart.id, action: 'CANCEL', reason: 'Rolled back' },
+        { bookingId: bookingMiddle.id, action: 'TRANSFER', targetRoomId: roomSmall.id },
+        { bookingId: bookingBoundaryEnd.id, action: 'CANCEL', reason: 'Rolled back' },
+        transferFarBooking,
+      ],
+    },
+  );
+  assert.equal(capExceeded.status, 409);
+  assert.equal(capExceeded.body.error.code, 'ROOM_CAPACITY_EXCEEDED');
+  // Verify rollback: bookingBoundaryStart is still HELD
+  assert.equal(
+    (await db.roomBooking.findUniqueOrThrow({ where: { id: bookingBoundaryStart.id } })).status,
+    'HELD',
+  );
+
+  // Target in MAINTENANCE -> 422 ROOM_UNAVAILABLE
+  const maintTarget = await requestJson(
+    base,
+    'POST',
+    `/api/v1/rooms/${roomA.id}/enter-maintenance`,
+    adminSession.cookie,
+    {
+      resolutions: [
+        { bookingId: bookingBoundaryStart.id, action: 'TRANSFER', targetRoomId: roomC.id },
+        { bookingId: bookingMiddle.id, action: 'CANCEL', reason: 'AC servicing' },
+        { bookingId: bookingBoundaryEnd.id, action: 'CANCEL', reason: 'AC servicing' },
+        transferFarBooking,
+      ],
+    },
+  );
+  assert.equal(maintTarget.status, 422);
+  assert.equal(maintTarget.body.error.code, 'ROOM_UNAVAILABLE');
+
+  // Existing HELD booking on roomB overlapping bookingMiddle (11:00-13:00) -> 409 BOOKING_SLOT_TAKEN
+  const roomBOccupier = await db.roomBooking.create({
+    data: {
+      roomId: roomB.id,
+      contactName: 'Existing RoomB Guest',
+      phone: '0900000050',
+      channel: 'ONLINE',
+      guestCount: 2,
+      expectedCheckinAt: atFutureUtc('12:00:00'),
+      expectedCheckoutAt: winEnd,
+      status: 'HELD',
+    },
+  });
+  const slotTaken = await requestJson(
+    base,
+    'POST',
+    `/api/v1/rooms/${roomA.id}/enter-maintenance`,
+    adminSession.cookie,
+    {
+      resolutions: [
+        { bookingId: bookingBoundaryStart.id, action: 'TRANSFER', targetRoomId: roomB.id },
+        { bookingId: bookingMiddle.id, action: 'TRANSFER', targetRoomId: roomB.id },
+        { bookingId: bookingBoundaryEnd.id, action: 'CANCEL', reason: 'test' },
+        transferFarBooking,
+      ],
+    },
+  );
+  assert.equal(slotTaken.status, 409);
+  assert.equal(slotTaken.body.error.code, 'BOOKING_SLOT_TAKEN');
+  await db.roomBooking.update({
+    where: { id: roomBOccupier.id },
+    data: { status: 'CANCELLED' },
+  });
+
+  // In-batch transfer conflict: two overlapping bookings transferred to roomB -> 409 BOOKING_SLOT_TAKEN
+  const overlapHelper = await db.roomBooking.create({
+    data: {
+      roomId: roomA.id,
+      contactName: 'Overlap Batch Guest',
+      phone: '0900000051',
+      channel: 'ONLINE',
+      guestCount: 2,
+      expectedCheckinAt: atFutureUtc('12:00:00'),
+      expectedCheckoutAt: atFutureUtc('13:30:00'),
+      status: 'HELD',
+    },
+  });
+  const inBatchConflict = await requestJson(
+    base,
+    'POST',
+    `/api/v1/rooms/${roomA.id}/enter-maintenance`,
+    adminSession.cookie,
+    {
+      resolutions: [
+        { bookingId: bookingBoundaryStart.id, action: 'CANCEL', reason: 'test' },
+        { bookingId: bookingMiddle.id, action: 'TRANSFER', targetRoomId: roomB.id },
+        { bookingId: overlapHelper.id, action: 'TRANSFER', targetRoomId: roomB.id },
+        { bookingId: bookingBoundaryEnd.id, action: 'CANCEL', reason: 'test' },
+        transferFarBooking,
+      ],
+    },
+  );
+  assert.equal(inBatchConflict.status, 409);
+  assert.equal(inBatchConflict.body.error.code, 'BOOKING_SLOT_TAKEN');
+  await db.roomBooking.update({
+    where: { id: overlapHelper.id },
+    data: { status: 'CANCELLED' },
+  });
+
+  // Regression check: target roomB has an adjacent HELD booking ending at 14:00 AND a CHECKED_IN booking
+  // whose rental already checked out during 08:00-10:00; neither should block transfers to roomB!
+  await db.roomBooking.create({
+    data: {
+      roomId: roomB.id,
+      contactName: 'Adjacent Prior Guest',
+      phone: '0900000052',
+      channel: 'ONLINE',
+      guestCount: 2,
+      expectedCheckinAt: atFutureUtc('12:00:00'),
+      expectedCheckoutAt: winEnd,
+      status: 'HELD',
+    },
+  });
+  const checkedOutTargetBooking = await db.roomBooking.create({
+    data: {
+      roomId: roomB.id,
+      contactName: 'Early Checkout Guest',
+      phone: '0900000053',
+      channel: 'ONLINE',
+      guestCount: 2,
+      expectedCheckinAt: atFutureUtc('08:00:00'),
+      expectedCheckoutAt: winStart,
+      status: 'CHECKED_IN',
+    },
+  });
+  await db.roomRental.create({
+    data: {
+      roomId: roomB.id,
+      roomBookingId: checkedOutTargetBooking.id,
+      guestCount: 2,
+      checkedInAt: atFutureUtc('08:00:00'),
+      checkedOutAt: atFutureUtc('08:30:00'),
+      expectedCheckoutAt: winStart,
+      roomChargeOrderId: paidOrder.id,
+      hourlyRate: 120_000,
+      minimumDurationMinutes: 30,
+      roundingMinutes: 15,
+      amount: 60_000,
+    },
+  });
+
+  // SMTP failure leaves the committed maintenance result and manual contacts available.
+  const { result: enterWithFailingMail, connections: smtpConnections } =
+    await withDroppingSmtp(() =>
+      requestJson(
+        base,
+        'POST',
+        `/api/v1/rooms/${roomA.id}/enter-maintenance`,
+        adminSession.cookie,
+        {
+          resolutions: [
+            { bookingId: bookingBoundaryStart.id, action: 'TRANSFER', targetRoomId: roomB.id },
+            { bookingId: bookingMiddle.id, action: 'CANCEL', reason: 'AC servicing' },
+            { bookingId: bookingBoundaryEnd.id, action: 'TRANSFER', targetRoomId: roomB.id },
+            transferFarBooking,
+          ],
+        },
+      ),
+    );
+  assert.equal(enterWithFailingMail.status, 200);
+  assert.deepEqual(enterWithFailingMail.body.manualContacts, [
+    {
+      bookingId: bookingMiddle.id,
+      contactName: 'Middle Guest',
+      phone: '0900000011',
+      action: 'CANCEL',
+    },
+    {
+      bookingId: farBooking.id,
+      contactName: 'Later Phone Guest',
+      phone: '0900000012',
+      action: 'TRANSFER',
+      targetRoomId: roomB.id,
+    },
+  ]);
+  assert.equal(
+    (await db.roomBooking.findUniqueOrThrow({ where: { id: farBooking.id } })).roomId,
+    roomB.id,
+  );
+  assert.ok(smtpConnections >= 1, 'Expected post-commit notifier to attempt SMTP delivery');
+
+  assert.equal(
+    (await db.studyRoom.findUniqueOrThrow({ where: { id: roomA.id } })).status,
+    'MAINTENANCE',
+  );
+  assert.equal(
+    (await db.roomBooking.findUniqueOrThrow({ where: { id: bookingBoundaryStart.id } })).roomId,
+    roomB.id,
+  );
+  assert.equal(
+    (await db.roomBooking.findUniqueOrThrow({ where: { id: bookingBoundaryEnd.id } })).roomId,
+    roomB.id,
+  );
+  assert.equal(
+    (await db.roomBooking.findUniqueOrThrow({ where: { id: bookingMiddle.id } })).status,
+    'CANCELLED',
+  );
+
+  // Second resolution on cancelled booking fails with 409 BOOKING_NOT_RESOLVABLE
+  await assert.rejects(
+    () =>
+      transaction((tx) =>
+        cancelHeldBookingForMaintenance(tx, {
+          bookingId: bookingMiddle.id,
+          reason: 'Repeat',
+          actorId: admin.id,
+        }),
+      ),
+    (err) => err instanceof ApiError && err.code === 'BOOKING_NOT_RESOLVABLE',
+  );
+  await assert.rejects(
+    () =>
+      transaction((tx) =>
+        transferHeldBookingForMaintenance(tx, {
+          bookingId: bookingMiddle.id,
+          targetRoomId: roomB.id,
+          actorId: admin.id,
+        }),
+      ),
+    (err) => err instanceof ApiError && err.code === 'BOOKING_NOT_RESOLVABLE',
+  );
+
+  // Exit maintenance -> 204, re-exit -> 409 ROOM_NOT_IN_MAINTENANCE
+  const exitRes = await requestJson(
+    base,
+    'POST',
+    `/api/v1/rooms/${roomA.id}/exit-maintenance`,
+    adminSession.cookie,
+  );
+  assert.equal(exitRes.status, 204);
+  const exitAgain = await requestJson(
+    base,
+    'POST',
+    `/api/v1/rooms/${roomA.id}/exit-maintenance`,
+    adminSession.cookie,
+  );
+  assert.equal(exitAgain.status, 409);
+  assert.equal(exitAgain.body.error.code, 'ROOM_NOT_IN_MAINTENANCE');
+
+  // Concurrent enter-maintenance contention on roomSmall, gated on the real study_rooms row lock:
+  // the first request holds the lock, the second blocks on it, then observes the committed status.
+  let signalFirstLocked!: () => void;
+  const firstLocked = new Promise<void>((resolve) => {
+    signalFirstLocked = resolve;
+  });
+  let signalSecondReachedLock!: () => void;
+  const secondReachedLock = new Promise<void>((resolve) => {
+    signalSecondReachedLock = resolve;
+  });
+  let releaseFirstLock!: () => void;
+  const firstLockGate = new Promise<void>((resolve) => {
+    releaseFirstLock = resolve;
+  });
+  let matchedLocks = 0;
+
+  function armEnterMaintenanceLock(tx: Transaction) {
+    return new Proxy(tx, {
+      get(target, prop, receiver) {
+        if (prop !== '$queryRaw') return Reflect.get(target, prop, receiver);
+        return async (strings: TemplateStringsArray, ...values: unknown[]) => {
+          if (!isRowLockOn(strings, values, 'FROM study_rooms', roomSmall.id)) {
+            return target.$queryRaw(strings, ...values);
+          }
+          matchedLocks += 1;
+          if (matchedLocks > 1) {
+            const query = target.$queryRaw(strings, ...values);
+            signalSecondReachedLock();
+            return query;
+          }
+          const rows = await target.$queryRaw(strings, ...values);
+          signalFirstLocked();
+          await firstLockGate;
+          return rows;
+        };
+      },
+    });
+  }
+
+  const enterSmallBody = {
+    resolutions: [],
+  };
+  let firstEnterSmall: ReturnType<typeof requestJson> | undefined;
+  let secondEnterSmall: ReturnType<typeof requestJson> | undefined;
+  try {
+    await withArmedTransactions(armEnterMaintenanceLock, async () => {
+      firstEnterSmall = requestJson(
+        base,
+        'POST',
+        `/api/v1/rooms/${roomSmall.id}/enter-maintenance`,
+        adminSession.cookie,
+        enterSmallBody,
+      );
+      await waitForLockPoint(firstLocked, firstEnterSmall, 'first enter-maintenance request');
+      secondEnterSmall = requestJson(
+        base,
+        'POST',
+        `/api/v1/rooms/${roomSmall.id}/enter-maintenance`,
+        secondManagerSession.cookie,
+        enterSmallBody,
+      );
+      await waitForLockPoint(
+        secondReachedLock,
+        secondEnterSmall,
+        'second enter-maintenance request',
+      );
+    });
+    if (!firstEnterSmall || !secondEnterSmall) {
+      throw new Error('enter-maintenance workers were not started');
+    }
+    releaseFirstLock();
+    const [maintRace1, maintRace2] = await Promise.all([
+      firstEnterSmall,
+      secondEnterSmall,
+    ]);
+    assert.deepEqual(
+      [maintRace1.status, maintRace2.status].sort((a, b) => a - b),
+      [200, 409],
+    );
+    const maintConflict = maintRace1.status === 409 ? maintRace1.body : maintRace2.body;
+    assert.equal(maintConflict.error.code, 'ROOM_ALREADY_IN_MAINTENANCE');
+    assert.equal(
+      (await db.studyRoom.findUniqueOrThrow({ where: { id: roomSmall.id } })).status,
+      'MAINTENANCE',
+    );
+  } finally {
+    releaseFirstLock();
+    await firstEnterSmall?.catch(() => {});
+    await secondEnterSmall?.catch(() => {});
+  }
+
+  // --- 5. Soft delete guards and rental history ---
+  // roomB has upcoming HELD bookings -> 409 ROOM_HAS_FUTURE_BOOKING
+  const delFuture = await requestJson(
+    base,
+    'DELETE',
+    `/api/v1/rooms/${roomB.id}`,
+    adminSession.cookie,
+  );
+  assert.equal(delFuture.status, 409);
+  assert.equal(delFuture.body.error.code, 'ROOM_HAS_FUTURE_BOOKING');
+
+  // roomC with active rental -> 409 ROOM_IN_USE
+  const openOrder = await db.order.create({
+    data: {
+      createdInShiftId: shift.id,
+      serviceType: 'TAKEAWAY',
+      status: 'OPEN',
+      totalAmount: 90_000,
+    },
+  });
+  const roomCRental = await db.roomRental.create({
+    data: {
+      roomId: roomC.id,
+      contactName: 'Delete Guard Guest',
+      phone: '0900000077',
+      guestCount: 2,
+      checkedInAt: new Date('2026-12-01T08:00:00.000Z'),
+      expectedCheckoutAt: new Date('2026-12-01T09:00:00.000Z'),
+      hourlyRate: 90_000,
+      minimumDurationMinutes: 30,
+      roundingMinutes: 15,
+    },
+  });
+  const delInUse = await requestJson(
+    base,
+    'DELETE',
+    `/api/v1/rooms/${roomC.id}`,
+    adminSession.cookie,
+  );
+  assert.equal(delInUse.status, 409);
+  assert.equal(delInUse.body.error.code, 'ROOM_IN_USE');
+
+  // Checked out with OPEN order -> 409 ROOM_HAS_OUTSTANDING_CHARGE
+  await db.roomRental.update({
+    where: { id: roomCRental.id },
+    data: {
+      checkedOutAt: new Date('2026-12-01T09:00:00.000Z'),
+      roomChargeOrderId: openOrder.id,
+      amount: 90_000,
+    },
+  });
+  const delOpenCharge = await requestJson(
+    base,
+    'DELETE',
+    `/api/v1/rooms/${roomC.id}`,
+    adminSession.cookie,
+  );
+  assert.equal(delOpenCharge.status, 409);
+  assert.equal(delOpenCharge.body.error.code, 'ROOM_HAS_OUTSTANDING_CHARGE');
+
+  // Checked out with recorded amount and no linked order -> 409 ROOM_HAS_OUTSTANDING_CHARGE
+  await db.roomRental.update({
+    where: { id: roomCRental.id },
+    data: { roomChargeOrderId: null, amount: 90_000 },
+  });
+  const delUnlinkedCharge = await requestJson(
+    base,
+    'DELETE',
+    `/api/v1/rooms/${roomC.id}`,
+    adminSession.cookie,
+  );
+  assert.equal(delUnlinkedCharge.status, 409);
+  assert.equal(delUnlinkedCharge.body.error.code, 'ROOM_HAS_OUTSTANDING_CHARGE');
+
+  // A settled rental still prevents room deletion.
+  await db.roomRental.update({
+    where: { id: roomCRental.id },
+    data: { roomChargeOrderId: paidOrder.id },
+  });
+  const delC = await requestJson(
+    base,
+    'DELETE',
+    `/api/v1/rooms/${roomC.id}`,
+    adminSession.cookie,
+  );
+  assert.equal(delC.status, 409);
+  assert.equal(delC.body.error.code, 'ROOM_HAS_RENTAL_HISTORY');
+  const retained = await requestJson(
+    base,
+    'GET',
+    `/api/v1/rooms/${roomC.id}`,
+    adminSession.cookie,
+  );
+  assert.equal(retained.status, 200);
+
+  // Cancelled and no-show bookings without a rental do not block deletion.
+  await db.roomBooking.createMany({
+    data: [
+      {
+        roomId: roomSmall.id,
+        contactName: 'Hist Cancelled',
+        phone: '0900000078',
+        channel: 'ONLINE',
+        guestCount: 2,
+        expectedCheckinAt: new Date('2026-12-01T10:00:00.000Z'),
+        expectedCheckoutAt: new Date('2026-12-01T11:00:00.000Z'),
+        status: 'CANCELLED',
+      },
+      {
+        roomId: roomSmall.id,
+        contactName: 'Hist NoShow',
+        phone: '0900000079',
+        channel: 'ONLINE',
+        guestCount: 2,
+        expectedCheckinAt: new Date('2026-12-01T12:00:00.000Z'),
+        expectedCheckoutAt: new Date('2026-12-01T13:00:00.000Z'),
+        status: 'NO_SHOW',
+      },
+    ],
+  });
+
+  const deletedUnused = await requestJson(
+    base,
+    'DELETE',
+    `/api/v1/rooms/${roomSmall.id}`,
+    adminSession.cookie,
+  );
+  assert.equal(deletedUnused.status, 204);
+
+  // Soft-deleted room is excluded from list, detail, and public seam, and its code stays reserved
+  const listAfterDelete = await requestJson(
+    base,
+    'GET',
+    '/api/v1/rooms?search=R104',
+    staffSession.cookie,
+  );
+  assert.equal(listAfterDelete.status, 200);
+  assert.deepEqual(listAfterDelete.body.items, []);
+
+  const detailDeleted = await requestJson(
+    base,
+    'GET',
+    `/api/v1/rooms/${roomSmall.id}`,
+    adminSession.cookie,
+  );
+  assert.equal(detailDeleted.status, 404);
+  assert.equal(detailDeleted.body.error.code, 'ROOM_NOT_FOUND');
+
+  await assert.rejects(
+    () => transaction((tx) => lockRoomContext(tx, roomSmall.id)),
+    (err) => err instanceof ApiError && err.code === 'ROOM_NOT_FOUND',
+  );
+  await assert.rejects(
+    () => transaction((tx) => readEffectiveRoomPricing(tx, roomSmall.id)),
+    (err) => err instanceof ApiError && err.code === 'ROOM_NOT_FOUND',
+  );
+
+  const reuseDeletedCode = await requestJson(
+    base,
+    'POST',
+    '/api/v1/rooms',
+    adminSession.cookie,
+    {
+      code: 'R104',
+      name: 'Reused Code',
+      capacity: 4,
+      hourlyRate: 50_000,
+      minimumDurationMinutes: 30,
+    },
+  );
+  assert.equal(reuseDeletedCode.status, 409);
+  assert.equal(reuseDeletedCode.body.error.code, 'ROOM_CODE_EXISTS');
+
+  // --- 6. Exact audit row assertions ---
+  const audits = await db.auditLog.findMany({
+    where: { entityType: { in: ['study_rooms', 'room_bookings'] } },
+    orderBy: { id: 'asc' },
+  });
+  const cancelAudit = audits.find(
+    (row) => row.action === 'BOOKING_CANCELLED' && row.entityType === 'room_bookings',
+  );
+  assert.ok(cancelAudit);
+  assert.equal(cancelAudit.employeeId, admin.id);
+  assert.deepEqual(cancelAudit.entityKey, { id: bookingMiddle.id });
+  assert.deepEqual(cancelAudit.details, {
+    before: { status: 'HELD' },
+    after: { status: 'CANCELLED' },
+    reason: 'AC servicing',
+  });
+
+  const transferAudit = audits.find(
+    (row) => row.action === 'RECORD_UPDATED' && row.entityType === 'room_bookings',
+  );
+  assert.ok(transferAudit);
+  assert.equal(transferAudit.employeeId, admin.id);
+  assert.deepEqual(transferAudit.entityKey, { id: bookingBoundaryStart.id });
+  assert.deepEqual(transferAudit.details, {
+    before: { roomId: roomA.id },
+    after: { roomId: roomB.id },
+  });
+
+  const enterAudit = audits.find(
+    (row) =>
+      row.action === 'RECORD_UPDATED' &&
+      row.entityType === 'study_rooms' &&
+      (row.entityKey as { id?: number } | null)?.id === roomA.id &&
+      (row.details as { after?: { status?: string } } | null)?.after?.status ===
+        'MAINTENANCE',
+  );
+  assert.ok(enterAudit);
+  assert.equal(enterAudit.employeeId, admin.id);
+  assert.deepEqual(enterAudit.entityKey, { id: roomA.id });
+  assert.deepEqual(enterAudit.details, {
+    before: { status: 'ACTIVE' },
+    after: { status: 'MAINTENANCE' },
+  });
+
+  // RECORD_CREATED from POST /api/v1/rooms
+  const createAudit = audits.find(
+    (row) =>
+      row.action === 'RECORD_CREATED' &&
+      row.entityType === 'study_rooms' &&
+      (row.entityKey as { id?: number } | null)?.id === roomA.id,
+  );
+  assert.ok(createAudit);
+  assert.equal(createAudit.employeeId, roomACreatorId);
+  assert.deepEqual(createAudit.entityKey, { id: roomA.id });
+  assert.equal(
+    (createAudit.details as { after: { code: string } }).after.code,
+    'R101',
+  );
+
+  // RECORD_UPDATED from PATCH /api/v1/rooms/{id}
+  const repriceAudit = audits.find(
+    (row) =>
+      row.action === 'RECORD_UPDATED' &&
+      row.entityType === 'study_rooms' &&
+      (row.details as { after?: { name?: string } } | null)?.after?.name ===
+        'Alpha Repriced',
+  );
+  assert.ok(repriceAudit);
+  assert.equal(repriceAudit.employeeId, admin.id);
+  assert.deepEqual(repriceAudit.entityKey, { id: roomA.id });
+  const repriceDetails = repriceAudit.details as {
+    before: { hourlyRate: number };
+    after: { hourlyRate: number; name: string };
+  };
+  assert.equal(repriceDetails.before.hourlyRate, 60_000);
+  assert.equal(repriceDetails.after.hourlyRate, 75_000);
+  assert.equal(repriceDetails.after.name, 'Alpha Repriced');
+
+  // RECORD_UPDATED from POST /api/v1/rooms/{id}/exit-maintenance
+  const exitAudit = audits.find(
+    (row) =>
+      row.action === 'RECORD_UPDATED' &&
+      row.entityType === 'study_rooms' &&
+      (row.details as { before?: { status?: string } } | null)?.before?.status ===
+        'MAINTENANCE' &&
+      (row.details as { after?: { status?: string } } | null)?.after?.status ===
+        'ACTIVE',
+  );
+  assert.ok(exitAudit);
+  assert.equal(exitAudit.employeeId, admin.id);
+  assert.deepEqual(exitAudit.entityKey, { id: roomA.id });
+  assert.deepEqual(exitAudit.details, {
+    before: { status: 'MAINTENANCE' },
+    after: { status: 'ACTIVE' },
+  });
+
+  const softDeleteAudit = audits.find(
+    (row) => row.action === 'RECORD_SOFT_DELETED' && row.entityType === 'study_rooms',
+  );
+  assert.ok(softDeleteAudit);
+  assert.equal(softDeleteAudit.employeeId, admin.id);
+  assert.deepEqual(softDeleteAudit.entityKey, { id: roomSmall.id });
+  const delDetails = softDeleteAudit.details as {
+    before: { deleted_at: string | null };
+    after: { status: string; deleted_at: string };
+  };
+  assert.equal(delDetails.before.deleted_at, null);
+  assert.equal(delDetails.after.status, 'MAINTENANCE');
+  assert.ok(typeof delDetails.after.deleted_at === 'string');
+});
