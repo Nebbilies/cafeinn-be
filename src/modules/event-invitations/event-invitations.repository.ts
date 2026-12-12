@@ -58,6 +58,7 @@ export async function hasConfirmedConflict(
       artistId: input.artistId,
       id: { not: input.invitationId },
       status: "ACCEPTED",
+      commitmentReleasedAt: null,
       startsAt: { lt: input.endsAt },
       endsAt: { gt: input.startsAt },
       program: { status: { not: "CANCELLED" }, endsAt: { gt: input.now } },
@@ -72,7 +73,7 @@ export async function hasConfirmedConflict(
         { invitationId: null },
         {
           invitationId: { not: input.invitationId },
-          invitation: { status: "ACCEPTED" },
+          invitation: { status: "ACCEPTED", commitmentReleasedAt: null },
         },
       ],
       status: "PARTICIPATING",
@@ -112,7 +113,7 @@ export async function duplicateProposal(
       startsAt: { lt: input.endsAt },
       endsAt: { gt: input.startsAt },
       OR: [
-        { status: "ACCEPTED" },
+        { status: "ACCEPTED", commitmentReleasedAt: null },
         { status: "PENDING", responseDeadline: { gt: input.now } },
       ],
     },
@@ -225,6 +226,7 @@ type InvitationPageRow = {
   updatedAt: Date | null;
   artistName: string | null;
   artistEmail: string | null;
+  commitmentReleasedAt: Date | null;
   delivery: Prisma.JsonValue | null;
   response: Prisma.JsonValue | null;
   respondedAt: Date | null;
@@ -267,6 +269,7 @@ export async function invitationPage(
     SELECT total.totalItems,p.id,p.program_id AS programId,p.artist_id AS artistId,p.starts_at AS startsAt,
       p.ends_at AS endsAt,p.content,p.fee,p.response_deadline AS responseDeadline,p.status,p.created_at AS createdAt,
       p.updated_at AS updatedAt,a.stage_name AS artistName,a.email AS artistEmail,
+      p.commitment_released_at AS commitmentReleasedAt,
       (SELECT JSON_ARRAYAGG(JSON_OBJECT(
           'state', JSON_EXTRACT(d.details, '$.state'),
           'attempt', JSON_EXTRACT(d.details, '$.attempt'),

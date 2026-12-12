@@ -10,7 +10,8 @@ import {createInvitation,listInvitations,type DeliveryJournalEntry} from '../src
 import {INVITATION_DELIVERY_LEASE_MS} from '../src/modules/event-invitations/constants/event-invitations.constants.ts';
 import {invitationLinks,responseToken,validResponseToken} from '../src/modules/event-invitations/utils/invitation-links.ts';
 import {responseHtml} from '../src/modules/event-invitations/utils/invitation-messages.ts';
-import {confirmedMailFailure,deliveryMayBeClaimed,deliveryStatus,firstResponseDecision,responseIsAvailable} from '../src/modules/event-invitations/utils/invitation-state.ts';
+import {deliveryMayBeClaimed,deliveryStatus,firstResponseDecision,responseIsAvailable} from '../src/modules/event-invitations/utils/invitation-state.ts';
+import { confirmedMailFailure } from '../src/modules/notifications/utils/mail-outcome.ts';
 import {submitInvitationEmail,type DeliveryClaim,create as createInvitationService,detail as invitationDetailService,list as listInvitationService,respond as respondToInvitation,retry as retryInvitationService,withdraw as withdrawInvitationService} from '../src/modules/event-invitations/event-invitations.service.ts';
 import {sendMail} from '../src/modules/notifications/mail.service.ts';
 import {openApiDocument} from '../src/config/openapi.ts';

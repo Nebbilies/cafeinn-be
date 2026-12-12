@@ -6,9 +6,11 @@ import { pageResult } from "../../common/pagination.ts";
 import { transaction, type Transaction } from "../../database/transaction.ts";
 import { authorize } from "../auth/auth.service.ts";
 import { sendMail } from "../notifications/mail.service.ts";
+import { confirmedMailFailure } from "../notifications/utils/mail-outcome.ts";
 import {
   lockProgramContext,
   requireProgramArea,
+  requireLatestDraftInterval,
 } from "../programs/programs.public.ts";
 import type {
   CreateInvitationInput,
@@ -36,7 +38,6 @@ import {
 } from "./utils/invitation-links.ts";
 import { invitationEmail } from "./utils/invitation-messages.ts";
 import {
-  confirmedMailFailure,
   deliveryMayBeClaimed,
   deliveryOutcomeMatches,
   firstResponseDecision,
@@ -84,6 +85,7 @@ type InvitationApiRow = {
   artistId: number;
   artist?: { stageName: string };
   artistName?: string | null;
+  commitmentReleasedAt?: Date | null;
   startsAt: Date;
   endsAt: Date;
   content: string;
@@ -123,6 +125,7 @@ function dto(
     fee: Number(row.fee),
     responseDeadline: row.responseDeadline.toISOString(),
     status: effectiveInvitationStatus(row.status, row.responseDeadline, now),
+    ...(row.commitmentReleasedAt ? { commitmentReleasedAt: row.commitmentReleasedAt.toISOString() } : {}),
     respondedAt: response
       ? responseTime(response.details, response.createdAt)
       : null,
@@ -189,6 +192,7 @@ export async function list(
                 status: row.status as InvitationStatus,
                 createdAt: row.createdAt!,
                 artistName: row.artistName,
+                commitmentReleasedAt: row.commitmentReleasedAt,
               },
               repository.parseDeliveryAttempts(row.delivery),
               row.response
@@ -226,14 +230,20 @@ export async function create(
   const created = await transaction(async (tx) => {
     const actor = await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
     assertInvitationConfiguration();
-    const program = await lockProgramContext(tx, programId);
+    const draftArea = input.scheduleVersionId === undefined ? undefined :
+      (await requireLatestDraftInterval(tx, programId, input.scheduleVersionId)).areaId;
+    const program = await lockProgramContext(tx, programId, draftArea);
     if (program.status === "CANCELLED" || program.endsAt <= new Date())
       throw api(
         409,
         "PROGRAM_NOT_ELIGIBLE",
         "Choose a future program that has not been cancelled.",
       );
-    await requireProgramArea(tx, program.areaId);
+    const interval = input.scheduleVersionId === undefined ? program :
+      await requireLatestDraftInterval(tx, programId, input.scheduleVersionId);
+    if (draftArea !== undefined && interval.areaId !== draftArea)
+      throw api(409, "STALE_PROGRAM", "The draft venue changed. Reload it and try again.");
+    await requireProgramArea(tx, interval.areaId);
     await repository.lockArtist(tx, input.artistId);
     const artist = await repository.findArtist(tx, input.artistId);
     if (!artist || artist.deletedAt || artist.status !== "ACTIVE")
@@ -244,8 +254,8 @@ export async function create(
     const now = new Date();
     if (
       !validInterval(startsAt, endsAt) ||
-      startsAt < program.startsAt ||
-      endsAt > program.endsAt ||
+      startsAt < interval.startsAt ||
+      endsAt > interval.endsAt ||
       deadline <= now ||
       deadline > startsAt
     )

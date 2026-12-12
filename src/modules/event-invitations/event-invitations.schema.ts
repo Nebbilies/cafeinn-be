@@ -28,6 +28,9 @@ const deliveryStatus = z.enum(INVITATION_DELIVERY_STATES);
 export const createInvitation = z
   .object({
     artistId: z.number().int().min(1).max(MAX_SIGNED_INT),
+    scheduleVersionId: z.int().min(1).max(MAX_SIGNED_INT).optional().describe(
+      "Use the latest draft's proposed program interval for a replacement invitation.",
+    ),
     startsAt: instant,
     endsAt: instant,
     content: z.string().trim().min(1).max(MAX_INVITATION_CONTENT_LENGTH),
@@ -75,6 +78,9 @@ export const invitationDtoSchema = z
     fee: z.number().int().nonnegative(),
     responseDeadline: z.iso.datetime(),
     status: invitationStatus,
+    commitmentReleasedAt: z.iso.datetime().optional().describe(
+      "When the confirmed commitment was released, preserving the artist's recorded response.",
+    ),
     respondedAt: z.iso.datetime().nullable(),
     snapshotStale: z.literal(true).optional().describe(
       "The latest invitation could not be read after email processing. Status and response time come from the earlier snapshot. Reload the invitation for the current values.",

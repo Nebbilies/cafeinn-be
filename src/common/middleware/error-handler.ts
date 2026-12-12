@@ -5,9 +5,14 @@ import { Prisma } from '../../generated/prisma/client.ts';
 
 function expectedError(error: unknown) {
   if (error instanceof ApiError) return error;
-  if (error instanceof ZodError ||
-    (typeof error === 'object' && error !== null && 'type' in error && error.type === 'entity.parse.failed')) {
-    return new ApiError(400, 'INVALID_INPUT');
+  if (error instanceof ZodError) return new ApiError(400, 'INVALID_INPUT');
+  if (typeof error === 'object' && error !== null && 'type' in error) {
+    if (error.type === 'entity.parse.failed') {
+      return new ApiError(400, 'INVALID_INPUT', 'Send a valid JSON request body.');
+    }
+    if (error.type === 'entity.too.large') {
+      return new ApiError(413, 'REQUEST_TOO_LARGE', 'The request body exceeds the size limit.');
+    }
   }
   if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
     return new ApiError(409, 'DUPLICATE_IDENTIFIER');

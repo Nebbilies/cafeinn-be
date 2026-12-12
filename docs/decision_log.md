@@ -1,5 +1,24 @@
 # Decision Log
 
+## BL-049 Versioned Event Schedules
+
+Confirmed on 2026-12-11.
+
+- Keep acoustic overlap checks scoped to the selected area, across both program kinds. Adjacent intervals are valid.
+- Apply the cafe-wide music cutoff to performance and soundcheck on the program's Vietnam calendar date. A version may choose an earlier cutoff. A schedule without music marks this condition not applicable.
+- Freeze schedule content and reviewed program information at finalization. Publication selects the latest finalized version for the program and updates the public pointer. Artist responses remain authoritative.
+- If the active published schedule cannot proceed, guests see **Updating** and new reservations are paused until the replacement is published. Retain the former publication for history.
+- When a published replacement changes the date, time, area, or booking terms, cancel the unadmitted portion of affected reservations and notify their contacts. Preserve recorded check-ins, attendance, and payment history. Event cancellation also blocks new admission and cancels unadmitted places.
+- Prepare additive migration artifacts for slot content, version snapshots, the disruption marker, release of artist commitments, delivery records, and uniqueness of program version numbers. This approval covers repository changes. Applying the migration and entering the cafe music cutoff require separate authorization.
+
+Before applying the migration, check for duplicate `(program_id, version)` pairs and coordinate any resolution with the database owner. Existing versions may have no stored snapshot. Staff detail shows a missing historical snapshot as null. The public projection for a currently published legacy version uses the current program fields until a replacement is published.
+
+The optional version cutoff and the required cafe value for music slots are Vietnam local `HH:mm` values. Configure the cafe value under `system_settings` key `event.musicCutoff`. No default time is inferred. Store the raw cafe and version values checked at finalization and publication in their respective audit entries.
+
+Schedule staff operations require `events.manage` and use `programRevision` to reject concurrent edits. They are documented in Swagger. Publication, disruption and cancellation commit their state and notification records before SMTP. Staff can inspect e-mail delivery and retry the original message. For an uncertain send, confirm the current attempt number. A recipient needs a stored email address for email delivery.
+
+Booking and admission writers must acquire the shared program lock before evaluating eligibility. Booking uses `bookingAllowedFor` to apply the disruption gate. Admission must reject cancelled programs. The cancellation audit records both admitted and cancelled counts when a booking has previous check-ins.
+
 ## BL-064 Collection and Refund Reporting and Operational Audit History
 
 Accepted on 2026-12-06. BL-064 reads collection, refund and item-adjustment facts from their source workflows. Those workflows own cancellation, approval, refund execution and reconciliation. BL-065 remains responsible for BM28 profit reporting.

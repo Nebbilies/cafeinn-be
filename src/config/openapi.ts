@@ -8,6 +8,7 @@ import { collectionRefundPaths } from './collection-refunds-openapi.ts';
 import { operationalMetricPaths } from './operational-metrics-openapi.ts';
 import { menuPaths } from './menu-openapi.ts';
 import { eventInvitationPaths } from './event-invitations-openapi.ts';
+import { eventSchedulePaths } from "./event-schedules-openapi.ts";
 
 export const openApiDocument = {
   openapi: "3.0.3",
@@ -55,6 +56,7 @@ export const openApiDocument = {
     ...operationalMetricPaths,
     ...menuPaths,
     ...eventInvitationPaths,
+    ...eventSchedulePaths,
     '/api/v1/health': {
       get: {
         tags: ["Health"],

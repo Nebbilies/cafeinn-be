@@ -8,8 +8,8 @@ import {
 import type { Transaction } from "../../database/transaction.ts";
 import type { ProgramList } from "./programs.schema.ts";
 import { holdUntil } from "./recurrence.ts";
+import { bookingAllowedFor } from "./program-booking-policy.ts";
 import {
-  PROGRAM_KINDS,
   PROGRAM_STATUSES,
   TIME_RESERVING_STATUSES,
 } from "./constants/program.constants.ts";
@@ -51,12 +51,7 @@ export function programDto(row: StoredProgram) {
           ).toISOString(),
         }
       : null,
-    bookingAllowed:
-      row.kind === PROGRAM_KINDS.SPECIAL &&
-      row.status === PROGRAM_STATUSES.PUBLISHED &&
-      !!row.specialEvent &&
-      row.specialEvent.registrationDeadline > new Date() &&
-      row.startsAt > new Date(),
+    bookingAllowed: bookingAllowedFor(row),
   };
 }
 
@@ -199,6 +194,7 @@ export async function findProgramPage(
       p.starts_at AS startsAt, p.ends_at AS endsAt, p.status,
       p.recurring_batch_id AS recurringBatchId,
       p.published_schedule_version_id AS publishedScheduleVersionId,
+      p.schedule_disrupted_at AS scheduleDisruptedAt,
       p.created_at AS createdAt, p.updated_at AS updatedAt,
       s.program_id AS specialProgramId, s.capacity_limit AS capacityLimit,
       s.surcharge_per_person AS surchargePerPerson,

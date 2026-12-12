@@ -17,6 +17,7 @@ import { programsRoutes, recurringBatchRoutes } from './modules/programs/program
 import { menuRoutes } from './modules/menu/menu.routes.ts';
 import { invitationResponseRoutes, invitationStaffRoutes } from './modules/event-invitations/event-invitations.routes.ts';
 import { invitationStaffErrorHandler } from './modules/event-invitations/event-invitations.errors.ts';
+import { publicScheduleRoutes, scheduleErrorHandler, scheduleRoutes } from './modules/event-schedules/event-schedules.routes.ts';
 import { expensesRoutes } from "./modules/expenses/expenses.routes.ts";
 import { profitReportsRoutes } from "./modules/profit-reports/profit-reports.routes.ts";
 
@@ -76,7 +77,7 @@ export function createApp({
         !["GET", "HEAD", "OPTIONS"].includes(req.method) &&
         ((req.headers.origin && req.headers.origin !== staffOrigin) ||
         (!req.headers.origin && req.headers['sec-fetch-site'] === 'cross-site'))) {
-      return next(new ApiError(403,'ORIGIN_REJECTED'));
+      return next(new ApiError(403,'ORIGIN_REJECTED', 'This request came from an untrusted website.'));
     }
     next();
   });
@@ -88,6 +89,8 @@ export function createApp({
   app.use('/api/v1/reports', operationalMetricsRoutes);
   app.use('/invitation-response', invitationResponseRoutes);
   app.use('/api/v1/programs/:programId/invitations', invitationStaffRoutes, invitationStaffErrorHandler);
+  app.use('/api/v1/programs/:programId', scheduleRoutes, scheduleErrorHandler);
+  app.use('/api/v1/public/programs', publicScheduleRoutes, scheduleErrorHandler);
   app.use('/api/v1/programs', programsRoutes);
   app.use('/api/v1/recurring-batches', recurringBatchRoutes);
   app.use("/api/v1/expenses", expensesRoutes);
