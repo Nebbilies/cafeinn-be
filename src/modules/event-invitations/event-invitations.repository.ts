@@ -67,8 +67,8 @@ export async function hasConfirmedConflict(
       status: "ACCEPTED",
       commitmentReleasedAt: null,
       startsAt: { lt: input.endsAt },
-      endsAt: { gt: input.startsAt },
-      program: { status: { not: "CANCELLED" }, endsAt: { gt: input.now } },
+      endsAt: { gt: input.startsAt > input.now ? input.startsAt : input.now },
+      program: { status: { not: "CANCELLED" } },
     },
     select: { id: true },
   });

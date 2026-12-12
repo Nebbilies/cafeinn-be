@@ -27,7 +27,8 @@ export function scheduleChecks(snapshot: Snapshot, slots: DraftSlot[], venueCuto
   } else if (!cutoff.success) {
     checks.push(check("MUSIC_CUTOFF_NOT_CONFIGURED", "FAIL", "Configure the cafe's music cutoff before saving music slots."));
   } else {
-    const earlier = [cutoff.data, snapshot.musicCutoff ?? cutoff.data].sort()[0];
+    const earlier = snapshot.musicCutoff !== null && snapshot.musicCutoff < cutoff.data
+      ? snapshot.musicCutoff : cutoff.data;
     const limit = new Date(vietnamDate(start) + "T" + earlier + ":00" + VIETNAM_OFFSET);
     for (const { slot, endsAt } of music) {
       if (endsAt > limit) checks.push(check("MUSIC_CUTOFF_EXCEEDED", "FAIL",

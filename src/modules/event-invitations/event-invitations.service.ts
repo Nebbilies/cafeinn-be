@@ -710,7 +710,7 @@ function canUseInvitation(invitation: FoundInvitation, now: Date) {
       status: invitation.status,
       deadline: invitation.responseDeadline,
       programStatus: invitation.program.status,
-      programEndsAt: invitation.program.endsAt,
+      performanceEndsAt: invitation.endsAt,
       artistStatus: invitation.artist.status,
       artistDeletedAt: invitation.artist.deletedAt,
     },

@@ -4,22 +4,37 @@ import { audit } from "../../common/audit/audit.ts";
 import { EVENTS_MANAGE_PERMISSION } from "../../common/constants/permissions.constants.ts";
 import { pageOffset, pageResult } from "../../common/pagination.ts";
 import { transaction, type Transaction } from "../../database/transaction.ts";
-import type { EventScheduleNotification } from "../../generated/prisma/client.ts";
+import type { EventScheduleNotification, Program } from "../../generated/prisma/client.ts";
 import { authorize } from "../auth/auth.service.ts";
 import { sendMail } from "../notifications/mail.service.ts";
 import { SMTP_SEND_TIMEOUT_MS } from "../notifications/constants/mail.constants.ts";
 import { confirmedMailFailure } from "../notifications/utils/mail-outcome.ts";
-import { requireProgramExists } from "../programs/programs.public.ts";
+import { lockProgramContext, requireProgramExists } from "../programs/programs.public.ts";
 import {
-  SCHEDULE_NOTIFICATION_BATCH_SIZE, SCHEDULE_NOTIFICATION_LEASE_MS,
+  SCHEDULE_NOTIFICATION_BATCH_SIZE, SCHEDULE_NOTIFICATION_LEASE_MS, SCHEDULE_NOTIFICATION_POLL_MS,
 } from "./constants/event-schedules.constants.ts";
 
-function delivery(row: EventScheduleNotification, now = Date.now()) {
+type Publication = Pick<Program, "status" | "publishedScheduleVersionId" | "scheduleDisruptedAt">;
+type Mailer = typeof sendMail;
+type DeliveryOutcome = "SENT" | "FAILED" | "UNCERTAIN";
+
+function isPublicationNotice(event: string) {
+  return event === "PUBLISHED" || event === "SCHEDULE_UPDATED" || event === "UPDATING";
+}
+
+function superseded(row: EventScheduleNotification, program: Publication) {
+  if (row.status === "SENT" || !isPublicationNotice(row.event)) return false;
+  return program.status !== "PUBLISHED" ||
+    row.versionId !== program.publishedScheduleVersionId ||
+    Boolean(program.scheduleDisruptedAt) !== (row.event === "UPDATING");
+}
+
+function delivery(row: EventScheduleNotification, now = Date.now(), obsolete = false) {
   const expired = row.status === "SENDING" && row.lastAttemptAt &&
     row.lastAttemptAt.getTime() + SCHEDULE_NOTIFICATION_LEASE_MS <= now;
   return {
     id: row.id, event: row.event, versionId: row.versionId, recipient: row.recipient,
-    status: expired ? "UNCERTAIN" as const : row.status,
+    status: obsolete ? "SUPERSEDED" as const : expired ? "UNCERTAIN" as const : row.status,
     attempts: row.attempts, lastAttemptAt: row.lastAttemptAt?.toISOString() ?? null,
     createdAt: row.createdAt.toISOString(),
   };
@@ -49,6 +64,10 @@ export async function queueNotices(
 async function claim(tx: Transaction, programId: number, id: number, confirmUncertainAttempt?: number, employeeId?: number) {
   const row = await tx.eventScheduleNotification.findFirst({ where: { programId, id } });
   if (!row) throw new ApiError(404, "NOTIFICATION_NOT_FOUND", "This notification was not found for the program.");
+  if (employeeId === undefined && row.status !== "PENDING") return { row, claimed: false };
+  if (employeeId !== undefined && superseded(row, await requireProgramExists(tx, programId))) {
+    throw supersededNotice();
+  }
   const state = delivery(row).status;
   if (state === "SENT" || state === "SENDING") return { row, claimed: false };
   if (state === "UNCERTAIN" && confirmUncertainAttempt !== row.attempts) {
@@ -71,53 +90,96 @@ function recordAttempt(tx: Transaction, row: EventScheduleNotification, status: 
   });
 }
 
-async function deliver({ row, claimed }: Awaited<ReturnType<typeof claim>>) {
-  if (!claimed) return delivery(row);
-  const active = await transaction((tx) => tx.eventScheduleNotification.findUniqueOrThrow({ where: { id: row.id } }));
-  if (active.attempts !== row.attempts || active.status !== "SENDING" ||
-      !active.lastAttemptAt ||
-      active.lastAttemptAt.getTime() + SCHEDULE_NOTIFICATION_LEASE_MS - SMTP_SEND_TIMEOUT_MS <= Date.now()) {
-    return delivery(active);
-  }
-  let status: "SENT" | "FAILED" | "UNCERTAIN";
+async function submit(row: EventScheduleNotification, mailer: Mailer): Promise<DeliveryOutcome> {
   try {
-    await sendMail({ to: row.recipient, subject: row.subject, text: row.body });
-    status = "SENT";
+    await mailer({ to: row.recipient, subject: row.subject, text: row.body });
+    return "SENT";
   } catch (error) {
-    status = confirmedMailFailure(error) ? "FAILED" : "UNCERTAIN";
+    return confirmedMailFailure(error) ? "FAILED" : "UNCERTAIN";
   }
-  return transaction(async (tx) => {
-    const outcome = await tx.eventScheduleNotification.updateMany({
-      where: { id: row.id, status: "SENDING", attempts: row.attempts }, data: { status },
-    });
-    if (outcome.count === 1) await recordAttempt(tx, row, status);
-    return delivery(await tx.eventScheduleNotification.findUniqueOrThrow({ where: { id: row.id } }));
-  });
 }
 
-export function sendQueued(rows: EventScheduleNotification[]) {
-  async function sendBatch() {
-    for (let offset = 0; offset < rows.length; offset += SCHEDULE_NOTIFICATION_BATCH_SIZE) {
-      const batch = rows.slice(offset, offset + SCHEDULE_NOTIFICATION_BATCH_SIZE);
-      await Promise.allSettled(batch.map(async ({ id, programId }) =>
-        deliver(await transaction((tx) => claim(tx, programId, id))),
-      ));
-    }
+async function finish(tx: Transaction, row: EventScheduleNotification, status: DeliveryOutcome, obsolete = false) {
+  const outcome = await tx.eventScheduleNotification.updateMany({
+    where: { id: row.id, status: "SENDING", attempts: row.attempts }, data: { status },
+  });
+  if (outcome.count === 1) await recordAttempt(tx, row, obsolete ? "SUPERSEDED" : status);
+  const current = await tx.eventScheduleNotification.findUniqueOrThrow({ where: { id: row.id } });
+  return delivery(current, Date.now(), obsolete && outcome.count === 1);
+}
+
+async function deliver({ row, claimed }: Awaited<ReturnType<typeof claim>>, mailer: Mailer) {
+  if (!claimed) return delivery(row);
+  let submission: Promise<DeliveryOutcome> | undefined;
+  try {
+    const result = await transaction(async (tx) => {
+      // Serialize the start of a publication notice with program lifecycle changes.
+      const program = isPublicationNotice(row.event) ? await lockProgramContext(tx, row.programId) : null;
+      const active = await tx.eventScheduleNotification.findUniqueOrThrow({ where: { id: row.id } });
+      if (active.attempts !== row.attempts || active.status !== "SENDING") return delivery(active);
+      if (program && superseded(active, program)) return finish(tx, row, "FAILED", true);
+      if (!active.lastAttemptAt ||
+          active.lastAttemptAt.getTime() + SCHEDULE_NOTIFICATION_LEASE_MS - SMTP_SEND_TIMEOUT_MS <= Date.now()) {
+        return finish(tx, row, "FAILED");
+      }
+      // Start SMTP under the lifecycle lock, then release it without waiting for the relay.
+      submission = submit(active, mailer);
+      return delivery(active);
+    });
+    if (!submission) return result;
+  } catch {
+    if (!submission) return transaction((tx) => finish(tx, row, "FAILED"));
   }
-  void sendBatch();
-  return { queued: rows.length };
+  const status = await submission;
+  return transaction((tx) => finish(tx, row, status));
+}
+
+export async function sendPendingScheduleNotifications(mailer: Mailer = sendMail) {
+  const rows = await transaction((tx) => tx.eventScheduleNotification.findMany({
+    where: { status: "PENDING" },
+    orderBy: { id: "asc" },
+    take: SCHEDULE_NOTIFICATION_BATCH_SIZE,
+    select: { id: true, programId: true },
+  }));
+  const results = await Promise.allSettled(rows.map(async ({ id, programId }) =>
+    deliver(await transaction((tx) => claim(tx, programId, id)), mailer),
+  ));
+  return results;
+}
+
+export function startScheduleNotificationWorker(onFailure: () => void) {
+  let batch: Promise<void> | undefined;
+  function poll() {
+    if (batch) return;
+    batch = sendPendingScheduleNotifications().then((results) => {
+      if (results.some(({ status }) => status === "rejected")) onFailure();
+    }, onFailure).finally(() => {
+      batch = undefined;
+    });
+  }
+  const timer = setInterval(poll, SCHEDULE_NOTIFICATION_POLL_MS);
+  timer.unref();
+  poll();
+  return async () => {
+    clearInterval(timer);
+    await batch;
+  };
+}
+
+function supersededNotice() {
+  return new ApiError(409, "NOTIFICATION_SUPERSEDED", "This schedule announcement no longer reflects the current publication.");
 }
 
 export function listNotifications(token: string, programId: number, page: { page: number; pageSize: number }) {
   return transaction(async (tx) => {
     await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
-    await requireProgramExists(tx, programId);
+    const program = await requireProgramExists(tx, programId);
     const where = { programId };
     const rows = await tx.eventScheduleNotification.findMany({
       where, orderBy: { id: "desc" }, skip: pageOffset(page), take: page.pageSize,
     });
     const now = Date.now();
-    return pageResult(rows.map((row) => delivery(row, now)), page,
+    return pageResult(rows.map((row) => delivery(row, now, superseded(row, program))), page,
       await tx.eventScheduleNotification.count({ where }));
   }, "RepeatableRead");
 }
@@ -127,5 +189,7 @@ export async function retryNotification(token: string, programId: number, id: nu
     const actor = await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
     return claim(tx, programId, id, confirmUncertainAttempt, actor.id);
   });
-  return deliver(result);
+  const delivered = await deliver(result, sendMail);
+  if (delivered.status === "SUPERSEDED") throw supersededNotice();
+  return delivered;
 }

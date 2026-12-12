@@ -1,6 +1,6 @@
 import type { Program, SpecialEvent } from "../../../generated/prisma/client.ts";
-import type { StoredVersion } from "../event-schedules.repository.ts";
-import { programSnapshot, type Snapshot } from "../event-schedules.schema.ts";
+import type { DraftSlotForStorage, StoredVersion } from "../event-schedules.repository.ts";
+import { storedProgramSnapshot, type Snapshot } from "../event-schedules.schema.ts";
 
 export function currentSnapshot(program: Program & { specialEvent: SpecialEvent | null }): Snapshot {
   const special = program.specialEvent;
@@ -20,7 +20,7 @@ export function currentSnapshot(program: Program & { specialEvent: SpecialEvent 
 }
 
 export function readSnapshot(value: unknown) {
-  const parsed = programSnapshot.safeParse(value);
+  const parsed = storedProgramSnapshot.safeParse(value);
   return parsed.success ? parsed.data : null;
 }
 
@@ -30,5 +30,13 @@ export function slotsFromVersion(version: StoredVersion) {
     startsAt: slot.startsAt.toISOString(), endsAt: slot.endsAt.toISOString(),
     assignments: slot.artistAssignments.flatMap(({ artistId, invitationId }) =>
       invitationId === null ? [] : [{ artistId, invitationId }]),
+  }));
+}
+
+export function slotsForReplacement(version: StoredVersion): DraftSlotForStorage[] {
+  return version.scheduleSlots.map((slot) => ({
+    kind: slot.kind, stage: slot.stage, content: slot.content,
+    startsAt: slot.startsAt.toISOString(), endsAt: slot.endsAt.toISOString(),
+    assignments: slot.artistAssignments.map(({ artistId, invitationId }) => ({ artistId, invitationId })),
   }));
 }

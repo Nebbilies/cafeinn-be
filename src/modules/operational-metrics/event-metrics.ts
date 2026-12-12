@@ -68,7 +68,8 @@ export async function eventMetrics(tx: Transaction, period: MetricPeriod, issues
   if (stats.size === 0) return { events: [], artists: [] };
 
   const byArtist = new Map<number, { name: string; programIds: Set<number> }>();
-  for (const { artist, scheduleSlot } of boundedMetricRows(await findEventArtists(tx, [...stats.keys()]))) {
+  const publishedIds = programs.filter(({ id, status }) => status === 'PUBLISHED' && stats.has(id)).map(({ id }) => id);
+  for (const { artist, scheduleSlot } of boundedMetricRows(await findEventArtists(tx, publishedIds))) {
     const entry = byArtist.get(artist.id) ?? { name: artist.stageName, programIds: new Set<number>() };
     entry.programIds.add(scheduleSlot.scheduleVersion.programId);
     byArtist.set(artist.id, entry);

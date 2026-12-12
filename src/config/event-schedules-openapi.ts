@@ -5,7 +5,7 @@ import { resourceIdValue } from "../common/schemas/resource-id.schema.ts";
 import { AssignmentStatus, EventNotificationStatus, ScheduleSlotKind } from "../generated/prisma/enums.ts";
 import {
   checklistItem, createDraft, programSnapshot, reasonInput, releaseInput, retryInput,
-  revisionInput, saveDraft, versionSummary,
+  revisionInput, saveDraft, storedProgramSnapshot, versionSummary,
 } from "../modules/event-schedules/event-schedules.schema.ts";
 import { PUBLIC_SCHEDULE_STATES, SCHEDULE_LIFECYCLE_STATES } from "../modules/event-schedules/constants/event-schedules.constants.ts";
 
@@ -18,10 +18,13 @@ const slot = z.strictObject({
 });
 const assignment = z.strictObject({
   artistId: id, invitationId: id.nullable(), status: z.enum(AssignmentStatus),
-  artistName: z.string(), artistEmail: z.string(), effectiveStatus: z.enum(AssignmentStatus),
+  artistName: z.string(), artistEmail: z.string(),
+  effectiveStatus: z.enum(AssignmentStatus).describe(
+    "For drafts, this matches status and reflects the current proposal. A draft assignment without a proposal is NOT_PARTICIPATING.",
+  ),
 });
 const detail = versionSummary.extend({
-  programRevision: z.int().positive(), snapshot: programSnapshot.nullable(),
+  programRevision: z.int().positive(), snapshot: storedProgramSnapshot.nullable(),
   slots: z.array(slot.extend({ assignments: z.array(assignment) })),
   finalized: stamp, published: stamp,
 });
@@ -33,7 +36,8 @@ const lifecycle = z.strictObject({
   bookingAllowed: z.literal(false), programRevision: z.int().positive(), delivery,
 });
 const notification = z.strictObject({
-  id, event: z.string(), versionId: id.nullable(), recipient: z.string(), status: z.enum(EventNotificationStatus),
+  id, event: z.string(), versionId: id.nullable(), recipient: z.string(),
+  status: z.union([z.enum(EventNotificationStatus), z.literal("SUPERSEDED")]),
   attempts: z.int().nonnegative(), lastAttemptAt: instant.nullable(), createdAt: instant,
 });
 const errorEnvelope = z.strictObject({
@@ -48,7 +52,7 @@ const errorDescriptions = {
   401: "Staff session required. Code SESSION_REQUIRED.",
   403: "Permission or staff request origin rejected. Codes FORBIDDEN, ORIGIN_REJECTED.",
   404: "Program or scoped resource not found.",
-  409: "State or revision conflict, missing music cutoff, or failed checklist.",
+  409: "State or revision conflict, missing music cutoff, or failed checklist. PROGRAM_REVISION_LIMIT indicates an exhausted program revision. NOTIFICATION_SUPERSEDED indicates an obsolete publication notice.",
   413: "The request body exceeds the size limit.",
   422: "An interval, slot identity, program area, or matching proposal is invalid.",
   500: "An unexpected error occurred.",
@@ -57,7 +61,7 @@ const errorDescriptions = {
 function operation(
   operationId: string, summary: string, output: z.ZodType,
   options: { input?: z.ZodType; created?: boolean; optionalBody?: boolean; public?: boolean;
-    page?: boolean; pathId?: "versionId" | "notificationId"; mutation?: boolean } = {},
+    page?: boolean; pathId?: "versionId" | "notificationId"; mutation?: boolean; notFound?: string } = {},
 ) {
   const parameters: Record<string, unknown>[] = ["programId", ...(options.pathId ? [options.pathId] : [])]
     .map((name) => ({ name, in: "path", required: true, schema: { type: "integer", minimum: 1, maximum: MAX_SIGNED_INT } }));
@@ -75,7 +79,10 @@ function operation(
     ...(options.input && { requestBody: { required: !options.optionalBody, content: json(options.input, "input") } }),
     responses: {
       [options.created ? 201 : 200]: { description: summary, content: json(output) },
-      ...Object.fromEntries(codes.map((code) => [code, { description: errorDescriptions[code], content: json(errorEnvelope) }])),
+      ...Object.fromEntries(codes.map((code) => [code, {
+        description: code === 404 && options.notFound ? options.notFound : errorDescriptions[code],
+        content: json(errorEnvelope),
+      }])),
     },
   };
 }
@@ -107,6 +114,6 @@ export const eventSchedulePaths = {
       programId: id, versionId: id, publicationState: publicState,
       program: programSnapshot.shape.program.safeExtend({ description: z.string() }),
       slots: z.array(slot.extend({ artists: z.array(z.string()) })), bookingAllowed: z.boolean(),
-    }), { public: true }),
+    }), { public: true, notFound: "Program missing or without an explicitly published schedule version." }),
   },
 };

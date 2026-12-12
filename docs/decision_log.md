@@ -17,6 +17,8 @@ The optional version cutoff and the required cafe value for music slots are Viet
 
 Schedule staff operations require `events.manage` and use `programRevision` to reject concurrent edits. They are documented in Swagger. Publication, disruption and cancellation commit their state and notification records before SMTP. Staff can inspect e-mail delivery and retry the original message. For an uncertain send, confirm the current attempt number. A recipient needs a stored email address for email delivery.
 
+The API server resumes pending schedule notifications from the database at startup and polls while it is running. It suppresses publication and update announcements that the current program state has superseded. Delivery records for completed booking cancellations remain eligible for sending. An attempt that skipped SMTP because its lease was nearly exhausted is retryable without an uncertainty confirmation. An interrupted attempt that might have started SMTP still requires confirmation.
+
 Booking and admission writers must acquire the shared program lock before evaluating eligibility. Booking uses `bookingAllowedFor` to apply the disruption gate. Admission must reject cancelled programs. The cancellation audit records both admitted and cancelled counts when a booking has previous check-ins.
 
 ## BL-064 Collection and Refund Reporting and Operational Audit History

@@ -1,17 +1,23 @@
 import { audit } from "../../common/audit/audit.ts";
 import type { Transaction } from "../../database/transaction.ts";
 
-function unadmittedBookings(tx: Transaction, programId: number) {
+function unadmittedBookings(tx: Transaction, programId: number, now: Date) {
   return tx.eventBooking.findMany({
-    where: { specialEventId: programId, status: { in: ["HELD", "PARTIALLY_ARRIVED"] } },
+    where: { specialEventId: programId, status: { in: ["HELD", "PARTIALLY_ARRIVED"] }, holdUntil: { gt: now } },
     include: { eventAttendance: { include: { eventCheckIns: { select: { guestCount: true } } } } },
   });
 }
 
 /** Lifecycle callers hold the same Program lock used by booking and admission writers. */
-export async function affectedGuestEmails(tx: Transaction, programId: number) {
+export async function affectedGuestEmails(tx: Transaction, programId: number, now = new Date()) {
   const bookings = await tx.eventBooking.findMany({
-    where: { specialEventId: programId, status: { in: ["HELD", "PARTIALLY_ARRIVED", "ARRIVED"] } },
+    where: {
+      specialEventId: programId,
+      OR: [
+        { status: "HELD", holdUntil: { gt: now } },
+        { status: { in: ["PARTIALLY_ARRIVED", "ARRIVED"] } },
+      ],
+    },
     select: { email: true },
   });
   return bookings.flatMap(({ email }) => email ? [email] : []);
@@ -19,9 +25,10 @@ export async function affectedGuestEmails(tx: Transaction, programId: number) {
 
 export async function cancelUnadmitted(
   tx: Transaction, programId: number, employeeId: number, reason: "EVENT_CANCELLED" | "PROGRAM_UPDATED",
+  now = new Date(),
 ) {
   const emails: string[] = [];
-  for (const booking of await unadmittedBookings(tx, programId)) {
+  for (const booking of await unadmittedBookings(tx, programId, now)) {
     const arrived = booking.eventAttendance?.eventCheckIns.reduce((sum, visit) => sum + visit.guestCount, 0) ?? 0;
     if (arrived >= booking.guestCount) continue;
     await tx.eventBooking.update({ where: { id: booking.id }, data: { status: "CANCELLED" } });

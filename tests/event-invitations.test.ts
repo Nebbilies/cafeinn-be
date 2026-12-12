@@ -154,7 +154,7 @@ test('the SMTP send deadline closes the connection while waiting for the final D
 
 test('expired links are unavailable without a response write and the first response remains authoritative',()=>{
   const now=new Date('2026-12-20T12:00:00.000Z');
-  const expired={status:'PENDING',deadline:now,programStatus:'PUBLISHED',programEndsAt:new Date('2026-12-20T13:00:00.000Z'),artistStatus:'ACTIVE',artistDeletedAt:null};
+  const expired={status:'PENDING',deadline:now,programStatus:'PUBLISHED',performanceEndsAt:new Date('2026-12-20T13:00:00.000Z'),artistStatus:'ACTIVE',artistDeletedAt:null};
   assert.equal(responseIsAvailable(expired,now),false);
   const accepted=firstResponseDecision('PENDING','accept');
   assert.deepEqual(accepted,{status:'ACCEPTED',write:true});
@@ -912,6 +912,24 @@ test('email link previews stay read-only and only a confirmed POST records the f
   }
   assert.equal(state.invitation?.status, 'ACCEPTED');
   assert.equal(state.audit.filter((entry) => entry.action === 'INVITATION_RESPONDED').length, 1);
+});
+
+test('a replacement invitation can be accepted after the published program interval ends', async (context) => {
+  useInvitationClock(context, '2030-01-02T10:00:00Z');
+  process.env.EVENT_INVITATION_SECRET = 'e'.repeat(64);
+  process.env.PUBLIC_APP_ORIGIN = 'https://events.example';
+  const { state } = mockInvitationDatabase(context, 'PENDING', '2030-01-02T11:00:00.000Z', true);
+  context.after(disconnectDatabase);
+  assert.ok(state.invitation);
+  state.invitation.startsAt = new Date('2030-01-02T12:30:00Z');
+  state.invitation.endsAt = new Date('2030-01-02T13:30:00Z');
+  const token = responseToken(42, 'accept', '1'.repeat(64));
+  const url = `${await serve(createApp(), context)}/invitation-response/42/accept`;
+
+  assert.equal((await fetch(`${url}?token=${token}`)).status, 200);
+  const response = await fetch(url, { method: 'POST', body: new URLSearchParams({ token }) });
+  assert.equal(response.status, 200);
+  assert.equal(state.invitation.status, 'ACCEPTED');
 });
 
 test('expired invitations reject both preview and confirmation without writing a response', async (context) => {

@@ -1,11 +1,11 @@
 import { z } from "zod";
+import { MAX_UNSIGNED_INT } from "../../common/constants/database-limits.constants.ts";
 import { LOCAL_TIME_PATTERN } from "../../common/constants/time.constants.ts";
 import { paginationQuery } from "../../common/pagination.ts";
 import { instant } from "../../common/schemas/instant.schema.ts";
 import { resourceIdValue } from "../../common/schemas/resource-id.schema.ts";
 import { ScheduleSlotKind, ScheduleVersionStatus } from "../../generated/prisma/enums.ts";
-import { MAX_MUTATION_REVISION } from "../programs/constants/program-limits.constants.ts";
-import { completeProgram } from "../programs/programs.schema.ts";
+import { completeProgram, programRules } from "../programs/programs.schema.ts";
 import {
   MAX_ASSIGNMENTS_PER_SLOT, MAX_SCHEDULE_ASSIGNMENTS, MAX_SCHEDULE_REASON_LENGTH,
   MAX_SCHEDULE_SLOT_CONTENT_LENGTH, MAX_SCHEDULE_SLOTS, MAX_SCHEDULE_STAGE_LENGTH,
@@ -16,7 +16,7 @@ export const schedulePageQuery = paginationQuery;
 const reason = z.string().trim().min(1).max(MAX_SCHEDULE_REASON_LENGTH);
 export const localTime = z.string().regex(LOCAL_TIME_PATTERN);
 export const revisionInput = z.strictObject({
-  programRevision: z.int().min(1).max(MAX_MUTATION_REVISION),
+  programRevision: z.int().min(1).max(MAX_UNSIGNED_INT),
 });
 export const reasonInput = revisionInput.extend({ reason });
 export const createDraft = revisionInput.extend({
@@ -28,6 +28,14 @@ export const retryInput = z.strictObject({ confirmUncertainAttempt: z.int().posi
 export const programSnapshot = z.strictObject({
   program: completeProgram,
   musicCutoff: localTime.nullable(),
+});
+export const storedProgramSnapshot = programSnapshot.extend({
+  program: z.strictObject({
+    ...completeProgram.shape,
+    description: completeProgram.shape.description.or(z.literal("")).describe(
+      "An empty description in an existing snapshot must be filled in before finalization.",
+    ),
+  }).refine(programRules),
 });
 const assignment = z.strictObject({ artistId: resourceIdValue, invitationId: resourceIdValue });
 const slot = z.strictObject({

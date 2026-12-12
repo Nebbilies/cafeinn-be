@@ -18,13 +18,13 @@ import {
 import * as repo from "./event-schedules.repository.ts";
 import {
   INVALID_SLOT_CHECKS, NON_BLOCKING_DRAFT_CHECKS, PREPARATION_TIMING_CHECKS,
-  PROGRAM_AVAILABILITY_MESSAGES,
+  PROGRAM_AVAILABILITY_MESSAGES, PROGRAM_REVISION_LIMIT_MESSAGE,
 } from "./constants/event-schedules.constants.ts";
 import { check, scheduleChecks } from "./utils/schedule-checklist.ts";
-import { currentSnapshot, readSnapshot, slotsFromVersion } from "./utils/schedule-snapshot.ts";
+import { currentSnapshot, readSnapshot, slotsForReplacement, slotsFromVersion } from "./utils/schedule-snapshot.ts";
 import { confirmation } from "./utils/assignment-confirmation.ts";
 import { scheduleEmail } from "./utils/schedule-email.ts";
-import { queueNotices, sendQueued } from "./schedule-notifications.ts";
+import { queueNotices } from "./schedule-notifications.ts";
 import { cancelUnadmitted, affectedGuestEmails } from "./schedule-booking-impact.ts";
 
 type Program = Awaited<ReturnType<typeof lockProgramContext>>;
@@ -44,6 +44,7 @@ function missingProposals(version: repo.StoredVersion) {
 
 async function detailDto(tx: Transaction, version: repo.StoredVersion, revision: number) {
   const events = await repo.lifecycleAudit(tx, version.id);
+  const isDraft = version.status === "DRAFT";
   function event(action: string) {
     const item = events.find(({ action: name }) => name === action);
     return item ? { employeeId: item.employeeId, at: item.createdAt.toISOString() } : null;
@@ -53,12 +54,17 @@ async function detailDto(tx: Transaction, version: repo.StoredVersion, revision:
     slots: version.scheduleSlots.map((slot) => ({
       id: slot.id, kind: slot.kind, stage: slot.stage, content: slot.content,
       startsAt: slot.startsAt.toISOString(), endsAt: slot.endsAt.toISOString(),
-      assignments: slot.artistAssignments.map((assignment) => ({
-        artistId: assignment.artistId, invitationId: assignment.invitationId,
-        artistName: assignment.artist.stageName, artistEmail: assignment.artist.email,
-        status: version.status === "DRAFT" ? confirmation(assignment.invitation) : assignment.status,
-        effectiveStatus: assignment.invitation ? confirmation(assignment.invitation) : assignment.status,
-      })),
+      assignments: slot.artistAssignments.map((assignment) => {
+        const effectiveStatus = isDraft || assignment.invitation
+          ? confirmation(assignment.invitation)
+          : assignment.status;
+        return {
+          artistId: assignment.artistId, invitationId: assignment.invitationId,
+          artistName: assignment.artist.stageName, artistEmail: assignment.artist.email,
+          status: isDraft ? effectiveStatus : assignment.status,
+          effectiveStatus,
+        };
+      }),
     })),
     finalized: event("SCHEDULE_FINALIZED"), published: event("PROGRAM_PUBLISHED"),
   };
@@ -67,7 +73,7 @@ async function detailDto(tx: Transaction, version: repo.StoredVersion, revision:
 function requireRevision(program: Program, revision: number) {
   if (program.revision !== revision) throw new ApiError(409, "STALE_PROGRAM");
   if (program.revision >= MAX_UNSIGNED_INT)
-    throw new ApiError(409, "PROGRAM_REVISION_LIMIT", "This program has reached its revision limit.");
+    throw new ApiError(409, "PROGRAM_REVISION_LIMIT", PROGRAM_REVISION_LIMIT_MESSAGE);
   if (program.status === "CANCELLED" || program.endsAt.getTime() <= Date.now())
     throw new ApiError(409, "PROGRAM_NOT_ELIGIBLE", "Choose a current program that has not been cancelled.");
 }
@@ -142,6 +148,9 @@ async function inspect(tx: Transaction, programId: number, snapshot: Snapshot, s
 
 async function programChecks(tx: Transaction, program: Program, snapshot: Snapshot) {
   const candidate = snapshot.program;
+  if (!candidate.description) {
+    return check("PROGRAM_DESCRIPTION_REQUIRED", "FAIL", "Enter a program description before finalizing or publishing the schedule.");
+  }
   if (candidate.kind !== program.kind) {
     return check("PROGRAM_KIND_CHANGED", "FAIL", "The program type cannot be changed through a schedule.");
   }
@@ -196,10 +205,9 @@ export function create(token: string, programId: number, input: z.output<typeof 
     const draft = await repo.insertDraft(tx, programId, (latest?.version ?? 0) + 1, snapshot, input.reason);
     if (base) {
       const target = await requireVersion(tx, programId, draft.id);
-      const slots = slotsFromVersion(base).map(({ id: _id, ...slot }) => slot);
       const states = new Map(base.scheduleSlots.flatMap((slot) => slot.artistAssignments.flatMap(({ invitation }) =>
         invitation ? [[invitation.id, confirmation(invitation)] as const] : [])));
-      await repo.replaceSlots(tx, target, slots, states);
+      await repo.replaceSlots(tx, target, slotsForReplacement(base), states);
     }
     const next = await repo.bumpProgram(tx, programId);
     await audit(tx, {
@@ -270,6 +278,9 @@ export function checklist(token: string, programId: number, versionId: number) {
       ? [await programChecks(tx, program, snapshot), ...missingProposals(version),
         ...(await inspect(tx, programId, snapshot, slotsFromVersion(version))).items]
       : [check("SCHEDULE_SNAPSHOT_MISSING", "FAIL", "Save the program details in a new draft before continuing.")];
+    if (program.revision >= MAX_UNSIGNED_INT) {
+      items.push(check("PROGRAM_REVISION_LIMIT", "FAIL", PROGRAM_REVISION_LIMIT_MESSAGE));
+    }
     const latest = (await repo.latestVersion(tx, programId))?.id === versionId;
     const eligible = latest && program.status !== "CANCELLED" && program.endsAt.getTime() > Date.now() &&
       !items.some(({ status }) => status === "FAIL");
@@ -357,7 +368,7 @@ export async function transition(
     }, retired.map(({ artist }) => artist.email)));
     return { version: await detailDto(tx, await requireVersion(tx, programId, versionId), next.revision), notices };
   });
-  return { version: result.version, delivery: sendQueued(result.notices) };
+  return { version: result.version, delivery: { queued: result.notices.length } };
 }
 
 async function applyPublication(tx: Transaction, program: Program, versionId: number, snapshot: Snapshot, employeeId: number) {
@@ -372,10 +383,11 @@ async function applyPublication(tx: Transaction, program: Program, versionId: nu
     Date.parse(candidate.specialEvent?.registrationDeadline ?? "") !== Date.parse(previous.specialEvent?.registrationDeadline ?? "") ||
     Date.parse(candidate.specialEvent?.cancellationDeadline ?? "") !== Date.parse(previous.specialEvent?.cancellationDeadline ?? "")
   );
+  const now = new Date();
   const affected = program.kind === "SPECIAL" && program.status === "PUBLISHED"
-    ? await affectedGuestEmails(tx, program.id) : [];
+    ? await affectedGuestEmails(tx, program.id, now) : [];
   const cancelled = bookingTermsChanged
-    ? await cancelUnadmitted(tx, program.id, employeeId, "PROGRAM_UPDATED") : [];
+    ? await cancelUnadmitted(tx, program.id, employeeId, "PROGRAM_UPDATED", now) : [];
   const cancelledKeys = new Set(cancelled.map((email) => email.trim().toLowerCase()));
   const updated = affected.filter((email) => !cancelledKeys.has(email.trim().toLowerCase()));
   await repo.supersedePriorVersions(tx, program.id, versionId);
@@ -396,8 +408,9 @@ export async function lifecycle(
       throw new ApiError(409, "PROGRAM_DISRUPTION_UNAVAILABLE", "Choose a published program that is not already updating.");
     const artists = await activeProgramProposals(tx, programId);
     await lockArtists(tx, artists.map(({ artistId }) => artistId));
-    const guests = program.kind === "SPECIAL" ? await affectedGuestEmails(tx, programId) : [];
-    if (cancel && program.kind === "SPECIAL") await cancelUnadmitted(tx, programId, actor.id, "EVENT_CANCELLED");
+    const now = new Date();
+    const guests = program.kind === "SPECIAL" ? await affectedGuestEmails(tx, programId, now) : [];
+    if (cancel && program.kind === "SPECIAL") await cancelUnadmitted(tx, programId, actor.id, "EVENT_CANCELLED", now);
     if (cancel) await invalidateOpenProposals(tx, programId);
     const next = await repo.bumpProgram(tx, programId, cancel
       ? { status: "CANCELLED", scheduleDisruptedAt: null } : { scheduleDisruptedAt: new Date() });
@@ -414,7 +427,7 @@ export async function lifecycle(
     }, [...guests, ...artists.map(({ artist }) => artist.email)]);
     return { publicationState: cancel ? "CANCELLED" as const : "UPDATING" as const, programRevision: next.revision, notices };
   });
-  return { publicationState: result.publicationState, bookingAllowed: false, programRevision: result.programRevision, delivery: sendQueued(result.notices) };
+  return { publicationState: result.publicationState, bookingAllowed: false, programRevision: result.programRevision, delivery: { queued: result.notices.length } };
 }
 
 export async function release(token: string, programId: number, input: z.output<typeof releaseInput>) {
@@ -446,7 +459,7 @@ export async function release(token: string, programId: number, input: z.output<
     }
     return { programRevision: next.revision, notices };
   });
-  return { invitationId: input.invitationId, programRevision: result.programRevision, delivery: sendQueued(result.notices) };
+  return { invitationId: input.invitationId, programRevision: result.programRevision, delivery: { queued: result.notices.length } };
 }
 
 async function releaseDisruptsPublication(tx: Transaction, program: Program, invitationId: number) {

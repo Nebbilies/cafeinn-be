@@ -72,7 +72,7 @@ export function responseIsAvailable(
     status: string;
     deadline: Date;
     programStatus: string;
-    programEndsAt: Date;
+    performanceEndsAt: Date;
     artistStatus: string;
     artistDeletedAt: Date | null;
   },
@@ -82,7 +82,7 @@ export function responseIsAvailable(
     input.status === "PENDING" &&
     input.deadline > now &&
     input.programStatus !== "CANCELLED" &&
-    input.programEndsAt > now &&
+    input.performanceEndsAt > now &&
     input.artistStatus === "ACTIVE" &&
     input.artistDeletedAt === null
   );

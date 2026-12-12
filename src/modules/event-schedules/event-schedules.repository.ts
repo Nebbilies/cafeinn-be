@@ -1,6 +1,6 @@
 import { pageOffset, pageResult } from "../../common/pagination.ts";
 import type { Transaction } from "../../database/transaction.ts";
-import type { Prisma, ScheduleVersion } from "../../generated/prisma/client.ts";
+import type { AssignmentStatus, Prisma, ScheduleVersion } from "../../generated/prisma/client.ts";
 import type { DraftSlot, Snapshot } from "./event-schedules.schema.ts";
 import { EVENT_MUSIC_CUTOFF_SETTING } from "./constants/event-schedules.constants.ts";
 
@@ -66,29 +66,43 @@ export function bumpProgram(tx: Transaction, id: number, data: Prisma.ProgramUnc
   return tx.program.update({ where: { id }, data: { ...data, revision: { increment: 1 } } });
 }
 
-export async function replaceSlots(tx: Transaction, version: StoredVersion, slots: DraftSlot[], states: Map<number, "PENDING" | "PARTICIPATING" | "NOT_PARTICIPATING">) {
+export type DraftSlotForStorage = Omit<DraftSlot, "assignments"> & {
+  assignments: { artistId: number; invitationId: number | null }[];
+};
+
+export async function replaceSlots(tx: Transaction, version: StoredVersion, slots: DraftSlotForStorage[], states: Map<number, AssignmentStatus>) {
   const retained = new Set(slots.map(({ id }) => id));
-  for (const old of version.scheduleSlots) {
-    if (retained.has(old.id)) continue;
-    await tx.artistAssignment.deleteMany({ where: { scheduleSlotId: old.id } });
-    await tx.scheduleSlot.delete({ where: { id: old.id } });
+  const removed = version.scheduleSlots.filter(({ id }) => !retained.has(id)).map(({ id }) => id);
+  if (removed.length) {
+    await tx.artistAssignment.deleteMany({ where: { scheduleSlotId: { in: removed } } });
+    await tx.scheduleSlot.deleteMany({ where: { id: { in: removed } } });
   }
   for (const slot of slots) {
     const fields = {
       kind: slot.kind, stage: slot.stage, content: slot.content ?? null,
       startsAt: new Date(slot.startsAt), endsAt: new Date(slot.endsAt),
     };
-    const saved = slot.id === undefined
-      ? await tx.scheduleSlot.create({ data: { ...fields, scheduleVersionId: version.id } })
-      : await tx.scheduleSlot.update({ where: { id: slot.id }, data: fields });
+    const assignments = slot.assignments.map(({ artistId, invitationId }) => ({
+      artistId, invitationId,
+      status: invitationId === null ? "PENDING" : (states.get(invitationId) ?? "PENDING"),
+    }));
+    if (slot.id === undefined) {
+      await tx.scheduleSlot.create({
+        data: {
+          ...fields, scheduleVersionId: version.id,
+          ...(assignments.length && { artistAssignments: { createMany: { data: assignments } } }),
+        },
+      });
+      continue;
+    }
+    await tx.scheduleSlot.update({ where: { id: slot.id }, data: fields });
     await tx.artistAssignment.deleteMany({
-      where: { scheduleSlotId: saved.id, artistId: { notIn: slot.assignments.map(({ artistId }) => artistId) } },
+      where: { scheduleSlotId: slot.id, artistId: { notIn: slot.assignments.map(({ artistId }) => artistId) } },
     });
-    for (const { artistId, invitationId } of slot.assignments) {
-      const data = { invitationId, status: states.get(invitationId) ?? "PENDING" };
+    for (const { artistId, ...data } of assignments) {
       await tx.artistAssignment.upsert({
-        where: { scheduleSlotId_artistId: { scheduleSlotId: saved.id, artistId } },
-        update: data, create: { ...data, scheduleSlotId: saved.id, artistId },
+        where: { scheduleSlotId_artistId: { scheduleSlotId: slot.id, artistId } },
+        update: data, create: { ...data, scheduleSlotId: slot.id, artistId },
       });
     }
   }
