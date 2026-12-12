@@ -51,22 +51,20 @@ roomRoutes.delete('/:id', async (req, res) => {
 });
 
 roomRoutes.get('/:id/maintenance-impact', async (req, res) => {
-  res.json(
-    await previewMaintenanceImpact(
-      requireToken(req),
-      roomId.parse(req.params.id),
-      maintenanceImpactQuery.parse(req.query),
-    ),
-  );
+  const token = requireToken(req);
+  const id = roomId.parse(req.params.id);
+  maintenanceImpactQuery.parse(req.query);
+  res.json(await previewMaintenanceImpact(token, id));
 });
 
 roomRoutes.post('/:id/enter-maintenance', async (req, res) => {
-  await enterMaintenance(
-    requireToken(req),
-    roomId.parse(req.params.id),
-    enterMaintenanceBody.parse(req.body),
+  res.json(
+    await enterMaintenance(
+      requireToken(req),
+      roomId.parse(req.params.id),
+      enterMaintenanceBody.parse(req.body),
+    ),
   );
-  res.status(204).end();
 });
 
 roomRoutes.post('/:id/exit-maintenance', async (req, res) => {

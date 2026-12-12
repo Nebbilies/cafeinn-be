@@ -6,11 +6,10 @@ import { authorize } from '../auth/auth.service.ts';
 import {
   cancelHeldBookingForMaintenance,
   type HeldBookingMaintenanceSummary,
-  listOverlappingHeldBookings,
+  listUnexpiredHeldBookings,
   lockBookings,
   transferHeldBookingForMaintenance,
 } from '../bookings/bookings.public.ts';
-import type { TimeWindow } from '../../common/utils/time-interval.ts';
 import {
   ROOMS_MANAGE_PERMISSION,
   STUDY_ROOM_ENTITY_TYPE,
@@ -34,8 +33,9 @@ import {
   hasFutureRoomBooking,
   hasHalfOpenTargetConflict,
   hasOutstandingRoomRentalCharge,
+  hasRoomRentalHistory,
   hasUnclosedCheckedInBooking,
-  listOverlappingActiveRentals,
+  listActiveRoomRentals,
   listStudyRoomsPage,
   softDeleteStudyRoomRecord,
   studyRoomAuditState,
@@ -47,7 +47,6 @@ import {
 import type {
   CreateStudyRoomInput,
   EnterMaintenanceInput,
-  MaintenanceImpactQuery,
   MaintenanceResolutionInput,
   PatchStudyRoomInput,
   RoomListQuery,
@@ -175,6 +174,10 @@ export function deleteRoom(token: string, id: number) {
       throw new ApiError(409, 'ROOM_HAS_OUTSTANDING_CHARGE');
     }
 
+    if (await hasRoomRentalHistory(tx, id)) {
+      throw new ApiError(409, 'ROOM_HAS_RENTAL_HISTORY');
+    }
+
     const deleted = await softDeleteStudyRoomRecord(tx, id, now);
     await audit(tx, {
       employeeId: actor.id,
@@ -192,23 +195,20 @@ export function deleteRoom(token: string, id: number) {
   });
 }
 
-export function previewMaintenanceImpact(
-  token: string,
-  id: number,
-  query: MaintenanceImpactQuery,
-) {
+function manualContactPhone(booking: HeldBookingMaintenanceSummary): string | null {
+  return booking.email?.trim() ? null : booking.phone;
+}
+
+export function previewMaintenanceImpact(token: string, id: number) {
   return transaction(async (tx) => {
     await authorize(tx, token, ROOMS_MANAGE_PERMISSION);
     const room = await findLiveStudyRoom(tx, id);
     if (!room) throw new ApiError(404, 'ROOM_NOT_FOUND');
 
-    const window: TimeWindow = {
-      start: new Date(query.windowStart),
-      end: new Date(query.windowEnd),
-    };
+    const now = new Date();
     const [bookings, rentals] = await Promise.all([
-      listOverlappingHeldBookings(tx, id, window),
-      listOverlappingActiveRentals(tx, id, window.end),
+      listUnexpiredHeldBookings(tx, id, now),
+      listActiveRoomRentals(tx, id),
     ]);
 
     return {
@@ -218,11 +218,10 @@ export function previewMaintenanceImpact(
         name: room.name,
         status: room.status,
       },
-      windowStart: window.start.toISOString(),
-      windowEnd: window.end.toISOString(),
       bookings: bookings.map((booking) => ({
         id: booking.id,
         contactName: booking.contactName,
+        manualContactPhone: manualContactPhone(booking),
         guestCount: booking.guestCount,
         expectedCheckinAt: booking.expectedCheckinAt.toISOString(),
         expectedCheckoutAt: booking.expectedCheckoutAt.toISOString(),
@@ -296,6 +295,15 @@ async function applyMaintenanceResolution(
   };
 }
 
+type ManualMaintenanceContact = {
+  bookingId: number;
+  contactName: string;
+  phone: string;
+} & (
+  | { action: 'CANCEL' }
+  | { action: 'TRANSFER'; targetRoomId: number }
+);
+
 /** Applies resolutions sequentially so later transfers see earlier in-batch transfers. */
 async function applyMaintenanceResolutions(
   tx: Transaction,
@@ -303,31 +311,42 @@ async function applyMaintenanceResolutions(
   actorId: number,
   resolutions: readonly MaintenanceResolutionInput[],
   affectedById: ReadonlyMap<number, HeldBookingMaintenanceSummary>,
-): Promise<MaintenanceNotificationItem[]> {
+) {
   const notifications: MaintenanceNotificationItem[] = [];
+  const manualContacts: ManualMaintenanceContact[] = [];
   for (const resolution of resolutions) {
     const booking = affectedById.get(resolution.bookingId);
     if (!booking) throw new ApiError(409, 'ROOM_MAINTENANCE_PLAN_CHANGED');
     // Sequential execution is required so later transfers see earlier in-batch transfers on the same transaction.
     const item = await applyMaintenanceResolution(tx, sourceRoom, actorId, resolution, booking); // NOSONAR
-    notifications.push(item);
+    const phone = manualContactPhone(booking);
+    if (phone === null) {
+      notifications.push(item);
+    } else {
+      const contact = { bookingId: booking.id, contactName: booking.contactName, phone };
+      manualContacts.push(
+        resolution.action === 'TRANSFER'
+          ? { ...contact, action: 'TRANSFER', targetRoomId: resolution.targetRoomId }
+          : { ...contact, action: 'CANCEL' },
+      );
+    }
   }
-  return notifications;
+  return { notifications, manualContacts };
 }
 
 async function lockAndVerifyAffectedBookings(
   tx: Transaction,
   roomId: number,
-  window: TimeWindow,
   resolutions: readonly MaintenanceResolutionInput[],
 ): Promise<Map<number, HeldBookingMaintenanceSummary>> {
-  const initialAffected = await listOverlappingHeldBookings(tx, roomId, window);
+  const now = new Date();
+  const initialAffected = await listUnexpiredHeldBookings(tx, roomId, now);
   await lockBookings(tx, [
     ...initialAffected.map((booking) => booking.id),
     ...resolutions.map((resolution) => resolution.bookingId),
   ]);
 
-  const affected = await listOverlappingHeldBookings(tx, roomId, window);
+  const affected = await listUnexpiredHeldBookings(tx, roomId, now);
   const affectedById = new Map(affected.map((booking) => [booking.id, booking]));
   const matches =
     affectedById.size === resolutions.length &&
@@ -340,22 +359,18 @@ export async function enterMaintenance(
   token: string,
   id: number,
   input: EnterMaintenanceInput,
-): Promise<void> {
+): Promise<{ manualContacts: ManualMaintenanceContact[] }> {
   const selfTransfer = input.resolutions.some(
     (resolution) =>
       resolution.action === 'TRANSFER' && resolution.targetRoomId === id,
   );
   if (selfTransfer) throw new ApiError(400, 'INVALID_INPUT');
 
-  const window: TimeWindow = {
-    start: new Date(input.windowStart),
-    end: new Date(input.windowEnd),
-  };
   const targetRoomIds = input.resolutions
     .filter((item) => item.action === 'TRANSFER')
     .map((item) => item.targetRoomId);
 
-  const notifications = await transaction(async (tx) => {
+  const { notifications, manualContacts } = await transaction(async (tx) => {
     const actor = await authorize(tx, token, ROOMS_MANAGE_PERMISSION);
     await lockRooms(tx, [id, ...targetRoomIds]);
 
@@ -365,22 +380,15 @@ export async function enterMaintenance(
       throw new ApiError(409, 'ROOM_ALREADY_IN_MAINTENANCE');
     }
 
-    const affectedById = await lockAndVerifyAffectedBookings(
-      tx,
-      id,
-      window,
-      input.resolutions,
-    );
-
-    const activeRentals = await listOverlappingActiveRentals(tx, id, window.end);
     if (
-      activeRentals.length > 0 ||
-      (await hasUnclosedCheckedInBooking(tx, id, window))
+      (await hasActiveRoomRental(tx, id)) ||
+      (await hasUnclosedCheckedInBooking(tx, id))
     ) {
       throw new ApiError(409, 'ROOM_IN_USE');
     }
 
-    const plannedNotifications = await applyMaintenanceResolutions(
+    const affectedById = await lockAndVerifyAffectedBookings(tx, id, input.resolutions);
+    const contacts = await applyMaintenanceResolutions(
       tx,
       sourceRoom,
       actor.id,
@@ -397,15 +405,14 @@ export async function enterMaintenance(
       details: {
         before: { status: sourceRoom.status },
         after: { status: 'MAINTENANCE' },
-        windowStart: window.start.toISOString(),
-        windowEnd: window.end.toISOString(),
       },
     });
 
-    return plannedNotifications;
+    return contacts;
   });
 
   await notifyMaintenanceCustomers(id, notifications);
+  return { manualContacts };
 }
 
 export function exitMaintenance(token: string, id: number) {

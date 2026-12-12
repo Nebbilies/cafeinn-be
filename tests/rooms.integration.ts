@@ -10,7 +10,7 @@ import { type Transaction, transaction } from '../src/database/transaction.ts';
 import { hashPassword } from '../src/modules/auth/auth-password.ts';
 import {
   cancelHeldBookingForMaintenance,
-  listOverlappingHeldBookings,
+  listUnexpiredHeldBookings,
   lockBookings,
   transferHeldBookingForMaintenance,
 } from '../src/modules/bookings/bookings.public.ts';
@@ -537,11 +537,12 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
     where: { key: `rooms.${roomA.id}.rounding_minutes` },
   });
 
-  // --- 3. Bookings maintenance seam & preview (both boundaries, rentals, ordering, empty) ---
+  // --- 3. Immediate maintenance impact (unexpired bookings, active rentals, contact details) ---
   const futureDay = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000)
     .toISOString()
     .slice(0, 10);
-  const atFutureUtc = (time: string) => new Date(`${futureDay}T${time}.000Z`);
+  const atFutureUtc = (time: string, daysLater = 0) =>
+    new Date(Date.parse(`${futureDay}T${time}.000Z`) + daysLater * 86_400_000);
   const winStart = atFutureUtc('10:00:00');
   const winEnd = atFutureUtc('14:00:00');
 
@@ -563,7 +564,6 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
       roomId: roomA.id,
       contactName: 'Middle Guest',
       phone: '0900000011',
-      email: 'bob@example.test',
       channel: 'STAFF_ASSISTED',
       guestCount: 4,
       expectedCheckinAt: atFutureUtc('11:00:00'),
@@ -608,28 +608,41 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
       status: 'NO_SHOW',
     },
   });
+  const farBooking = await db.roomBooking.create({
+    data: {
+      roomId: roomA.id,
+      contactName: 'Later Phone Guest',
+      phone: '0900000012',
+      channel: 'STAFF_ASSISTED',
+      guestCount: 2,
+      expectedCheckinAt: atFutureUtc('14:01:00', 7),
+      expectedCheckoutAt: atFutureUtc('16:00:00', 7),
+      status: 'HELD',
+    },
+  });
+  const transferFarBooking = {
+    bookingId: farBooking.id,
+    action: 'TRANSFER',
+    targetRoomId: roomB.id,
+  } as const;
   await db.roomBooking.create({
     data: {
       roomId: roomA.id,
-      contactName: 'Disjoint Later',
-      phone: '0900000012',
-      email: 'carol@example.test',
+      contactName: 'Expired Hold',
+      phone: '0900000016',
       channel: 'ONLINE',
       guestCount: 2,
-      expectedCheckinAt: atFutureUtc('14:01:00'),
-      expectedCheckoutAt: atFutureUtc('16:00:00'),
+      expectedCheckinAt: new Date(Date.now() - 2 * 86_400_000),
+      expectedCheckoutAt: new Date(Date.now() - 86_400_000),
       status: 'HELD',
     },
   });
 
   await transaction(async (tx) => {
-    const overlapping = await listOverlappingHeldBookings(tx, roomA.id, {
-      start: winStart,
-      end: winEnd,
-    });
+    const unexpired = await listUnexpiredHeldBookings(tx, roomA.id, new Date());
     assert.deepEqual(
-      overlapping.map((b) => b.id),
-      [bookingBoundaryStart.id, bookingMiddle.id, bookingBoundaryEnd.id],
+      unexpired.map((booking) => booking.id),
+      [bookingBoundaryStart.id, bookingMiddle.id, bookingBoundaryEnd.id, farBooking.id],
     );
     await lockBookings(tx, [
       bookingBoundaryEnd.id,
@@ -642,7 +655,7 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
   const emptyImpact = await requestJson(
     base,
     'GET',
-    `/api/v1/rooms/${roomSmall.id}/maintenance-impact?windowStart=${winStart.toISOString()}&windowEnd=${winEnd.toISOString()}`,
+    `/api/v1/rooms/${roomSmall.id}/maintenance-impact`,
     adminSession.cookie,
   );
   assert.equal(emptyImpact.status, 200);
@@ -653,10 +666,19 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
   const impactForbidden = await requestJson(
     base,
     'GET',
-    `/api/v1/rooms/${roomA.id}/maintenance-impact?windowStart=${winStart.toISOString()}&windowEnd=${winEnd.toISOString()}`,
+    `/api/v1/rooms/${roomA.id}/maintenance-impact`,
     staffSession.cookie,
   );
   assert.equal(impactForbidden.status, 403);
+
+  const enterForbidden = await requestJson(
+    base,
+    'POST',
+    `/api/v1/rooms/${roomA.id}/enter-maintenance`,
+    staffSession.cookie,
+    { resolutions: [] },
+  );
+  assert.equal(enterForbidden.status, 403);
 
   // Add one active walk-in rental and one active booking-linked rental to test preview effective contact & ordering
   const linkedBooking = await db.roomBooking.create({
@@ -700,12 +722,20 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
   const impactRes = await requestJson(
     base,
     'GET',
-    `/api/v1/rooms/${roomA.id}/maintenance-impact?windowStart=${winStart.toISOString()}&windowEnd=${winEnd.toISOString()}`,
+    `/api/v1/rooms/${roomA.id}/maintenance-impact`,
     adminSession.cookie,
   );
   assert.equal(impactRes.status, 200);
-  assert.equal(impactRes.body.bookings.length, 3);
-  assert.equal('phone' in impactRes.body.bookings[0], false);
+  assert.deepEqual(
+    impactRes.body.bookings.map((booking: { id: number; manualContactPhone: string | null }) =>
+      [booking.id, booking.manualContactPhone]),
+    [
+      [bookingBoundaryStart.id, null],
+      [bookingMiddle.id, '0900000011'],
+      [bookingBoundaryEnd.id, null],
+      [farBooking.id, '0900000012'],
+    ],
+  );
   assert.equal('email' in impactRes.body.bookings[0], false);
   assert.deepEqual(
     impactRes.body.rentals.map((r: { contactName: string }) => r.contactName),
@@ -718,18 +748,14 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
     'POST',
     `/api/v1/rooms/${roomA.id}/enter-maintenance`,
     adminSession.cookie,
-    {
-      windowStart: winStart.toISOString(),
-      windowEnd: winEnd.toISOString(),
-      resolutions: [
-        { bookingId: bookingBoundaryStart.id, action: 'CANCEL', reason: 'test' },
-        { bookingId: bookingMiddle.id, action: 'CANCEL', reason: 'test' },
-        { bookingId: bookingBoundaryEnd.id, action: 'CANCEL', reason: 'test' },
-      ],
-    },
+    { resolutions: [] },
   );
   assert.equal(inUseEnter.status, 409);
   assert.equal(inUseEnter.body.error.code, 'ROOM_IN_USE');
+  assert.equal(
+    (await db.studyRoom.findUniqueOrThrow({ where: { id: roomA.id } })).status,
+    'ACTIVE',
+  );
 
   // Checkout both active rentals so roomA is no longer in use by rentals
   await db.roomRental.updateMany({
@@ -759,15 +785,7 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
     'POST',
     `/api/v1/rooms/${roomA.id}/enter-maintenance`,
     adminSession.cookie,
-    {
-      windowStart: winStart.toISOString(),
-      windowEnd: winEnd.toISOString(),
-      resolutions: [
-        { bookingId: bookingBoundaryStart.id, action: 'CANCEL', reason: 'test' },
-        { bookingId: bookingMiddle.id, action: 'CANCEL', reason: 'test' },
-        { bookingId: bookingBoundaryEnd.id, action: 'CANCEL', reason: 'test' },
-      ],
-    },
+    { resolutions: [] },
   );
   assert.equal(unclosedInUse.status, 409);
   assert.equal(unclosedInUse.body.error.code, 'ROOM_IN_USE');
@@ -777,22 +795,26 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
   });
 
   // --- 4. Enter maintenance validation, conflicts, rollback, and checked-out regression ---
-  // Stale plan -> 409 ROOM_MAINTENANCE_PLAN_CHANGED
+  // Omitting a later booking leaves the plan incomplete.
   const staleEnter = await requestJson(
     base,
     'POST',
     `/api/v1/rooms/${roomA.id}/enter-maintenance`,
     adminSession.cookie,
     {
-      windowStart: winStart.toISOString(),
-      windowEnd: winEnd.toISOString(),
       resolutions: [
-        { bookingId: bookingBoundaryStart.id, action: 'CANCEL', reason: 'Only one' },
+        { bookingId: bookingBoundaryStart.id, action: 'CANCEL', reason: 'Maintenance' },
+        { bookingId: bookingMiddle.id, action: 'CANCEL', reason: 'Maintenance' },
+        { bookingId: bookingBoundaryEnd.id, action: 'CANCEL', reason: 'Maintenance' },
       ],
     },
   );
   assert.equal(staleEnter.status, 409);
   assert.equal(staleEnter.body.error.code, 'ROOM_MAINTENANCE_PLAN_CHANGED');
+  assert.equal(
+    (await db.studyRoom.findUniqueOrThrow({ where: { id: roomA.id } })).status,
+    'ACTIVE',
+  );
 
   // Target capacity exceeded -> 409 ROOM_CAPACITY_EXCEEDED and rolls back earlier resolution
   const capExceeded = await requestJson(
@@ -801,12 +823,11 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
     `/api/v1/rooms/${roomA.id}/enter-maintenance`,
     adminSession.cookie,
     {
-      windowStart: winStart.toISOString(),
-      windowEnd: winEnd.toISOString(),
       resolutions: [
         { bookingId: bookingBoundaryStart.id, action: 'CANCEL', reason: 'Rolled back' },
         { bookingId: bookingMiddle.id, action: 'TRANSFER', targetRoomId: roomSmall.id },
         { bookingId: bookingBoundaryEnd.id, action: 'CANCEL', reason: 'Rolled back' },
+        transferFarBooking,
       ],
     },
   );
@@ -825,12 +846,11 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
     `/api/v1/rooms/${roomA.id}/enter-maintenance`,
     adminSession.cookie,
     {
-      windowStart: winStart.toISOString(),
-      windowEnd: winEnd.toISOString(),
       resolutions: [
         { bookingId: bookingBoundaryStart.id, action: 'TRANSFER', targetRoomId: roomC.id },
         { bookingId: bookingMiddle.id, action: 'CANCEL', reason: 'AC servicing' },
         { bookingId: bookingBoundaryEnd.id, action: 'CANCEL', reason: 'AC servicing' },
+        transferFarBooking,
       ],
     },
   );
@@ -856,12 +876,11 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
     `/api/v1/rooms/${roomA.id}/enter-maintenance`,
     adminSession.cookie,
     {
-      windowStart: winStart.toISOString(),
-      windowEnd: winEnd.toISOString(),
       resolutions: [
         { bookingId: bookingBoundaryStart.id, action: 'TRANSFER', targetRoomId: roomB.id },
         { bookingId: bookingMiddle.id, action: 'TRANSFER', targetRoomId: roomB.id },
         { bookingId: bookingBoundaryEnd.id, action: 'CANCEL', reason: 'test' },
+        transferFarBooking,
       ],
     },
   );
@@ -891,13 +910,12 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
     `/api/v1/rooms/${roomA.id}/enter-maintenance`,
     adminSession.cookie,
     {
-      windowStart: winStart.toISOString(),
-      windowEnd: winEnd.toISOString(),
       resolutions: [
         { bookingId: bookingBoundaryStart.id, action: 'CANCEL', reason: 'test' },
         { bookingId: bookingMiddle.id, action: 'TRANSFER', targetRoomId: roomB.id },
         { bookingId: overlapHelper.id, action: 'TRANSFER', targetRoomId: roomB.id },
         { bookingId: bookingBoundaryEnd.id, action: 'CANCEL', reason: 'test' },
+        transferFarBooking,
       ],
     },
   );
@@ -950,7 +968,7 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
     },
   });
 
-  // Enter maintenance over HTTP while SMTP delivery fails: the 204 commit stands and is not rolled back
+  // SMTP failure leaves the committed maintenance result and manual contacts available.
   const { result: enterWithFailingMail, connections: smtpConnections } =
     await withDroppingSmtp(() =>
       requestJson(
@@ -959,17 +977,35 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
         `/api/v1/rooms/${roomA.id}/enter-maintenance`,
         adminSession.cookie,
         {
-          windowStart: winStart.toISOString(),
-          windowEnd: winEnd.toISOString(),
           resolutions: [
             { bookingId: bookingBoundaryStart.id, action: 'TRANSFER', targetRoomId: roomB.id },
             { bookingId: bookingMiddle.id, action: 'CANCEL', reason: 'AC servicing' },
             { bookingId: bookingBoundaryEnd.id, action: 'TRANSFER', targetRoomId: roomB.id },
+            transferFarBooking,
           ],
         },
       ),
     );
-  assert.equal(enterWithFailingMail.status, 204);
+  assert.equal(enterWithFailingMail.status, 200);
+  assert.deepEqual(enterWithFailingMail.body.manualContacts, [
+    {
+      bookingId: bookingMiddle.id,
+      contactName: 'Middle Guest',
+      phone: '0900000011',
+      action: 'CANCEL',
+    },
+    {
+      bookingId: farBooking.id,
+      contactName: 'Later Phone Guest',
+      phone: '0900000012',
+      action: 'TRANSFER',
+      targetRoomId: roomB.id,
+    },
+  ]);
+  assert.equal(
+    (await db.roomBooking.findUniqueOrThrow({ where: { id: farBooking.id } })).roomId,
+    roomB.id,
+  );
   assert.ok(smtpConnections >= 1, 'Expected post-commit notifier to attempt SMTP delivery');
 
   assert.equal(
@@ -1070,8 +1106,6 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
   }
 
   const enterSmallBody = {
-    windowStart: winStart.toISOString(),
-    windowEnd: winEnd.toISOString(),
     resolutions: [],
   };
   let firstEnterSmall: ReturnType<typeof requestJson> | undefined;
@@ -1109,7 +1143,7 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
     ]);
     assert.deepEqual(
       [maintRace1.status, maintRace2.status].sort((a, b) => a - b),
-      [204, 409],
+      [200, 409],
     );
     const maintConflict = maintRace1.status === 409 ? maintRace1.body : maintRace2.body;
     assert.equal(maintConflict.error.code, 'ROOM_ALREADY_IN_MAINTENANCE');
@@ -1123,12 +1157,12 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
     await secondEnterSmall?.catch(() => {});
   }
 
-  // --- 5. Soft delete guards (future booking, active rental, outstanding charges, historical allowed) ---
-  // roomA has future disjoint HELD booking -> 409 ROOM_HAS_FUTURE_BOOKING
+  // --- 5. Soft delete guards and rental history ---
+  // roomB has upcoming HELD bookings -> 409 ROOM_HAS_FUTURE_BOOKING
   const delFuture = await requestJson(
     base,
     'DELETE',
-    `/api/v1/rooms/${roomA.id}`,
+    `/api/v1/rooms/${roomB.id}`,
     adminSession.cookie,
   );
   assert.equal(delFuture.status, 409);
@@ -1197,15 +1231,32 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
   assert.equal(delUnlinkedCharge.status, 409);
   assert.equal(delUnlinkedCharge.body.error.code, 'ROOM_HAS_OUTSTANDING_CHARGE');
 
-  // Settle rental + add historical cancelled & no-show bookings -> soft delete succeeds (204)
+  // A settled rental still prevents room deletion.
   await db.roomRental.update({
     where: { id: roomCRental.id },
     data: { roomChargeOrderId: paidOrder.id },
   });
+  const delC = await requestJson(
+    base,
+    'DELETE',
+    `/api/v1/rooms/${roomC.id}`,
+    adminSession.cookie,
+  );
+  assert.equal(delC.status, 409);
+  assert.equal(delC.body.error.code, 'ROOM_HAS_RENTAL_HISTORY');
+  const retained = await requestJson(
+    base,
+    'GET',
+    `/api/v1/rooms/${roomC.id}`,
+    adminSession.cookie,
+  );
+  assert.equal(retained.status, 200);
+
+  // Cancelled and no-show bookings without a rental do not block deletion.
   await db.roomBooking.createMany({
     data: [
       {
-        roomId: roomC.id,
+        roomId: roomSmall.id,
         contactName: 'Hist Cancelled',
         phone: '0900000078',
         channel: 'ONLINE',
@@ -1215,7 +1266,7 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
         status: 'CANCELLED',
       },
       {
-        roomId: roomC.id,
+        roomId: roomSmall.id,
         contactName: 'Hist NoShow',
         phone: '0900000079',
         channel: 'ONLINE',
@@ -1227,19 +1278,19 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
     ],
   });
 
-  const delC = await requestJson(
+  const deletedUnused = await requestJson(
     base,
     'DELETE',
-    `/api/v1/rooms/${roomC.id}`,
+    `/api/v1/rooms/${roomSmall.id}`,
     adminSession.cookie,
   );
-  assert.equal(delC.status, 204);
+  assert.equal(deletedUnused.status, 204);
 
   // Soft-deleted room is excluded from list, detail, and public seam, and its code stays reserved
   const listAfterDelete = await requestJson(
     base,
     'GET',
-    '/api/v1/rooms?search=R103',
+    '/api/v1/rooms?search=R104',
     staffSession.cookie,
   );
   assert.equal(listAfterDelete.status, 200);
@@ -1248,18 +1299,18 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
   const detailDeleted = await requestJson(
     base,
     'GET',
-    `/api/v1/rooms/${roomC.id}`,
+    `/api/v1/rooms/${roomSmall.id}`,
     adminSession.cookie,
   );
   assert.equal(detailDeleted.status, 404);
   assert.equal(detailDeleted.body.error.code, 'ROOM_NOT_FOUND');
 
   await assert.rejects(
-    () => transaction((tx) => lockRoomContext(tx, roomC.id)),
+    () => transaction((tx) => lockRoomContext(tx, roomSmall.id)),
     (err) => err instanceof ApiError && err.code === 'ROOM_NOT_FOUND',
   );
   await assert.rejects(
-    () => transaction((tx) => readEffectiveRoomPricing(tx, roomC.id)),
+    () => transaction((tx) => readEffectiveRoomPricing(tx, roomSmall.id)),
     (err) => err instanceof ApiError && err.code === 'ROOM_NOT_FOUND',
   );
 
@@ -1269,7 +1320,7 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
     '/api/v1/rooms',
     adminSession.cookie,
     {
-      code: 'R103',
+      code: 'R104',
       name: 'Reused Code',
       capacity: 4,
       hourlyRate: 50_000,
@@ -1311,8 +1362,9 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
     (row) =>
       row.action === 'RECORD_UPDATED' &&
       row.entityType === 'study_rooms' &&
-      (row.details as { windowStart?: string } | null)?.windowStart ===
-        winStart.toISOString(),
+      (row.entityKey as { id?: number } | null)?.id === roomA.id &&
+      (row.details as { after?: { status?: string } } | null)?.after?.status ===
+        'MAINTENANCE',
   );
   assert.ok(enterAudit);
   assert.equal(enterAudit.employeeId, admin.id);
@@ -1320,8 +1372,6 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
   assert.deepEqual(enterAudit.details, {
     before: { status: 'ACTIVE' },
     after: { status: 'MAINTENANCE' },
-    windowStart: winStart.toISOString(),
-    windowEnd: winEnd.toISOString(),
   });
 
   // RECORD_CREATED from POST /api/v1/rooms
@@ -1381,7 +1431,7 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
   );
   assert.ok(softDeleteAudit);
   assert.equal(softDeleteAudit.employeeId, admin.id);
-  assert.deepEqual(softDeleteAudit.entityKey, { id: roomC.id });
+  assert.deepEqual(softDeleteAudit.entityKey, { id: roomSmall.id });
   const delDetails = softDeleteAudit.details as {
     before: { deleted_at: string | null };
     after: { status: string; deleted_at: string };

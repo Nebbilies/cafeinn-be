@@ -1,12 +1,11 @@
 import { ApiError } from '../../common/api-error.ts';
 import { audit } from '../../common/audit/audit.ts';
 import type { Transaction } from '../../database/transaction.ts';
-import type { TimeWindow } from '../../common/utils/time-interval.ts';
 import { ROOM_BOOKING_ENTITY_TYPE } from './bookings.constants.ts';
 import {
   cancelRoomBookingRecord,
   findRoomBookingForMaintenance,
-  listOverlappingHeldBookingRows,
+  listUnexpiredHeldBookingRows,
   lockRoomBookings,
   type MaintenanceBookingRow,
   updateRoomBookingRoomRecord,
@@ -18,6 +17,7 @@ export type HeldBookingMaintenanceSummary = {
   roomId: number;
   contactName: string;
   email: string | null;
+  phone: string;
   guestCount: number;
   expectedCheckinAt: Date;
   expectedCheckoutAt: Date;
@@ -31,19 +31,20 @@ function toMaintenanceSummary(
     roomId: row.roomId,
     contactName: row.contactName,
     email: row.email,
+    phone: row.phone,
     guestCount: row.guestCount,
     expectedCheckinAt: row.expectedCheckinAt,
     expectedCheckoutAt: row.expectedCheckoutAt,
   };
 }
 
-/** Lists HELD bookings for a room overlapping the inclusive window `window.start..window.end`. */
-export async function listOverlappingHeldBookings(
+/** Lists HELD bookings whose scheduled checkout has not passed. */
+export async function listUnexpiredHeldBookings(
   tx: Transaction,
   roomId: number,
-  window: TimeWindow,
+  now: Date,
 ): Promise<HeldBookingMaintenanceSummary[]> {
-  const rows = await listOverlappingHeldBookingRows(tx, roomId, window);
+  const rows = await listUnexpiredHeldBookingRows(tx, roomId, now);
   return rows.map(toMaintenanceSummary);
 }
 

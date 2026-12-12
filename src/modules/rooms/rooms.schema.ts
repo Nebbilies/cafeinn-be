@@ -1,7 +1,6 @@
 import { z } from 'zod';
 import { ApiError } from '../../common/api-error.ts';
 import { paginationQuery } from '../../common/pagination.ts';
-import { instant } from '../../common/schemas/instant.schema.ts';
 import { positiveIntId } from '../../common/schemas/positive-int-id.schema.ts';
 import { resourceIdValue } from '../../common/schemas/resource-id.schema.ts';
 import { maintenanceCancellationReason } from '../bookings/bookings.schema.ts';
@@ -55,19 +54,7 @@ export const listRoomsQuery = paginationQuery
   .safeExtend(roomListParameters)
   .strict();
 
-export const maintenanceWindowParameters = {
-  windowStart: instant,
-  windowEnd: instant,
-};
-
-function hasValidWindow(input: { windowStart: string; windowEnd: string }) {
-  return Date.parse(input.windowStart) < Date.parse(input.windowEnd);
-}
-
-export const maintenanceImpactQuery = z
-  .object(maintenanceWindowParameters)
-  .strict()
-  .refine(hasValidWindow);
+export const maintenanceImpactQuery = z.strictObject({});
 
 const transferResolution = z
   .object({
@@ -92,11 +79,9 @@ export const maintenanceResolution = z.discriminatedUnion('action', [
 
 export const enterMaintenanceBody = z
   .object({
-    ...maintenanceWindowParameters,
     resolutions: z.array(maintenanceResolution),
   })
   .strict()
-  .refine(hasValidWindow)
   .refine((input) => {
     const seen = new Set<number>();
     for (const item of input.resolutions) {
@@ -124,6 +109,5 @@ export function parseRoundingMinutesSetting(raw: string): number {
 export type CreateStudyRoomInput = z.infer<typeof createStudyRoom>;
 export type PatchStudyRoomInput = z.infer<typeof patchStudyRoom>;
 export type RoomListQuery = z.infer<typeof listRoomsQuery>;
-export type MaintenanceImpactQuery = z.infer<typeof maintenanceImpactQuery>;
 export type MaintenanceResolutionInput = z.infer<typeof maintenanceResolution>;
 export type EnterMaintenanceInput = z.infer<typeof enterMaintenanceBody>;

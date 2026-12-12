@@ -284,6 +284,17 @@ export async function hasOutstandingRoomRentalCharge(
   return row !== null;
 }
 
+export async function hasRoomRentalHistory(
+  tx: Transaction,
+  roomId: number,
+): Promise<boolean> {
+  const row = await tx.roomRental.findFirst({
+    where: { roomId },
+    select: { id: true },
+  });
+  return row !== null;
+}
+
 export type ActiveRentalImpactRow = {
   id: number;
   contactName: string;
@@ -292,17 +303,14 @@ export type ActiveRentalImpactRow = {
   expectedCheckoutAt: Date;
 };
 
-/** Active rentals are open-ended until checkout, so any checked in at or before windowEnd overlaps. */
-export async function listOverlappingActiveRentals(
+export async function listActiveRoomRentals(
   tx: Transaction,
   roomId: number,
-  windowEnd: Date,
 ): Promise<ActiveRentalImpactRow[]> {
   const rows = await tx.roomRental.findMany({
     where: {
       roomId,
       checkedOutAt: null,
-      checkedInAt: { lte: windowEnd },
     },
     orderBy: [{ checkedInAt: 'asc' }, { id: 'asc' }],
     select: {
@@ -326,14 +334,11 @@ export async function listOverlappingActiveRentals(
 export async function hasUnclosedCheckedInBooking(
   tx: Transaction,
   roomId: number,
-  window: TimeWindow,
 ): Promise<boolean> {
   const row = await tx.roomBooking.findFirst({
     where: {
       roomId,
       status: 'CHECKED_IN',
-      expectedCheckinAt: { lte: window.end },
-      expectedCheckoutAt: { gte: window.start },
       roomRentals: { none: { checkedOutAt: { not: null } } },
     },
     select: { id: true },

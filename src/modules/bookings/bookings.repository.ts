@@ -1,12 +1,12 @@
 import { Prisma } from '../../generated/prisma/client.ts';
 import type { Transaction } from '../../database/transaction.ts';
-import type { TimeWindow } from '../../common/utils/time-interval.ts';
 
 const maintenanceBookingSelect = {
   id: true,
   roomId: true,
   contactName: true,
   email: true,
+  phone: true,
   guestCount: true,
   expectedCheckinAt: true,
   expectedCheckoutAt: true,
@@ -30,17 +30,16 @@ export async function lockRoomBookings(
   `;
 }
 
-export function listOverlappingHeldBookingRows(
+export function listUnexpiredHeldBookingRows(
   tx: Transaction,
   roomId: number,
-  window: TimeWindow,
+  now: Date,
 ): Promise<MaintenanceBookingRow[]> {
   return tx.roomBooking.findMany({
     where: {
       roomId,
       status: 'HELD',
-      expectedCheckinAt: { lte: window.end },
-      expectedCheckoutAt: { gte: window.start },
+      expectedCheckoutAt: { gt: now },
     },
     orderBy: [{ expectedCheckinAt: 'asc' }, { id: 'asc' }],
     select: maintenanceBookingSelect,

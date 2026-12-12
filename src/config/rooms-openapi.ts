@@ -17,7 +17,6 @@ import {
 import {
   createStudyRoom,
   enterMaintenanceBody,
-  maintenanceWindowParameters,
   patchStudyRoom,
   roomListParameters,
 } from '../modules/rooms/rooms.schema.ts';
@@ -44,13 +43,12 @@ const maintenanceImpactOutput = z.object({
     name: z.string(),
     status: z.enum(ROOM_STATUSES),
   }),
-  windowStart: z.iso.datetime(),
-  windowEnd: z.iso.datetime(),
   bookings: z.array(
     z.object({
       id: z.int(),
       contactName: z.string(),
       guestCount: z.int().min(1).max(MAX_ROOM_CAPACITY),
+      manualContactPhone: z.string().nullable(),
       expectedCheckinAt: z.iso.datetime(),
       expectedCheckoutAt: z.iso.datetime(),
     }),
@@ -66,6 +64,19 @@ const maintenanceImpactOutput = z.object({
   ),
 });
 
+const manualContact = z.object({
+  bookingId: z.int(),
+  contactName: z.string(),
+  phone: z.string(),
+});
+
+const enterMaintenanceOutput = z.object({
+  manualContacts: z.array(z.discriminatedUnion('action', [
+    manualContact.extend({ action: z.literal('CANCEL') }),
+    manualContact.extend({ action: z.literal('TRANSFER'), targetRoomId: z.int() }),
+  ])),
+});
+
 const error = z.object({
   error: z.object({ code: z.string(), message: z.string() }),
 });
@@ -76,11 +87,6 @@ const roomListQueryDescriptions = {
   search: 'Partial study-room code or name.',
   status: 'Filter by room status (ACTIVE or MAINTENANCE).',
   sort: 'Sort by ID, code, name, or hourly rate. Equal values are ordered by ascending room ID.',
-};
-
-const maintenanceWindowDescriptions = {
-  windowStart: 'Inclusive maintenance window start timestamp (ISO 8601).',
-  windowEnd: 'Inclusive maintenance window end timestamp (ISO 8601).',
 };
 
 function content(schema: z.ZodType, io: 'input' | 'output' = 'output') {
@@ -144,22 +150,22 @@ const roomDeleteErrorDescriptions: Record<number, string> = {
   401: 'Authentication session required or expired (SESSION_REQUIRED).',
   403: `Origin rejected or missing ${ROOMS_MANAGE_PERMISSION} permission (FORBIDDEN).`,
   404: 'Study room not found (ROOM_NOT_FOUND).',
-  409: 'Active rental (ROOM_IN_USE), future booking (ROOM_HAS_FUTURE_BOOKING), or outstanding rental charge (ROOM_HAS_OUTSTANDING_CHARGE).',
+  409: 'Active rental (ROOM_IN_USE), future booking (ROOM_HAS_FUTURE_BOOKING), outstanding rental charge (ROOM_HAS_OUTSTANDING_CHARGE), or rental history (ROOM_HAS_RENTAL_HISTORY).',
 };
 
 const maintenanceImpactErrorDescriptions: Record<number, string> = {
-  400: 'Invalid room identifier or maintenance window query (INVALID_INPUT).',
+  400: 'Invalid room identifier or unexpected query parameter (INVALID_INPUT).',
   401: 'Authentication session required or expired (SESSION_REQUIRED).',
   403: `Missing ${ROOMS_MANAGE_PERMISSION} permission (FORBIDDEN).`,
   404: 'Study room not found (ROOM_NOT_FOUND).',
 };
 
 const enterMaintenanceErrorDescriptions: Record<number, string> = {
-  400: 'Invalid room identifier, maintenance window, or resolutions (INVALID_INPUT).',
+  400: 'Invalid room identifier or resolutions (INVALID_INPUT).',
   401: 'Authentication session required or expired (SESSION_REQUIRED).',
   403: `Origin rejected or missing ${ROOMS_MANAGE_PERMISSION} permission (FORBIDDEN).`,
   404: 'Study room not found (ROOM_NOT_FOUND).',
-  409: 'Room already in maintenance (ROOM_ALREADY_IN_MAINTENANCE), resolution set out of sync (ROOM_MAINTENANCE_PLAN_CHANGED), overlapping active rental or unclosed checked-in booking (ROOM_IN_USE), booking no longer resolvable (BOOKING_NOT_RESOLVABLE), target room capacity exceeded (ROOM_CAPACITY_EXCEEDED), or target slot conflict (BOOKING_SLOT_TAKEN).',
+  409: 'Room already in maintenance (ROOM_ALREADY_IN_MAINTENANCE), resolution set out of sync (ROOM_MAINTENANCE_PLAN_CHANGED), active rental or unclosed checked-in booking (ROOM_IN_USE), booking no longer resolvable (BOOKING_NOT_RESOLVABLE), target room capacity exceeded (ROOM_CAPACITY_EXCEEDED), or target slot conflict (BOOKING_SLOT_TAKEN).',
   422: 'Target study room is missing, deleted, or in maintenance (ROOM_UNAVAILABLE).',
 };
 
@@ -276,7 +282,7 @@ export const roomPaths = {
     delete: {
       tags: ['Rooms'],
       summary: 'Soft-delete study room',
-      description: `Soft-deletes a study room and sets its status to MAINTENANCE while reserving its code and preserving history. Refused while future bookings, active rentals, or outstanding rental charges exist. Requires ${ROOMS_MANAGE_PERMISSION}.`,
+      description: `Soft-deletes a study room and sets its status to MAINTENANCE while reserving its code and preserving history. Refused when future bookings, active rentals, outstanding rental charges, or any rental history exist. Requires ${ROOMS_MANAGE_PERMISSION}.`,
       security: [{ staffCookie: [] }],
       parameters: [roomIdParameter],
       responses: {
@@ -291,16 +297,9 @@ export const roomPaths = {
     get: {
       tags: ['Rooms'],
       summary: 'Preview room maintenance impact',
-      description: `Lists every HELD booking and active rental overlapping the inclusive maintenance window without mutating data. Requires ${ROOMS_MANAGE_PERMISSION}.`,
+      description: `Lists HELD bookings whose scheduled checkout has not passed and active rentals for immediate maintenance. Affected bookings without an email include a manual contact phone. Requires ${ROOMS_MANAGE_PERMISSION}.`,
       security: [{ staffCookie: [] }],
-      parameters: [
-        roomIdParameter,
-        ...queryParameters(
-          maintenanceWindowParameters,
-          maintenanceWindowDescriptions,
-          ['windowStart', 'windowEnd'],
-        ),
-      ],
+      parameters: [roomIdParameter],
       responses: {
         '200': {
           description: 'Affected bookings and active rentals.',
@@ -314,7 +313,7 @@ export const roomPaths = {
     post: {
       tags: ['Rooms'],
       summary: 'Enter study room maintenance',
-      description: `Commits a maintenance window with exactly one TRANSFER or CANCEL resolution per overlapping HELD booking in one transaction, and refuses while an active rental overlaps. Customer notification emails are sent after commit; a delivery failure is logged and does not change the 204 response or roll back committed state. Requires ${ROOMS_MANAGE_PERMISSION}.`,
+      description: `Closes the room immediately until an Admin reopens it. Requires one TRANSFER or CANCEL resolution per unexpired HELD booking. Active rentals and unclosed check-ins block the operation. Customer emails are sent after commit. Delivery failures are logged and leave the committed result intact. The 200 response lists bookings without an email for manual contact. Requires ${ROOMS_MANAGE_PERMISSION}.`,
       security: [{ staffCookie: [] }],
       parameters: [roomIdParameter],
       requestBody: {
@@ -322,9 +321,19 @@ export const roomPaths = {
         content: content(enterMaintenanceBody, 'input'),
       },
       responses: {
-        '204': {
-          description:
-            'Room moved to MAINTENANCE and affected bookings resolved.',
+        '200': {
+          description: 'Room moved to MAINTENANCE. Call the customers listed in manualContacts.',
+          content: {
+            'application/json': {
+              ...content(enterMaintenanceOutput)['application/json'],
+              example: {
+                manualContacts: [
+                  { bookingId: 12, contactName: 'Nguyen An', phone: '0900000012', action: 'CANCEL' },
+                  { bookingId: 13, contactName: 'Tran Binh', phone: '0900000013', action: 'TRANSFER', targetRoomId: 2 },
+                ],
+              },
+            },
+          },
         },
         ...errorResponses([400, 401, 403, 404, 409, 422], enterMaintenanceErrorDescriptions, {
           409: { error: { code: 'ROOM_MAINTENANCE_PLAN_CHANGED', message: 'ROOM_MAINTENANCE_PLAN_CHANGED' } },

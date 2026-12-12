@@ -46,20 +46,8 @@ test('anonymous room requests require a staff session and set private no-store',
     ],
     ['PATCH', '/api/v1/rooms/1', { name: 'Updated' }],
     ['DELETE', '/api/v1/rooms/1', undefined],
-    [
-      'GET',
-      '/api/v1/rooms/1/maintenance-impact?windowStart=2026-12-20T10:00:00.000Z&windowEnd=2026-12-20T12:00:00.000Z',
-      undefined,
-    ],
-    [
-      'POST',
-      '/api/v1/rooms/1/enter-maintenance',
-      {
-        windowStart: '2026-12-20T10:00:00.000Z',
-        windowEnd: '2026-12-20T12:00:00.000Z',
-        resolutions: [],
-      },
-    ],
+    ['GET', '/api/v1/rooms/1/maintenance-impact', undefined],
+    ['POST', '/api/v1/rooms/1/enter-maintenance', { resolutions: [] }],
     ['POST', '/api/v1/rooms/1/exit-maintenance', undefined],
   ] as const);
 });
@@ -94,12 +82,8 @@ test('room list and maintenance-impact reject invalid query parameters before st
     base,
     '/api/v1/rooms/1/maintenance-impact',
     [
-      '',
-      'windowStart=2026-12-20T10:00:00.000Z',
-      'windowStart=not-a-date&windowEnd=2026-12-20T12:00:00.000Z',
-      'windowStart=2026-12-20T12:00:00.000Z&windowEnd=2026-12-20T12:00:00.000Z',
-      'windowStart=2026-12-20T14:00:00.000Z&windowEnd=2026-12-20T12:00:00.000Z',
-      'windowStart=2026-12-20T10:00:00.000Z&windowEnd=2026-12-20T12:00:00.000Z&extra=1',
+      'windowStart=2026-12-20T10:00:00.000Z&windowEnd=2026-12-20T12:00:00.000Z',
+      'extra=1',
     ],
     VALID_COOKIE,
   );
@@ -133,13 +117,23 @@ test('room create, patch, and enter-maintenance reject invalid bodies before sto
     VALID_COOKIE,
   );
 
+  await expectInvalidBodies(
+    base,
+    'POST',
+    '/api/v1/rooms/1/enter-maintenance',
+    [{
+      windowStart: '2026-12-20T10:00:00.000Z',
+      windowEnd: '2026-12-20T12:00:00.000Z',
+      resolutions: [],
+    }],
+    VALID_COOKIE,
+  );
+
   // Transfer to source room itself is rejected before DB access
   const selfTransfer = await fetch(`${base}/api/v1/rooms/7/enter-maintenance`, {
     method: 'POST',
     headers: { cookie: VALID_COOKIE, 'content-type': 'application/json' },
     body: JSON.stringify({
-      windowStart: '2026-12-20T10:00:00.000Z',
-      windowEnd: '2026-12-20T12:00:00.000Z',
       resolutions: [{ bookingId: 1, action: 'TRANSFER', targetRoomId: 7 }],
     }),
   });
@@ -149,8 +143,6 @@ test('room create, patch, and enter-maintenance reject invalid bodies before sto
   // Duplicate booking IDs in resolutions are rejected
   assert.equal(
     enterMaintenanceBody.safeParse({
-      windowStart: '2026-12-20T10:00:00.000Z',
-      windowEnd: '2026-12-20T12:00:00.000Z',
       resolutions: [
         { bookingId: 5, action: 'CANCEL', reason: 'Maintenance' },
         { bookingId: 5, action: 'CANCEL', reason: 'Duplicate' },
@@ -328,10 +320,21 @@ test('OpenAPI documents all study-room endpoints with staff cookie security and 
   assert.ok(listParams.status);
   assert.ok(listParams.sort);
 
-  const enterDescription: string =
-    document.paths['/api/v1/rooms/{id}/enter-maintenance'].post.description;
-  assert.match(enterDescription, /after commit/i);
-  assert.match(enterDescription, /204/);
+  const impact = document.paths['/api/v1/rooms/{id}/maintenance-impact'].get;
+  assert.deepEqual(impact.parameters.map((parameter: { name: string }) => parameter.name), ['id']);
+  const impactSchema = impact.responses['200'].content['application/json'].schema;
+  assert.ok(impactSchema.properties.bookings.items.properties.manualContactPhone);
+
+  const enter = document.paths['/api/v1/rooms/{id}/enter-maintenance'].post;
+  assert.match(enter.description, /after commit/i);
+  assert.deepEqual(
+    Object.keys(enter.requestBody.content['application/json'].schema.properties),
+    ['resolutions'],
+  );
+  const enterResponse = enter.responses['200'].content['application/json'];
+  assert.ok(enterResponse.schema.properties.manualContacts);
+  assert.equal(enterResponse.example.manualContacts[1].action, 'TRANSFER');
+  assert.equal(enter.responses['204'], undefined);
   assert.equal(
     document.paths['/api/v1/rooms'].post.responses['409'].content['application/json'].example.error.code,
     'ROOM_CODE_EXISTS',
@@ -351,6 +354,7 @@ test('OpenAPI documents all study-room endpoints with staff cookie security and 
     'ROOM_IN_USE',
     'ROOM_HAS_FUTURE_BOOKING',
     'ROOM_HAS_OUTSTANDING_CHARGE',
+    'ROOM_HAS_RENTAL_HISTORY',
   ]) {
     assert.match(deleteConflictDescription, new RegExp(code));
   }
