@@ -1,5 +1,6 @@
 import { ApiError } from "../../common/api-error.ts";
 import { audit } from "../../common/audit/audit.ts";
+import type { TimeWindow } from "../../common/utils/time-interval.ts";
 import type { Transaction } from "../../database/transaction.ts";
 import { INVITATION_ENTITY } from "./constants/event-invitations.constants.ts";
 import { findProgramInvitation, hasConfirmedConflict, lockInvitation } from "./event-invitations.repository.ts";
@@ -13,9 +14,23 @@ export function activeProgramProposals(tx: Transaction, programId: number) {
   });
 }
 
-export function invalidateOpenProposals(tx: Transaction, programId: number) {
+export function invalidateOpenProposals(
+  tx: Transaction,
+  programId: number,
+  retain?: { windows: readonly [TimeWindow, ...TimeWindow[]]; now: Date },
+) {
   return tx.artistInvitation.updateMany({
-    where: { programId, status: "PENDING" }, data: { status: "SUPERSEDED" },
+    where: {
+      programId,
+      status: "PENDING",
+      ...(retain && {
+        responseDeadline: { gt: retain.now },
+        NOT: {
+          OR: retain.windows.map(({ start, end }) => ({ startsAt: { gte: start }, endsAt: { lte: end } })),
+        },
+      }),
+    },
+    data: { status: "SUPERSEDED" },
   });
 }
 

@@ -2,6 +2,11 @@ import {
   VIETNAM_OFFSET,
   VIETNAM_OFFSET_MS,
 } from "../constants/time.constants.ts";
+export type TimeWindow = {
+  readonly start: Date;
+  readonly end: Date;
+};
+
 // The business zone has fixed UTC+07:00 throughout the supported operational range.
 export function vietnamDate(value: Date) {
   return new Date(value.getTime() + VIETNAM_OFFSET_MS)

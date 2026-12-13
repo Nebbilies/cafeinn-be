@@ -50,6 +50,10 @@ The repository must work when cloned independently. The parent directory is the 
 - Test affected behavior through its contract. Separate app composition from listening and database dependencies so HTTP can be tested independently when appropriate.
 - SonarCloud analyzes every PR and does not run locally; the gate fails when new-code duplication exceeds 3%. Keep shared HTTP contract assertions in `tests/support/http-contract.ts` (session, foreign-origin, invalid-query, and OpenAPI helpers) and extend them instead of copying assertions between route test files.
 - Sort with an explicit comparator: `.sort((left, right) => left.localeCompare(right))` for strings. A bare `.sort()` orders by UTF-16 code units, and Sonar flags it as S2871.
+- Avoid nested ternary expressions (Sonar S3358); use a `Record<...>` lookup map or an independent `if`/`switch` statement.
+- Use optional chaining for null-or-property checks (Sonar S6582), for example `if (row?.deletedAt !== null)` or `if (booking?.status !== 'HELD')`, instead of `if (!row || row.deletedAt !== null)`.
+- Re-export imported constants directly with `export { SOURCE as ALIAS } from '...'` instead of importing and assigning them to new `export const` bindings.
+- SonarCloud flags `await` inside loops; when sequential execution inside a single transaction is required for correctness (for example, later iterations reading earlier writes), keep `for...of` with a brief `// NOSONAR` justification rather than using `Promise.all` or async recursion.
 - In gated concurrency tests, signal when the worker reaches the real lock query, not after a fixed sleep. Race each wait against worker completion and a timeout, keep the wait inside the `try` whose `finally` releases the gate, and settle every started worker in `finally`.
 - Prove a regression test discriminates: bypass the fix, watch the test fail, then restore. A green test is not evidence until it has been red for the defect.
 - Mocks do not prove actual database constraints or concurrency behavior. Report checks performed, results, and anything not verified.

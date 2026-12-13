@@ -10,6 +10,7 @@ import { menuPaths } from "./menu-openapi.ts";
 import { eventInvitationPaths } from "./event-invitations-openapi.ts";
 import { eventSchedulePaths } from "./event-schedules-openapi.ts";
 import { tablePaths } from "./tables-openapi.ts";
+import { roomPaths } from "./rooms-openapi.ts";
 
 export const openApiDocument = {
   openapi: "3.0.3",
@@ -41,6 +42,7 @@ export const openApiDocument = {
       description: "Staff menu categories, prices, and availability.",
     },
     { name: "Tables", description: "Service areas and dining tables." },
+    { name: "Rooms", description: "Study-room directory, pricing policy, and maintenance." },
   ],
   components: {
     securitySchemes: {
@@ -60,6 +62,7 @@ export const openApiDocument = {
     ...eventInvitationPaths,
     ...eventSchedulePaths,
     ...tablePaths,
+    ...roomPaths,
     "/api/v1/health": {
       get: {
         tags: ["Health"],

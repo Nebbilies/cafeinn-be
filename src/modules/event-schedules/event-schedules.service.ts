@@ -3,6 +3,7 @@ import { ApiError } from "../../common/api-error.ts";
 import { audit } from "../../common/audit/audit.ts";
 import { MAX_UNSIGNED_INT, MAX_UNSIGNED_SMALLINT } from "../../common/constants/database-limits.constants.ts";
 import { EVENTS_MANAGE_PERMISSION } from "../../common/constants/permissions.constants.ts";
+import type { TimeWindow } from "../../common/utils/time-interval.ts";
 import { transaction, type Transaction } from "../../database/transaction.ts";
 import { lockArtist } from "../artists/artists.public.ts";
 import { authorize } from "../auth/auth.service.ts";
@@ -383,9 +384,12 @@ export async function transition(
 async function applyPublication(tx: Transaction, program: Program, versionId: number, snapshot: Snapshot, employeeId: number) {
   const candidate = snapshot.program;
   const previous = currentSnapshot(program).program;
-  const bookingTermsChanged = program.status === "PUBLISHED" && program.kind === "SPECIAL" && (
-    candidate.areaId !== previous.areaId || Date.parse(candidate.startsAt) !== Date.parse(previous.startsAt) ||
-    Date.parse(candidate.endsAt) !== Date.parse(previous.endsAt) ||
+  const publishedWindow = { start: new Date(candidate.startsAt), end: new Date(candidate.endsAt) };
+  const replacing = program.status === "PUBLISHED";
+  const timeChanged = publishedWindow.start.getTime() !== program.startsAt.getTime() ||
+    publishedWindow.end.getTime() !== program.endsAt.getTime();
+  const bookingTermsChanged = replacing && program.kind === "SPECIAL" && (
+    candidate.areaId !== previous.areaId || timeChanged ||
     candidate.specialEvent?.capacityLimit !== previous.specialEvent?.capacityLimit ||
     candidate.specialEvent?.surchargePerPerson !== previous.specialEvent?.surchargePerPerson ||
     candidate.specialEvent?.holdMinutes !== previous.specialEvent?.holdMinutes ||
@@ -393,12 +397,19 @@ async function applyPublication(tx: Transaction, program: Program, versionId: nu
     Date.parse(candidate.specialEvent?.cancellationDeadline ?? "") !== Date.parse(previous.specialEvent?.cancellationDeadline ?? "")
   );
   const now = new Date();
-  const affected = program.kind === "SPECIAL" && program.status === "PUBLISHED"
+  const affected = program.kind === "SPECIAL" && replacing
     ? await affectedGuestEmails(tx, program.id, now) : [];
   const cancelled = bookingTermsChanged
     ? await cancelUnadmitted(tx, program.id, employeeId, "PROGRAM_UPDATED", now) : [];
   const cancelledKeys = new Set(cancelled.map((email) => email.trim().toLowerCase()));
   const updated = affected.filter((email) => !cancelledKeys.has(email.trim().toLowerCase()));
+  if (replacing && timeChanged) {
+    const latest = await repo.latestVersion(tx, program.id);
+    const draft = latest?.status === "DRAFT" ? readSnapshot(latest.snapshot) : null;
+    const windows: [TimeWindow, ...TimeWindow[]] = [publishedWindow];
+    if (draft) windows.push({ start: new Date(draft.program.startsAt), end: new Date(draft.program.endsAt) });
+    await invalidateOpenProposals(tx, program.id, { windows, now });
+  }
   await repo.supersedePriorVersions(tx, program.id, versionId);
   await repo.applySpecialTerms(tx, program.id, candidate.specialEvent);
   await repo.applyProgramPublication(tx, program.id, versionId, candidate);
