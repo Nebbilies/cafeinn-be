@@ -1,6 +1,7 @@
 import { staffPaths } from "./staff-openapi.ts";
 import { artistPaths } from "./artists-openapi.ts";
 import { programPaths } from "./programs-openapi.ts";
+import { publicProgramPaths } from "./public-programs-openapi.ts";
 import { expensePaths } from "./expenses-openapi.ts";
 import { profitReportPaths } from "./profit-reports-openapi.ts";
 import { auditLogPaths } from "./audit-logs-openapi.ts";
@@ -53,6 +54,7 @@ export const openApiDocument = {
     ...staffPaths,
     ...artistPaths,
     ...programPaths,
+    ...publicProgramPaths,
     ...expensePaths,
     ...profitReportPaths,
     ...auditLogPaths,

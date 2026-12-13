@@ -180,6 +180,7 @@ export function validateDemoData(data: DemoData) {
     }
   }
   for (const program of data.program) {
+    if (program.status === 'DRAFT' && program.publishedScheduleVersionId === null) continue;
     requireValid(data.scheduleVersion.some(row => row.id === program.publishedScheduleVersionId && row.programId === program.id && row.status === 'PUBLISHED'), `program ${program.id} publication`);
   }
   for (const booking of data.eventBooking) {

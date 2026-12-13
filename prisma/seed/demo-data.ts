@@ -8,6 +8,7 @@ import {
 } from "./demo-directories.ts";
 import {
   addDemoPrograms,
+  addPublicLookupPrograms,
   addFutureEventBookings,
   addHistoricalEventBookings,
   adjustDemoEventArrivals,
@@ -54,6 +55,7 @@ export function buildDemoData(
   );
   finalizeDemoRentalTimestamps(data);
   addDemoAuditHistory(data, evidence, mode);
+  if (mode === "current") addPublicLookupPrograms(data, calendar);
   data.systemSetting.push({
     key: "DEMO_CURRENCY",
     value: "VND",

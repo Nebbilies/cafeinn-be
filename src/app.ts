@@ -17,6 +17,7 @@ import {
   programsRoutes,
   recurringBatchRoutes,
 } from "./modules/programs/programs.routes.ts";
+import { publicProgramRoutes } from "./modules/programs/public-programs.routes.ts";
 import {
   invitationResponseRoutes,
   invitationStaffRoutes,
@@ -130,6 +131,7 @@ export function createApp({
     scheduleErrorHandler,
   );
   app.use("/api/v1/programs", programsRoutes);
+  app.use("/api/v1/public/programs", publicProgramRoutes);
   app.use("/api/v1/recurring-batches", recurringBatchRoutes);
   app.use("/api/v1/expenses", expensesRoutes);
   app.use("/api/v1/profit-reports", profitReportsRoutes);
