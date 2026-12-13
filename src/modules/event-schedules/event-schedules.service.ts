@@ -22,7 +22,9 @@ import {
   PROGRAM_AVAILABILITY_MESSAGES, PROGRAM_REVISION_LIMIT_MESSAGE,
 } from "./constants/event-schedules.constants.ts";
 import { check, scheduleChecks } from "./utils/schedule-checklist.ts";
-import { currentSnapshot, readSnapshot, slotsForReplacement, slotsFromVersion } from "./utils/schedule-snapshot.ts";
+import {
+  currentSnapshot, readSnapshot, scheduleTimeChanged, scheduleWindow, slotsForReplacement, slotsFromVersion,
+} from "./utils/schedule-snapshot.ts";
 import { confirmation } from "./utils/assignment-confirmation.ts";
 import { scheduleEmail } from "./utils/schedule-email.ts";
 import { queueNotices } from "./schedule-notifications.ts";
@@ -257,6 +259,19 @@ function validateNewAssignments(version: repo.StoredVersion, slots: DraftSlot[],
   }
 }
 
+async function invalidateProposalsAfterDraftMove(tx: Transaction, program: Program, before: Snapshot | null, after: Snapshot) {
+  const currentWindow = scheduleWindow(program);
+  const previousWindow = before ? scheduleWindow(before.program) : currentWindow;
+  const draftWindow = scheduleWindow(after.program);
+  if (!scheduleTimeChanged(previousWindow, draftWindow)) return;
+
+  const windows: [TimeWindow, ...TimeWindow[]] = [currentWindow, draftWindow];
+  const finalized = await repo.latestVersion(tx, program.id, "FINALIZED");
+  const finalizedSnapshot = readSnapshot(finalized?.snapshot);
+  if (finalizedSnapshot) windows.push(scheduleWindow(finalizedSnapshot.program));
+  await invalidateOpenProposals(tx, program.id, { windows, now: new Date() });
+}
+
 export function save(token: string, programId: number, versionId: number, input: z.output<typeof saveDraft>) {
   return transaction(async (tx) => {
     const actor = await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
@@ -271,6 +286,7 @@ export function save(token: string, programId: number, versionId: number, input:
     validateNewAssignments(version, input.slots, result.proposals);
     await repo.replaceSlots(tx, version, input.slots, result.states);
     await repo.saveVersionSnapshot(tx, versionId, input.snapshot);
+    await invalidateProposalsAfterDraftMove(tx, program, readSnapshot(version.snapshot), input.snapshot);
     const next = await repo.bumpProgram(tx, programId);
     await audit(tx, {
       employeeId: actor.id, action: "RECORD_UPDATED", entityType: "ScheduleVersion", entityKey: { id: versionId },
@@ -384,10 +400,9 @@ export async function transition(
 async function applyPublication(tx: Transaction, program: Program, versionId: number, snapshot: Snapshot, employeeId: number) {
   const candidate = snapshot.program;
   const previous = currentSnapshot(program).program;
-  const publishedWindow = { start: new Date(candidate.startsAt), end: new Date(candidate.endsAt) };
+  const publishedWindow = scheduleWindow(candidate);
   const replacing = program.status === "PUBLISHED";
-  const timeChanged = publishedWindow.start.getTime() !== program.startsAt.getTime() ||
-    publishedWindow.end.getTime() !== program.endsAt.getTime();
+  const timeChanged = scheduleTimeChanged(scheduleWindow(program), publishedWindow);
   const bookingTermsChanged = replacing && program.kind === "SPECIAL" && (
     candidate.areaId !== previous.areaId || timeChanged ||
     candidate.specialEvent?.capacityLimit !== previous.specialEvent?.capacityLimit ||
@@ -403,11 +418,11 @@ async function applyPublication(tx: Transaction, program: Program, versionId: nu
     ? await cancelUnadmitted(tx, program.id, employeeId, "PROGRAM_UPDATED", now) : [];
   const cancelledKeys = new Set(cancelled.map((email) => email.trim().toLowerCase()));
   const updated = affected.filter((email) => !cancelledKeys.has(email.trim().toLowerCase()));
-  if (replacing && timeChanged) {
+  if (timeChanged) {
     const latest = await repo.latestVersion(tx, program.id);
     const draft = latest?.status === "DRAFT" ? readSnapshot(latest.snapshot) : null;
     const windows: [TimeWindow, ...TimeWindow[]] = [publishedWindow];
-    if (draft) windows.push({ start: new Date(draft.program.startsAt), end: new Date(draft.program.endsAt) });
+    if (draft) windows.push(scheduleWindow(draft.program));
     await invalidateOpenProposals(tx, program.id, { windows, now });
   }
   await repo.supersedePriorVersions(tx, program.id, versionId);

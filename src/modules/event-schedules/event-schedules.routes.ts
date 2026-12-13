@@ -13,6 +13,7 @@ function programIdFrom(req: Request) {
   return resourceId.parse(req.params.programId);
 }
 const versions = "/schedule-versions";
+export const saveScheduleDraftPath = versions + "/:versionId/draft";
 scheduleRoutes.get(versions, async (req, res) => {
   res.json(await schedules.list(requireToken(req), programIdFrom(req), schedulePageQuery.parse(req.query)));
 });
@@ -22,7 +23,7 @@ scheduleRoutes.post(versions, async (req, res) => {
 scheduleRoutes.get(versions + "/:versionId", async (req, res) => {
   res.json(await schedules.detail(requireToken(req), programIdFrom(req), resourceId.parse(req.params.versionId)));
 });
-scheduleRoutes.put(versions + "/:versionId/draft", async (req, res) => {
+scheduleRoutes.put(saveScheduleDraftPath, async (req, res) => {
   res.json(await schedules.save(requireToken(req), programIdFrom(req), resourceId.parse(req.params.versionId), saveDraft.parse(req.body)));
 });
 scheduleRoutes.get(versions + "/:versionId/checklist", async (req, res) => {

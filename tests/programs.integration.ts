@@ -988,7 +988,12 @@ test("program contracts, transactions and concurrent writes on isolated MySQL", 
     });
     const day = new Date(Date.now() + 86400000 * 7).toISOString().slice(0, 10);
     const original = input(day, { areaId: stage.id });
-    const initial = await request("/programs", "POST", original);
+    const initialTime = day + "T18:30:00+07:00";
+    const initial = await request("/programs", "POST", {
+      ...original,
+      startsAt: initialTime,
+      specialEvent: { ...original.specialEvent, registrationDeadline: initialTime },
+    });
     assert.equal(initial.status, 201);
     const program = await initial.json();
     const path = "/programs/" + program.id;
@@ -1004,77 +1009,6 @@ test("program contracts, transactions and concurrent writes on isolated MySQL", 
     const slot = (startsAt: string, endsAt: string) => ({
       kind: "PREPARATION", stage: "Main", startsAt, endsAt, assignments: [],
     });
-    const draft = await request(version + "/draft", "PUT", {
-      programRevision: created.programRevision,
-      snapshot: { program: original, musicCutoff: null },
-      slots: [slot(original.startsAt, original.endsAt)],
-    });
-    assert.equal(draft.status, 200);
-    const saved = await draft.json();
-    const finalized = await request(version + "/finalize", "POST", { programRevision: saved.programRevision });
-    assert.equal(finalized.status, 200);
-    const frozen = await finalized.json();
-    assert.equal((await request("/public/programs/" + program.id + "/schedule")).status, 404);
-    const immutable = await request(version + "/draft", "PUT", {
-      programRevision: frozen.version.programRevision,
-      snapshot: { program: original, musicCutoff: null }, slots: [],
-    });
-    assert.equal(immutable.status, 409);
-    assert.equal(await db.scheduleSlot.count({ where: { scheduleVersionId: created.id } }), 1);
-    const published = await request(version + "/publish", "POST", { programRevision: frozen.version.programRevision });
-    assert.equal(published.status, 200);
-    const live = await published.json();
-    const booking = await db.eventBooking.create({ data: {
-      specialEventId: program.id, channel: "STAFF_ASSISTED", contactName: "Partially arrived", guestCount: 3,
-      status: "PARTIALLY_ARRIVED", holdUntil: new Date(original.endsAt),
-    } });
-    const attendance = await db.eventAttendance.create({
-      data: { specialEventId: program.id, eventBookingId: booking.id, eventCheckIns: { create: { guestCount: 1 } } },
-    });
-    const disruption = await request(path + "/schedule-disruptions", "POST", {
-      programRevision: live.version.programRevision, reason: "The program time must change.",
-    });
-    assert.equal(disruption.status, 200);
-    const paused = await disruption.json();
-    const projection = await (await request("/public/programs/" + program.id + "/schedule")).json();
-    assert.equal(projection.publicationState, "UPDATING");
-    assert.equal(projection.bookingAllowed, false);
-    assert.deepEqual(projection.slots, []);
-    assert.equal((await db.eventBooking.findUniqueOrThrow({ where: { id: booking.id } })).status, "PARTIALLY_ARRIVED");
-
-    const branch = await request(versions, "POST", {
-      programRevision: paused.programRevision, baseVersionId: created.id, reason: "Move the starts-at time.",
-    });
-    assert.equal(branch.status, 201);
-    const replacement = await branch.json();
-    const changed = { ...original, startsAt: day + "T19:30:00+07:00" };
-    const replacementPath = versions + "/" + replacement.id;
-    const updated = await request(replacementPath + "/draft", "PUT", {
-      programRevision: replacement.programRevision,
-      snapshot: { program: changed, musicCutoff: null },
-      slots: [{ ...slot(changed.startsAt, changed.endsAt), id: replacement.slots[0].id }],
-    });
-    assert.equal(updated.status, 200);
-    const revised = await updated.json();
-    const ready = await request(replacementPath + "/finalize", "POST", { programRevision: revised.programRevision });
-    assert.equal(ready.status, 200);
-    const checked = await ready.json();
-    const nextDraft = await request(versions, "POST", {
-      programRevision: checked.version.programRevision,
-      baseVersionId: replacement.id,
-      reason: "Prepare an alternate time.",
-    });
-    assert.equal(nextDraft.status, 201);
-    const next = await nextDraft.json();
-    const alternate = { ...changed, startsAt: day + "T19:15:00+07:00", endsAt: day + "T20:30:00+07:00" };
-    const savedAlternate = await request(versions + "/" + next.id + "/draft", "PUT", {
-      programRevision: next.programRevision,
-      snapshot: { program: alternate, musicCutoff: null },
-      slots: [{ ...slot(alternate.startsAt, alternate.endsAt), id: next.slots[0].id }],
-    });
-    assert.equal(savedAlternate.status, 200);
-    const alternateDraft = await savedAlternate.json();
-
     const artist = await db.artist.create({
       data: { stageName: "Replacement invitation artist", kind: "SOLO", email: "replacement-invitations@example.test", status: "ACTIVE" },
     });
@@ -1098,7 +1032,106 @@ test("program contracts, transactions and concurrent writes on isolated MySQL", 
         }),
       };
     }
+    const beforeFirstPublication = await invitation("18:30", "18:45");
+    const draft = await request(version + "/draft", "PUT", {
+      programRevision: created.programRevision,
+      snapshot: { program: original, musicCutoff: null },
+      slots: [slot(original.startsAt, original.endsAt)],
+    });
+    assert.equal(draft.status, 200);
+    const saved = await draft.json();
+    const finalized = await request(version + "/finalize", "POST", { programRevision: saved.programRevision });
+    assert.equal(finalized.status, 200);
+    const frozen = await finalized.json();
+    assert.equal((await request("/public/programs/" + program.id + "/schedule")).status, 404);
+    const immutable = await request(version + "/draft", "PUT", {
+      programRevision: frozen.version.programRevision,
+      snapshot: { program: original, musicCutoff: null }, slots: [],
+    });
+    assert.equal(immutable.status, 409);
+    assert.equal(await db.scheduleSlot.count({ where: { scheduleVersionId: created.id } }), 1);
+    assert.equal((await beforeFirstPublication.preview()).status, 200);
+    const published = await request(version + "/publish", "POST", { programRevision: frozen.version.programRevision });
+    assert.equal(published.status, 200);
+    const live = await published.json();
+    const firstPublicationStatus = (await beforeFirstPublication.preview()).status;
+    const firstPublicationAcceptStatus = (await beforeFirstPublication.accept()).status;
+    const booking = await db.eventBooking.create({ data: {
+      specialEventId: program.id, channel: "STAFF_ASSISTED", contactName: "Partially arrived", guestCount: 3,
+      status: "PARTIALLY_ARRIVED", holdUntil: new Date(original.endsAt),
+    } });
+    const attendance = await db.eventAttendance.create({
+      data: { specialEventId: program.id, eventBookingId: booking.id, eventCheckIns: { create: { guestCount: 1 } } },
+    });
+    const disruption = await request(path + "/schedule-disruptions", "POST", {
+      programRevision: live.version.programRevision, reason: "The program time must change.",
+    });
+    assert.equal(disruption.status, 200);
+    const paused = await disruption.json();
+    const projection = await (await request("/public/programs/" + program.id + "/schedule")).json();
+    assert.equal(projection.publicationState, "UPDATING");
+    assert.equal(projection.bookingAllowed, false);
+    assert.deepEqual(projection.slots, []);
+    assert.equal((await db.eventBooking.findUniqueOrThrow({ where: { id: booking.id } })).status, "PARTIALLY_ARRIVED");
+
+    const branch = await request(versions, "POST", {
+      programRevision: paused.programRevision, baseVersionId: created.id, reason: "Move the starts-at time.",
+    });
+    assert.equal(branch.status, 201);
+    const replacement = await branch.json();
+    const changed = { ...original, startsAt: day + "T19:30:00+07:00", endsAt: day + "T21:15:00+07:00" };
+    const replacementPath = versions + "/" + replacement.id;
+    const updated = await request(replacementPath + "/draft", "PUT", {
+      programRevision: replacement.programRevision,
+      snapshot: { program: changed, musicCutoff: null },
+      slots: [{ ...slot(changed.startsAt, changed.endsAt), id: replacement.slots[0].id }],
+    });
+    assert.equal(updated.status, 200);
+    const revised = await updated.json();
+    const ready = await request(replacementPath + "/finalize", "POST", { programRevision: revised.programRevision });
+    assert.equal(ready.status, 200);
+    const checked = await ready.json();
+    const nextDraft = await request(versions, "POST", {
+      programRevision: checked.version.programRevision,
+      baseVersionId: replacement.id,
+      reason: "Prepare an alternate time.",
+    });
+    assert.equal(nextDraft.status, 201);
+    const next = await nextDraft.json();
+    const alternatePath = versions + "/" + next.id + "/draft";
+    const extended = { ...changed, endsAt: day + "T21:30:00+07:00" };
+    function withDraftWindow(programRevision: number, details: typeof changed) {
+      return request(alternatePath, "PUT", {
+        programRevision,
+        snapshot: { program: details, musicCutoff: null },
+        slots: [{ ...slot(details.startsAt, details.endsAt), id: next.slots[0].id }],
+      });
+    }
+    const savedExtended = await withDraftWindow(next.programRevision, extended);
+    assert.equal(savedExtended.status, 200);
+    const extendedDraft = await savedExtended.json();
+
     const obsolete = await invitation("19:00", "19:15");
+    const finalizedOnly = await invitation("21:00", "21:15");
+    const beforeDraftEdit = await invitation("21:15", "21:30");
+    assert.equal((await beforeDraftEdit.preview()).status, 200);
+    const alternate = { ...changed, startsAt: day + "T19:15:00+07:00", endsAt: day + "T20:30:00+07:00" };
+    const savedAlternate = await withDraftWindow(extendedDraft.programRevision, alternate);
+    assert.equal(savedAlternate.status, 200);
+    const alternateDraft = await savedAlternate.json();
+    assert.deepEqual({
+      firstPublicationPreview: firstPublicationStatus,
+      firstPublicationAcceptance: firstPublicationAcceptStatus,
+      changedDraftPreview: (await beforeDraftEdit.preview()).status,
+      changedDraftAcceptance: (await beforeDraftEdit.accept()).status,
+    }, {
+      firstPublicationPreview: 410,
+      firstPublicationAcceptance: 410,
+      changedDraftPreview: 410,
+      changedDraftAcceptance: 410,
+    });
+    assert.equal((await finalizedOnly.preview()).status, 200);
+
     const draftOnly = await invitation("19:15", "19:30");
     const publishedOnly = await invitation("20:30", "21:00");
     assert.equal((await obsolete.preview()).status, 200);

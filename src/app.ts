@@ -24,15 +24,19 @@ import {
 import { invitationStaffErrorHandler } from "./modules/event-invitations/event-invitations.errors.ts";
 import {
   publicScheduleRoutes,
+  saveScheduleDraftPath,
   scheduleErrorHandler,
   scheduleRoutes,
 } from "./modules/event-schedules/event-schedules.routes.ts";
+import { MAX_SCHEDULE_DRAFT_BODY_BYTES } from "./modules/event-schedules/constants/event-schedule-limits.constants.ts";
 import { expensesRoutes } from "./modules/expenses/expenses.routes.ts";
 import { profitReportsRoutes } from "./modules/profit-reports/profit-reports.routes.ts";
 import { menuRoutes } from "./modules/menu/menu.routes.ts";
 import { serviceAreaRoutes } from "./modules/tables/service-areas.routes.ts";
 import { diningTableRoutes } from "./modules/tables/dining-tables.routes.ts";
 import { roomRoutes } from "./modules/rooms/rooms.routes.ts";
+
+const programSchedulePath = "/api/v1/programs/:programId";
 
 export function createApp({
   corsOrigin = localPortalOrigin,
@@ -53,7 +57,6 @@ export function createApp({
     }),
   );
   app.use("/invitation-response", invitationResponseRoutes);
-  app.use(express.json({ limit: "1mb" }));
   app.get("/api-docs.json", (_request, response) => {
     response.json(openApiDocument);
   });
@@ -107,6 +110,8 @@ export function createApp({
       next();
     },
   );
+  app.put(programSchedulePath + saveScheduleDraftPath, express.json({ limit: MAX_SCHEDULE_DRAFT_BODY_BYTES }));
+  app.use(express.json({ limit: "1mb" }));
   app.use("/api/v1/auth", authRoutes(staffOrigin.startsWith("https://")));
   app.use("/api/v1/employees", employees);
   app.use("/api/v1/artists", artistsRoutes);
@@ -118,7 +123,7 @@ export function createApp({
     invitationStaffRoutes,
     invitationStaffErrorHandler,
   );
-  app.use("/api/v1/programs/:programId", scheduleRoutes, scheduleErrorHandler);
+  app.use(programSchedulePath, scheduleRoutes, scheduleErrorHandler);
   app.use(
     "/api/v1/public/programs",
     publicScheduleRoutes,

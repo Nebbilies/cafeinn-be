@@ -7,7 +7,7 @@ import type { Transaction } from "../src/database/transaction.ts";
 import type { StoredVersion } from "../src/modules/event-schedules/event-schedules.repository.ts";
 import { programSnapshot, type DraftSlot } from "../src/modules/event-schedules/event-schedules.schema.ts";
 import {
-  MAX_SCHEDULE_SLOT_CONTENT_LENGTH, MAX_SCHEDULE_SLOTS, MAX_SCHEDULE_STAGE_LENGTH,
+  MAX_SCHEDULE_DRAFT_BODY_BYTES, MAX_SCHEDULE_SLOT_CONTENT_LENGTH, MAX_SCHEDULE_SLOTS, MAX_SCHEDULE_STAGE_LENGTH,
 } from "../src/modules/event-schedules/constants/event-schedule-limits.constants.ts";
 import { scheduleChecks } from "../src/modules/event-schedules/utils/schedule-checklist.ts";
 import { scheduleEmail } from "../src/modules/event-schedules/utils/schedule-email.ts";
@@ -327,6 +327,32 @@ test("a draft from a legacy program keeps its snapshot and requires a descriptio
     item.code === "PROGRAM_DESCRIPTION_REQUIRED" && item.status === "FAIL"));
 });
 
+test("only draft saves accept large schedules up to their documented body limit", async (context) => {
+  const base = await serve(createApp(), context);
+  const staffPath = "/api/v1/programs/1/schedule-versions";
+  const draftPath = staffPath + "/1/draft";
+  const content = "\u0001".repeat(MAX_SCHEDULE_SLOT_CONTENT_LENGTH);
+  const body = JSON.stringify({
+    programRevision: 1,
+    snapshot,
+    slots: Array.from({ length: MAX_SCHEDULE_SLOTS }, () => ({ ...slot, content })),
+  });
+  assert.ok(Buffer.byteLength(body) > 1024 * 1024);
+  const send = (path: string, method: string, json: string) => fetch(base + path, {
+    method, headers: { "content-type": "application/json" }, body: json,
+  });
+
+  const draft = await send(draftPath, "PUT", body);
+  assert.equal(draft.status, 401);
+  assert.equal((await draft.json()).error.code, "SESSION_REQUIRED");
+  const oversized = await send(draftPath, "PUT", body.padEnd(MAX_SCHEDULE_DRAFT_BODY_BYTES + 1));
+  assert.equal(oversized.status, 413);
+  assert.equal((await oversized.json()).error.code, "REQUEST_TOO_LARGE");
+  const other = await send(staffPath, "POST", body);
+  assert.equal(other.status, 413);
+  assert.equal((await other.json()).error.code, "REQUEST_TOO_LARGE");
+});
+
 test("schedule routes enforce session, origin and input boundaries and publish their contracts", async (context) => {
   const base = await serve(createApp(), context);
   const staffPath = "/api/v1/programs/1/schedule-versions";
@@ -348,7 +374,9 @@ test("schedule routes enforce session, origin and input boundaries and publish t
   const api = await (await fetch(base + "/api-docs.json")).json();
   const route = "/api/v1/programs/{programId}/schedule-versions";
   assert.deepEqual(Object.keys(openApiParameters(api.paths[route].get)), ["programId", "page", "pageSize"]);
-  assert.ok(api.paths[route + "/{versionId}/draft"].put.requestBody.content["application/json"]);
+  const draftRequest = api.paths[route + "/{versionId}/draft"].put.requestBody;
+  assert.ok(draftRequest.content["application/json"]);
+  assert.match(draftRequest.description, new RegExp(String(MAX_SCHEDULE_DRAFT_BODY_BYTES)));
   assert.ok(api.paths[route + "/{versionId}/checklist"].get.responses["200"]);
   assert.deepEqual(api.paths["/api/v1/public/programs/{programId}/schedule"].get.security, []);
   assert.equal((await fetch(base + "/api-docs/")).status, 200);

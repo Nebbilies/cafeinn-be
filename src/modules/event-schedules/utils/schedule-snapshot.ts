@@ -1,3 +1,4 @@
+import type { TimeWindow } from "../../../common/utils/time-interval.ts";
 import type { Program, SpecialEvent } from "../../../generated/prisma/client.ts";
 import type { DraftSlotForStorage, StoredVersion } from "../event-schedules.repository.ts";
 import { storedProgramSnapshot, type Snapshot } from "../event-schedules.schema.ts";
@@ -22,6 +23,14 @@ export function currentSnapshot(program: Program & { specialEvent: SpecialEvent 
 export function readSnapshot(value: unknown) {
   const parsed = storedProgramSnapshot.safeParse(value);
   return parsed.success ? parsed.data : null;
+}
+
+export function scheduleWindow(program: { startsAt: string | Date; endsAt: string | Date }): TimeWindow {
+  return { start: new Date(program.startsAt), end: new Date(program.endsAt) };
+}
+
+export function scheduleTimeChanged(before: TimeWindow, after: TimeWindow) {
+  return before.start.getTime() !== after.start.getTime() || before.end.getTime() !== after.end.getTime();
 }
 
 export function slotsFromVersion(version: StoredVersion) {
