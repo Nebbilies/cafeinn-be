@@ -18,7 +18,7 @@ export const operationalMetricPaths = {
       summary: 'Read preparation, attendance, room, artist and cashier metrics',
       description: [
         'Requires reports.read. Rates are fractions. Detected evidence gaps return MISSING_DATA with issue codes.',
-        'Event and artist rows include attributable collections and refunds by transaction time for published special events.',
+        'Event rows include attributable collections and refunds by transaction time. Cancelled special events appear only when a check-in was recorded before the report cutoff. They do not contribute to artist rows.',
         'Events outside the requested start-date range contribute revenue to event and assigned artist rows with zero counts and attendance for those events.',
         'Room utilization includes rooms whose lifetimes overlap the report period and uses the 07:00–23:00 Vietnam opening window.',
       ].join(' '),

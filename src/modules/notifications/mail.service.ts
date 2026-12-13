@@ -1,9 +1,9 @@
 import { BlockList, isIP } from 'node:net';
 import nodemailer from 'nodemailer';
 import { readEnvironment } from '../../config/env.ts';
+import { SMTP_SEND_TIMEOUT_MS } from './constants/mail.constants.ts';
 
 const loopback = new BlockList();
-const SMTP_SEND_TIMEOUT_MS = 30_000;
 loopback.addSubnet('127.0.0.0', 8);
 loopback.addAddress('::1', 'ipv6');
 

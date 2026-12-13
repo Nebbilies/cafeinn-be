@@ -2,8 +2,18 @@ import type { ZodType } from "zod";
 import { Prisma } from "../../generated/prisma/client.ts";
 import type { Transaction } from "../../database/transaction.ts";
 import { pageOffset } from "../../common/pagination.ts";
-import { deliveryAttemptSchema, deliveryJournalSchema, type DeliveryAttempt, type DeliveryJournalEntry, type InvitationListQuery } from "./event-invitations.schema.ts";
-import { INVITATION_ENTITY, INVITATION_DELIVERY_ENTITY, INVITATION_DELIVERY_SCHEMA } from "./constants/event-invitations.constants.ts";
+import {
+  deliveryAttemptSchema,
+  deliveryJournalSchema,
+  type DeliveryAttempt,
+  type DeliveryJournalEntry,
+  type InvitationListQuery,
+} from "./event-invitations.schema.ts";
+import {
+  INVITATION_ENTITY,
+  INVITATION_DELIVERY_ENTITY,
+  INVITATION_DELIVERY_SCHEMA,
+} from "./constants/event-invitations.constants.ts";
 import { audit } from "../../common/audit/audit.ts";
 import { lockArtist as lockArtistContext } from "../artists/artists.public.ts";
 
@@ -24,7 +34,10 @@ export async function findArtist(tx: Transaction, id: number) {
   return tx.artist.findUnique({ where: { id } });
 }
 export async function findProgramSummary(tx: Transaction, id: number) {
-  return tx.program.findUnique({ where: { id }, select: { id: true, name: true } });
+  return tx.program.findUnique({
+    where: { id },
+    select: { id: true, name: true },
+  });
 }
 export async function updateUnexpiredPendingInvitation(
   tx: Transaction,
@@ -52,9 +65,10 @@ export async function hasConfirmedConflict(
       artistId: input.artistId,
       id: { not: input.invitationId },
       status: "ACCEPTED",
+      commitmentReleasedAt: null,
       startsAt: { lt: input.endsAt },
-      endsAt: { gt: input.startsAt },
-      program: { status: { not: "CANCELLED" }, endsAt: { gt: input.now } },
+      endsAt: { gt: input.startsAt > input.now ? input.startsAt : input.now },
+      program: { status: { not: "CANCELLED" } },
     },
     select: { id: true },
   });
@@ -66,7 +80,7 @@ export async function hasConfirmedConflict(
         { invitationId: null },
         {
           invitationId: { not: input.invitationId },
-          invitation: { status: "ACCEPTED" },
+          invitation: { status: "ACCEPTED", commitmentReleasedAt: null },
         },
       ],
       status: "PARTICIPATING",
@@ -106,7 +120,7 @@ export async function duplicateProposal(
       startsAt: { lt: input.endsAt },
       endsAt: { gt: input.startsAt },
       OR: [
-        { status: "ACCEPTED" },
+        { status: "ACCEPTED", commitmentReleasedAt: null },
         { status: "PENDING", responseDeadline: { gt: input.now } },
       ],
     },
@@ -163,14 +177,20 @@ export async function deliveryHistory(tx: Transaction, id: number) {
     },
     select: { details: true },
   });
-  return parseDeliveryEntries(rows.map((row) => row.details), deliveryJournalSchema);
+  return parseDeliveryEntries(
+    rows.map((row) => row.details),
+    deliveryJournalSchema,
+  );
 }
 
 export function parseDeliveryAttempts(value: unknown) {
   return parseDeliveryEntries(value, deliveryAttemptSchema);
 }
 
-function parseDeliveryEntries<T extends DeliveryAttempt>(value: unknown, schema: ZodType<T>) {
+function parseDeliveryEntries<T extends DeliveryAttempt>(
+  value: unknown,
+  schema: ZodType<T>,
+) {
   const history = new Map<number, T>();
   if (typeof value === "string") {
     try {
@@ -185,7 +205,8 @@ function parseDeliveryEntries<T extends DeliveryAttempt>(value: unknown, schema:
     if (!entry.success) continue;
     const existing = history.get(entry.data.attempt);
     // Each attempt has one claim and at most one outcome. SQL aggregation can return them in either order.
-    if (!existing || existing.state === "CLAIMED") history.set(entry.data.attempt, entry.data);
+    if (!existing || existing.state === "CLAIMED")
+      history.set(entry.data.attempt, entry.data);
   }
   return history;
 }
@@ -219,6 +240,7 @@ type InvitationPageRow = {
   updatedAt: Date | null;
   artistName: string | null;
   artistEmail: string | null;
+  commitmentReleasedAt: Date | null;
   delivery: Prisma.JsonValue | null;
   response: Prisma.JsonValue | null;
   respondedAt: Date | null;
@@ -261,6 +283,7 @@ export async function invitationPage(
     SELECT total.totalItems,p.id,p.program_id AS programId,p.artist_id AS artistId,p.starts_at AS startsAt,
       p.ends_at AS endsAt,p.content,p.fee,p.response_deadline AS responseDeadline,p.status,p.created_at AS createdAt,
       p.updated_at AS updatedAt,a.stage_name AS artistName,a.email AS artistEmail,
+      p.commitment_released_at AS commitmentReleasedAt,
       (SELECT JSON_ARRAYAGG(JSON_OBJECT(
           'state', JSON_EXTRACT(d.details, '$.state'),
           'attempt', JSON_EXTRACT(d.details, '$.attempt'),

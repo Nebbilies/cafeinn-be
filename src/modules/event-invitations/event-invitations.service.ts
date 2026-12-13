@@ -6,8 +6,12 @@ import { pageResult } from "../../common/pagination.ts";
 import { transaction, type Transaction } from "../../database/transaction.ts";
 import { authorize } from "../auth/auth.service.ts";
 import { sendMail } from "../notifications/mail.service.ts";
-import { lockProgramContext } from "../programs/programs.public.ts";
-import { requireAcousticArea } from "../tables/tables.public.ts";
+import { confirmedMailFailure } from "../notifications/utils/mail-outcome.ts";
+import {
+  lockProgramContext,
+  requireProgramArea,
+  requireLatestDraftInterval,
+} from "../programs/programs.public.ts";
 import type {
   CreateInvitationInput,
   DeliveryAttempt,
@@ -32,9 +36,11 @@ import {
   invitationLinks,
   validResponseToken,
 } from "./utils/invitation-links.ts";
-import { invitationEmail, invitationTitle } from "./utils/invitation-messages.ts";
 import {
-  confirmedMailFailure,
+  invitationEmail,
+  invitationTitle,
+} from "./utils/invitation-messages.ts";
+import {
   deliveryMayBeClaimed,
   deliveryOutcomeMatches,
   firstResponseDecision,
@@ -83,6 +89,7 @@ type InvitationApiRow = {
   artistId: number;
   artist?: { stageName: string };
   artistName?: string | null;
+  commitmentReleasedAt?: Date | null;
   startsAt: Date;
   endsAt: Date;
   content: string;
@@ -94,7 +101,10 @@ type InvitationApiRow = {
 };
 
 function invitationContext(
-  row: Pick<InvitationApiRow, "startsAt" | "endsAt" | "content" | "fee" | "responseDeadline">,
+  row: Pick<
+    InvitationApiRow,
+    "startsAt" | "endsAt" | "content" | "fee" | "responseDeadline"
+  >,
   artist: string,
   program: string,
 ): DeliveryJournalEntry["context"] {
@@ -109,7 +119,10 @@ function invitationContext(
   };
 }
 
-function deliveryDto(history: ReadonlyMap<number, DeliveryAttempt>, now = new Date()) {
+function deliveryDto(
+  history: ReadonlyMap<number, DeliveryAttempt>,
+  now = new Date(),
+) {
   const { latest, status } = invitationDeliveryState(history, now);
   return {
     status,
@@ -118,7 +131,11 @@ function deliveryDto(history: ReadonlyMap<number, DeliveryAttempt>, now = new Da
   };
 }
 
-function effectiveInvitationStatus(status: InvitationStatus, deadline: Date, now: Date) {
+function effectiveInvitationStatus(
+  status: InvitationStatus,
+  deadline: Date,
+  now: Date,
+) {
   return status === "PENDING" && deadline <= now ? "EXPIRED" : status;
 }
 
@@ -140,6 +157,9 @@ function dto(
     fee: Number(row.fee),
     responseDeadline: row.responseDeadline.toISOString(),
     status: effectiveInvitationStatus(row.status, row.responseDeadline, now),
+    ...(row.commitmentReleasedAt
+      ? { commitmentReleasedAt: row.commitmentReleasedAt.toISOString() }
+      : {}),
     respondedAt: response
       ? responseTime(response.details, response.createdAt)
       : null,
@@ -163,7 +183,10 @@ async function readAfterDelivery(
 ): Promise<InvitationDto> {
   try {
     const current = await detail(token, program, previous.id);
-    return { ...current, ...(attempt.warning && { deliveryWarning: attempt.warning }) };
+    return {
+      ...current,
+      ...(attempt.warning && { deliveryWarning: attempt.warning }),
+    };
   } catch {
     return {
       ...previous,
@@ -209,6 +232,7 @@ export async function list(
                 createdAt: row.createdAt!,
                 updatedAt: row.updatedAt!,
                 artistName: row.artistName,
+                commitmentReleasedAt: row.commitmentReleasedAt,
               },
               repository.parseDeliveryAttempts(row.delivery),
               row.response
@@ -227,7 +251,11 @@ export async function list(
 async function readInvitation(tx: Transaction, program: number, id: number) {
   const found = await repository.invitationDetail(tx, program, id);
   if (!found)
-    throw api(404, "INVITATION_NOT_FOUND", "The invitation was not found in this program.");
+    throw api(
+      404,
+      "INVITATION_NOT_FOUND",
+      "The invitation was not found in this program.",
+    );
   return dto(
     { ...found.row, programName: found.row.program.name },
     found.delivery,
@@ -250,14 +278,38 @@ export async function create(
   const created = await transaction(async (tx) => {
     const actor = await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
     assertInvitationConfiguration();
-    const program = await lockProgramContext(tx, programId);
+    const draftArea =
+      input.scheduleVersionId === undefined
+        ? undefined
+        : (
+            await requireLatestDraftInterval(
+              tx,
+              programId,
+              input.scheduleVersionId,
+            )
+          ).areaId;
+    const program = await lockProgramContext(tx, programId, draftArea);
     if (program.status === "CANCELLED" || program.endsAt <= new Date())
       throw api(
         409,
         "PROGRAM_NOT_ELIGIBLE",
         "Choose a future program that has not been cancelled.",
       );
-    await requireAcousticArea(tx, program.areaId);
+    const interval =
+      input.scheduleVersionId === undefined
+        ? program
+        : await requireLatestDraftInterval(
+            tx,
+            programId,
+            input.scheduleVersionId,
+          );
+    if (draftArea !== undefined && interval.areaId !== draftArea)
+      throw api(
+        409,
+        "STALE_PROGRAM",
+        "The draft venue changed. Reload it and try again.",
+      );
+    await requireProgramArea(tx, interval.areaId);
     await repository.lockArtist(tx, input.artistId);
     const artist = await repository.findArtist(tx, input.artistId);
     if (!artist || artist.deletedAt || artist.status !== "ACTIVE")
@@ -268,8 +320,8 @@ export async function create(
     const now = new Date();
     if (
       !validInterval(startsAt, endsAt) ||
-      startsAt < program.startsAt ||
-      endsAt > program.endsAt ||
+      startsAt < interval.startsAt ||
+      endsAt > interval.endsAt ||
       deadline <= now ||
       deadline > startsAt
     )
@@ -327,7 +379,11 @@ export async function create(
     });
     return {
       invitation: dto(
-        { ...invitation, artistName: artist.stageName, programName: program.name },
+        {
+          ...invitation,
+          artistName: artist.stageName,
+          programName: program.name,
+        },
         new Map([[0, journal]]),
       ),
       actorId: actor.id,
@@ -336,7 +392,11 @@ export async function create(
 
   let attempt: DeliveryAttemptResult;
   try {
-    attempt = await attemptDelivery(created.invitation.id, created.actorId, mailer);
+    attempt = await attemptDelivery(
+      created.invitation.id,
+      created.actorId,
+      mailer,
+    );
   } catch (error) {
     attempt = { warning: deliveryStartWarning(error) };
   }
@@ -377,18 +437,38 @@ async function claimDelivery(
     const { latest: last, status } = invitationDeliveryState(history, now);
     if (!last) return null;
     if (status === "SENT") {
-      throw api(409, "DELIVERY_ALREADY_SUCCEEDED", "The mail server has already accepted this invitation email.");
+      throw api(
+        409,
+        "DELIVERY_ALREADY_SUCCEEDED",
+        "The mail server has already accepted this invitation email.",
+      );
     }
     if (!canUseInvitation(invitation, now)) return null;
     requireCurrentRecipient(last.recipient, invitation.artist.email);
-    if (confirmUncertainAttempt !== undefined && confirmUncertainAttempt !== last.attempt) {
-      throw api(409, "DELIVERY_ATTEMPT_CHANGED", "The delivery attempt has changed. Reload the invitation before resending.");
+    if (
+      confirmUncertainAttempt !== undefined &&
+      confirmUncertainAttempt !== last.attempt
+    ) {
+      throw api(
+        409,
+        "DELIVERY_ATTEMPT_CHANGED",
+        "The delivery attempt has changed. Reload the invitation before resending.",
+      );
     }
     if (status === "UNKNOWN" && confirmUncertainAttempt === undefined) {
-      throw api(409, "DELIVERY_CONFIRMATION_REQUIRED", "The previous email may have been accepted. Reload the invitation and explicitly confirm a resend of the current attempt.");
+      throw api(
+        409,
+        "DELIVERY_CONFIRMATION_REQUIRED",
+        "The previous email may have been accepted. Reload the invitation and explicitly confirm a resend of the current attempt.",
+      );
     }
-    if (!deliveryMayBeClaimed(status, confirmUncertainAttempt !== undefined)) return null;
-    const links = invitationLinks(id, invitation.acceptToken, invitation.declineToken);
+    if (!deliveryMayBeClaimed(status, confirmUncertainAttempt !== undefined))
+      return null;
+    const links = invitationLinks(
+      id,
+      invitation.acceptToken,
+      invitation.declineToken,
+    );
     const claimId = randomUUID(),
       attempt = last.attempt + 1;
     const journal: DeliveryJournalEntry = {
@@ -429,7 +509,8 @@ async function completeDelivery(
     await repository.lockArtist(tx, initial.artistId);
     await repository.lockInvitation(tx, claim.id);
     const history = await repository.deliveryHistory(tx, claim.id);
-    if (!deliveryOutcomeMatches(history.get(claim.attempt), claim.claimId)) return deliveryDto(history);
+    if (!deliveryOutcomeMatches(history.get(claim.attempt), claim.claimId))
+      return deliveryDto(history);
     const entry: DeliveryJournalEntry = {
       schema: INVITATION_DELIVERY_SCHEMA,
       state,
@@ -501,8 +582,13 @@ async function attemptDelivery(
       const invitation = await repository.findInvitation(tx, claim.id);
       const now = new Date();
       const { latest, status } = invitationDeliveryState(history, now);
-      if (!deliveryOutcomeMatches(latest, claim.claimId) || status !== "CLAIMED" ||
-          !invitation || !canUseInvitation(invitation, now)) return;
+      if (
+        !deliveryOutcomeMatches(latest, claim.claimId) ||
+        status !== "CLAIMED" ||
+        !invitation ||
+        !canUseInvitation(invitation, now)
+      )
+        return;
       requireCurrentRecipient(claim.recipient, invitation.artist.email);
 
       // Start the mailer under the same row lock used to replace claims.
@@ -521,7 +607,9 @@ async function attemptDelivery(
     const delivery = await completeDelivery(claim, outcome, employeeId);
     if (delivery) attempt.delivery = delivery;
   } catch {
-    attempt.warning = submission ? INVITATION_DELIVERY_WARNINGS.outcome : attempt.warning ?? INVITATION_DELIVERY_WARNINGS.claim;
+    attempt.warning = submission
+      ? INVITATION_DELIVERY_WARNINGS.outcome
+      : (attempt.warning ?? INVITATION_DELIVERY_WARNINGS.claim);
   }
   attempt.delivery ??= deliveryDto(new Map([[journal.attempt, journal]]));
   return attempt;
@@ -530,16 +618,27 @@ export async function retry(
   token: string,
   program: number,
   id: number,
-  { mailer = sendMail, confirmUncertainAttempt }: {
+  {
+    mailer = sendMail,
+    confirmUncertainAttempt,
+  }: {
     mailer?: typeof sendMail;
     confirmUncertainAttempt?: number;
   } = {},
 ) {
   const previous = await transaction(async (tx) => {
     const actor = await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
-    return { actorId: actor.id, invitation: await readInvitation(tx, program, id) };
+    return {
+      actorId: actor.id,
+      invitation: await readInvitation(tx, program, id),
+    };
   }, "RepeatableRead");
-  const attempt = await attemptDelivery(id, previous.actorId, mailer, confirmUncertainAttempt);
+  const attempt = await attemptDelivery(
+    id,
+    previous.actorId,
+    mailer,
+    confirmUncertainAttempt,
+  );
   if (attempt.startFailure) throw attempt.startFailure.error;
   return readAfterDelivery(token, program, previous.invitation, attempt);
 }
@@ -572,11 +671,20 @@ export async function withdraw(
         "The invitation was not found in this program.",
       );
     if (found.status === "SUPERSEDED") return readInvitation(tx, program, id);
-    const updated = found.status === "PENDING"
-      ? await repository.updateUnexpiredPendingInvitation(tx, id, "SUPERSEDED")
-      : 0;
+    const updated =
+      found.status === "PENDING"
+        ? await repository.updateUnexpiredPendingInvitation(
+            tx,
+            id,
+            "SUPERSEDED",
+          )
+        : 0;
     if (updated !== 1)
-      throw api(409, "INVITATION_NOT_PENDING", "Only an unanswered invitation before its deadline can be withdrawn.");
+      throw api(
+        409,
+        "INVITATION_NOT_PENDING",
+        "Only an unanswered invitation before its deadline can be withdrawn.",
+      );
     await audit(tx, {
       employeeId: actor.id,
       action: "RECORD_UPDATED",
@@ -602,7 +710,7 @@ function canUseInvitation(invitation: FoundInvitation, now: Date) {
       status: invitation.status,
       deadline: invitation.responseDeadline,
       programStatus: invitation.program.status,
-      programEndsAt: invitation.program.endsAt,
+      performanceEndsAt: invitation.endsAt,
       artistStatus: invitation.artist.status,
       artistDeletedAt: invitation.artist.deletedAt,
     },
@@ -629,7 +737,11 @@ function requireAvailableResponse(invitation: FoundInvitation, now: Date) {
 }
 
 function invitationUnavailable() {
-  return api(410, "INVITATION_UNAVAILABLE", "This invitation has expired, been withdrawn, or is no longer available.");
+  return api(
+    410,
+    "INVITATION_UNAVAILABLE",
+    "This invitation has expired, been withdrawn, or is no longer available.",
+  );
 }
 
 function recordedResponseMessage(status: "ACCEPTED" | "DECLINED") {
@@ -649,12 +761,19 @@ export async function previewResponse(
       token,
     );
     if (invitation.status === "ACCEPTED" || invitation.status === "DECLINED") {
-      return { kind: "recorded" as const, message: recordedResponseMessage(invitation.status) };
+      return {
+        kind: "recorded" as const,
+        message: recordedResponseMessage(invitation.status),
+      };
     }
     requireAvailableResponse(invitation, new Date());
     return {
       kind: "confirmation" as const,
-      context: invitationContext(invitation, invitation.artist.stageName, invitation.program.name),
+      context: invitationContext(
+        invitation,
+        invitation.artist.stageName,
+        invitation.program.name,
+      ),
     };
   });
 }
@@ -709,7 +828,11 @@ export async function respond(
         );
     }
     const decision = prior.status;
-    const changed = await repository.updateUnexpiredPendingInvitation(tx, id, decision);
+    const changed = await repository.updateUnexpiredPendingInvitation(
+      tx,
+      id,
+      decision,
+    );
     if (changed !== 1) {
       const winner = await repository.findInvitation(tx, id);
       if (

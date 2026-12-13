@@ -105,6 +105,14 @@ enum ScheduleSlotKind {
   PREPARATION
 }
 
+enum EventNotificationStatus {
+  PENDING
+  SENDING
+  SENT
+  FAILED
+  UNCERTAIN
+}
+
 enum ArtistKind {
   SOLO
   BAND
@@ -543,6 +551,7 @@ model Program {
   status                     ProgramStatus
   recurringBatchId           Int?          @map("recurring_batch_id") @db.Int
   publishedScheduleVersionId Int?          @unique @map("published_schedule_version_id") @db.Int
+  scheduleDisruptedAt        DateTime?     @map("schedule_disrupted_at") @db.Timestamp(3)
   createdAt                  DateTime      @default(now()) @map("created_at") @db.Timestamp(3)
   updatedAt                  DateTime      @default(now()) @updatedAt @map("updated_at") @db.Timestamp(3)
 
@@ -552,6 +561,7 @@ model Program {
   artistInvitations        ArtistInvitation[] @relation("ArtistInvitation_programId")
   scheduleVersions         ScheduleVersion[]  @relation("ScheduleVersion_programId")
   specialEvent             SpecialEvent?      @relation("SpecialEvent_programId")
+  scheduleNotifications    EventScheduleNotification[]
 
   @@index([areaId])
   @@index([recurringBatchId])
@@ -599,6 +609,7 @@ model ScheduleVersion {
   programId Int                   @map("program_id") @db.Int
   version   Int                   @db.UnsignedSmallInt
   reason    String?               @db.VarChar(255)
+  snapshot  Json?                 @db.Json
   status    ScheduleVersionStatus
   createdAt DateTime              @default(now()) @map("created_at") @db.Timestamp(3)
   updatedAt DateTime              @default(now()) @updatedAt @map("updated_at") @db.Timestamp(3)
@@ -607,7 +618,7 @@ model ScheduleVersion {
   scheduleSlots       ScheduleSlot[] @relation("ScheduleSlot_scheduleVersionId")
   program             Program        @relation("ScheduleVersion_programId", fields: [programId], references: [id], onDelete: Restrict, onUpdate: Restrict)
 
-  @@index([programId, version])
+  @@unique([programId, version])
   @@map("schedule_versions")
 }
 
@@ -619,6 +630,7 @@ model ScheduleSlot {
   endsAt            DateTime         @map("ends_at") @db.Timestamp(3)
   kind              ScheduleSlotKind
   stage             String           @db.VarChar(50)
+  content           String?          @db.Text
   createdAt         DateTime         @default(now()) @map("created_at") @db.Timestamp(3)
   updatedAt         DateTime         @default(now()) @updatedAt @map("updated_at") @db.Timestamp(3)
 
@@ -662,6 +674,7 @@ model ArtistInvitation {
   acceptToken      String           @unique @map("accept_token") @db.Char(64)
   declineToken     String           @unique @map("decline_token") @db.Char(64)
   status           InvitationStatus
+  commitmentReleasedAt DateTime?   @map("commitment_released_at") @db.Timestamp(3)
   createdAt        DateTime         @default(now()) @map("created_at") @db.Timestamp(3)
   updatedAt        DateTime         @default(now()) @updatedAt @map("updated_at") @db.Timestamp(3)
 
@@ -672,6 +685,26 @@ model ArtistInvitation {
   @@index([programId])
   @@index([artistId])
   @@map("artist_invitations")
+}
+
+model EventScheduleNotification {
+  id            Int                     @id @default(autoincrement()) @db.Int
+  programId     Int                     @map("program_id") @db.Int
+  deliveryKey   String                  @unique @map("delivery_key") @db.Char(64)
+  event         String                  @db.VarChar(24)
+  versionId     Int?                    @map("version_id") @db.Int
+  recipient     String                  @db.VarChar(100)
+  subject       String                  @db.VarChar(255)
+  body          String                  @db.Text
+  status        EventNotificationStatus @default(PENDING)
+  attempts      Int                     @default(0) @db.UnsignedInt
+  lastAttemptAt DateTime?               @map("last_attempt_at") @db.Timestamp(3)
+  createdAt     DateTime                @default(now()) @map("created_at") @db.Timestamp(3)
+
+  program Program @relation(fields: [programId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([programId, id])
+  @@map("event_schedule_notifications")
 }
 
 /// Source ERD: PHAN_CONG
