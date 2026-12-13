@@ -25,6 +25,7 @@ import { check, scheduleChecks } from "./utils/schedule-checklist.ts";
 import {
   currentSnapshot, readSnapshot, scheduleTimeChanged, scheduleWindow, slotsForReplacement, slotsFromVersion,
 } from "./utils/schedule-snapshot.ts";
+import { publicationStateFor, publishedProgramContent, publicScheduleSlots } from "./event-schedules.public.ts";
 import { confirmation } from "./utils/assignment-confirmation.ts";
 import { scheduleEmail } from "./utils/schedule-email.ts";
 import { queueNotices } from "./schedule-notifications.ts";
@@ -510,17 +511,11 @@ export function publicSchedule(programId: number) {
     if (program.status === "DRAFT" || !program.publishedScheduleVersionId)
       throw new ApiError(404, "PUBLIC_PROGRAM_NOT_FOUND", "This program has not been published.");
     const version = await requireVersion(tx, programId, program.publishedScheduleVersionId);
-    const snapshot = readSnapshot(version.snapshot) ?? currentSnapshot(program);
-    const state = program.status === "CANCELLED" ? "CANCELLED" : program.scheduleDisruptedAt ? "UPDATING" : "PUBLISHED";
+    const state = publicationStateFor(program);
     return {
       programId, versionId: version.id, publicationState: state,
-      program: snapshot.program,
-      slots: state === "PUBLISHED" ? version.scheduleSlots.map((slot) => ({
-        id: slot.id, kind: slot.kind, stage: slot.stage, content: slot.content,
-        startsAt: slot.startsAt.toISOString(), endsAt: slot.endsAt.toISOString(),
-        artists: slot.artistAssignments.filter(({ status }) => status === "PARTICIPATING")
-          .map(({ artist }) => artist.stageName),
-      })) : [],
+      program: publishedProgramContent(program, version.snapshot),
+      slots: state === "PUBLISHED" ? publicScheduleSlots(version.scheduleSlots) : [],
       bookingAllowed: state === "PUBLISHED" && bookingAllowedFor(program),
     };
   }, "RepeatableRead");

@@ -241,3 +241,11 @@ New demo accounts use the password configured when the seed first ran:
 ## Program management
 
 Staff program management now supports special drafts, recurring previews/selected generation and guarded draft edits/deletion. Review the new program migration before recurring operations. Preview/create use existing staff authentication with no separate signing secret. See [program management](docs/program-management.md) for contracts, locks, repeat-submission behavior, configuration and isolated MySQL tests. Existing demo/shared databases were not migrated by this implementation.
+
+## Public program lookup
+
+Guests can browse `GET /api/v1/public/programs` without signing in. Use `fromDate` and `toDate` for inclusive Vietnam start dates and `search` for the program name or a visible artist's stage name. Direct details at `GET /api/v1/public/programs/{programId}` remain available after the program ends. Special events include advisory seat counts and the registration state. Recurring programs are free. See `/api-docs/` for the response fields and closure reasons.
+
+Details use the effective BL-049 publication, including published slot content. When a schedule is updating or cancelled, details show that state, omit the slots, and close registration.
+
+Run the public lookup integration scenario with `node --test tests/public-programs.integration.ts` and `PROGRAM_TEST_DATABASE_URL` set to an empty, migrated, disposable MySQL schema on loopback with the `cafeinn_program_test_` prefix.

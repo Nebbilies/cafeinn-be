@@ -35,6 +35,39 @@ export function addDemoPrograms(data: DemoData, calendar: DemoCalendar) {
   return programDays;
 }
 
+export function addPublicLookupPrograms(data: DemoData, { at, meta }: DemoCalendar) {
+  const fixtures = [
+    { name: "Weekly acoustic showcase", day: 5, status: "PUBLISHED", kind: "RECURRING" },
+    { name: "Cancelled acoustic special", day: 6, status: "CANCELLED", kind: "SPECIAL" },
+    { name: "Acoustic rehearsal draft", day: 7, status: "DRAFT", kind: "SPECIAL" },
+  ] as const;
+
+  for (const { name, day, status, kind } of fixtures) {
+    const id = data.program.length + 1;
+    const startsAt = at(day, 16);
+    const endsAt = at(day, 18);
+    data.program.push({
+      id, areaId: 2, name, description: "Demo acoustic program", coverImageUrl: null,
+      revision: 1, kind, startsAt, endsAt, status, recurringBatchId: null,
+      publishedScheduleVersionId: status === "DRAFT" ? null : id, ...meta(at(-2)),
+    });
+    if (kind === "SPECIAL") {
+      data.specialEvent.push({
+        programId: id, capacityLimit: 50, surchargePerPerson: 50000,
+        registrationDeadline: at(day, 15), cancellationDeadline: at(day - 1, 16),
+        holdMinutes: 30, ...meta(at(-2)),
+      });
+    }
+    if (status !== "DRAFT") {
+      data.scheduleVersion.push({ id, programId: id, version: 1, reason: "Demo publication", status: "PUBLISHED", ...meta(at(-2)) });
+      data.scheduleSlot.push({
+        id: data.scheduleSlot.length + 1, scheduleVersionId: id, startsAt, endsAt,
+        kind: "PERFORMANCE", stage: "Main stage", ...meta(at(-2)),
+      });
+    }
+  }
+}
+
 function addDemoProgram(
   data: DemoData,
   calendar: DemoCalendar,

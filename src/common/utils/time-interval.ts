@@ -14,10 +14,14 @@ export function vietnamDate(value: Date) {
     .slice(0, 10);
 }
 
+export function vietnamMidnight(date: string) {
+  return new Date(`${date}T00:00:00${VIETNAM_OFFSET}`);
+}
+
 // Include both business dates using an exclusive end at the next local midnight.
 export function vietnamDateRange(fromDate: string, toDate: string) {
-  const start = new Date(`${fromDate}T00:00:00${VIETNAM_OFFSET}`);
-  const end = new Date(`${toDate}T00:00:00${VIETNAM_OFFSET}`);
+  const start = vietnamMidnight(fromDate);
+  const end = vietnamMidnight(toDate);
   end.setUTCDate(end.getUTCDate() + 1);
   return { start, end };
 }
