@@ -7,11 +7,12 @@ type TriggerConnection = {
 export async function withRollbackTrigger(
   connection: TriggerConnection,
   run: () => Promise<void>,
+  action: 'RECURRING_GENERATED' | 'ITEM_PREPARED' = 'RECURRING_GENERATED',
 ) {
   let created = false;
   try {
     await connection.query(
-      "CREATE TRIGGER program_test_rollback BEFORE INSERT ON audit_logs FOR EACH ROW BEGIN IF NEW.action = 'RECURRING_GENERATED' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'program_test_rollback: RECURRING_GENERATED'; END IF; END",
+      `CREATE TRIGGER program_test_rollback BEFORE INSERT ON audit_logs FOR EACH ROW BEGIN IF NEW.action = '${action}' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'program_test_rollback: ${action}'; END IF; END`,
     );
     created = true;
     await run();
