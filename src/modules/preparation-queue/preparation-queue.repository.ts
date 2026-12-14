@@ -81,7 +81,10 @@ export async function readPreparationQueue(
       WHERE ${
         query.search
           ? Prisma.sql`LOCATE(${query.search}, CONCAT_WS(' ', o.code, o.location,
-          CASE WHEN o.service_type = 'TAKEAWAY' THEN 'Mang đi Takeaway' END)) > 0`
+          CASE o.service_type
+            WHEN 'DINE_IN' THEN CONCAT('Bàn ', o.location, ' Table ', o.location)
+            WHEN 'TAKEAWAY' THEN 'Mang đi Takeaway'
+          END)) > 0`
           : Prisma.sql`1 = 1`
       }
       GROUP BY o.id, o.code, o.service_type, o.status, o.location, o.created_at

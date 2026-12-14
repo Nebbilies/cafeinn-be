@@ -52,7 +52,7 @@ export const preparationPaths = {
       security,
       summary: "List orders by preparation progress",
       description:
-        "Requires sales.manage. Pending orders are oldest first, including confirmed takeaway and paid orders. The prepared tab contains orders created today in Vietnam with prepared units and no units remaining. Search and service type apply to both tab counts.",
+        "Requires sales.manage. Pending orders are oldest first, including confirmed takeaway and paid orders. The prepared tab contains orders created today in Vietnam with prepared units and no units remaining. Search and service type apply to both tab counts. Table search accepts both the code and the Vietnamese or English label, for example B17, Bàn B17, or Table B17.",
       parameters: Object.entries({
         ...paginationParameters,
         ...preparationFilters.shape,

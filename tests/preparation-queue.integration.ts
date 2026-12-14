@@ -86,6 +86,23 @@ test('preparation reads and updates confirmed orders atomically on MySQL', async
   assert.deepEqual(outside.data.items, []);
   assert.equal(outside.data.pagination.totalItems, 1);
 
+  const table = await db.diningTable.create({ data: {
+    code: `T${suffix}`, seats: 4, status: 'ACTIVE', occupancy: 'OCCUPIED',
+    area: { create: { name: `Area ${suffix}`, kind: 'REGULAR', status: 'ACTIVE' } },
+  } });
+  const tableOrder = await db.order.create({ data: {
+    serviceType: 'DINE_IN', status: 'OPEN', totalAmount: 12_000, createdInShiftId: shift.id,
+    diningTableId: table.id, orderItems: { create: { menuItemId: tea.id, quantity: 1, unitPrice: 12_000 } },
+  } });
+  for (const search of [table.code, `Bàn ${table.code}`, `Table ${table.code}`]) {
+    const query = new URLSearchParams({ search, serviceType: 'DINE_IN' });
+    const matches = await request(`${listPath}?${query}`);
+    assert.equal(matches.status, 200, JSON.stringify(matches.data));
+    assert.deepEqual(matches.data.items.map(({ orderId }: { orderId: number }) => orderId), [tableOrder.id], search);
+    assert.equal(matches.data.items[0].location, table.code);
+    assert.equal(matches.data.pagination.totalItems, 1);
+  }
+
   const invalid = await request(writePath, { operationId: operation(), lines: [
     { orderItemId: oldLine.id, quantity: 1 }, { orderItemId: recentLine.id, quantity: 2 },
   ] });
