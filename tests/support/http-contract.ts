@@ -104,15 +104,19 @@ type StaffProtectedOperation = { security?: unknown };
 
 export function openApiStaffOnlyOperations<
   TDocument extends { paths: Record<string, unknown> },
->(document: TDocument, path: string): TDocument['paths'][string] {
+>(
+  document: TDocument,
+  path: string,
+  methods: readonly string[] = ['get', 'patch', 'delete'],
+): TDocument['paths'][string] {
   const detail = document.paths[path];
   assert.ok(detail, path);
-  for (const method of ['get', 'patch', 'delete'] as const) {
+  for (const method of methods) {
     const operation: StaffProtectedOperation | undefined = (
       detail as Record<string, StaffProtectedOperation | undefined>
     )[method];
     assert.ok(operation, `${method.toUpperCase()} ${path}`);
-    assert.deepEqual(operation.security, [{ staffCookie: [] }]);
+    assert.deepEqual(operation.security, [{ staffCookie: [] }], `${method.toUpperCase()} ${path}`);
   }
   return detail as TDocument['paths'][string];
 }

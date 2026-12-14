@@ -103,6 +103,7 @@ test('preparation reads and updates confirmed orders atomically on MySQL', async
   const prepared = await request(writePath, body);
   assert.equal(prepared.status, 200, JSON.stringify(prepared.data));
   assert.equal(prepared.data.order.items[0].remainingQuantity, 1);
+  assert.equal(typeof prepared.data.order.serverTime, 'string');
   await disconnectDatabase();
   const replay = await request(writePath, body);
   assert.equal(replay.status, 409, 'The persisted operation must return PREPARATION_ALREADY_PROCESSED.');
@@ -132,26 +133,35 @@ test('preparation reads and updates confirmed orders atomically on MySQL', async
   }), /chk_order_items_quantities/);
   const roomData = { status: 'ACTIVE' as const, capacity: 4, hourlyRate: 30_000, minimumDurationMinutes: 30 };
   const originalRoom = await database.studyRoom.create({ data: { ...roomData, code: `A${suffix}`, name: 'First room' } });
-  const currentRoom = await database.studyRoom.create({ data: { ...roomData, code: `B${suffix}`, name: 'Current room' } });
+  const interimRoom = await database.studyRoom.create({ data: { ...roomData, code: `B${suffix}`, name: 'Interim room' } });
+  const currentRoom = await database.studyRoom.create({ data: { ...roomData, code: `C${suffix}`, name: 'Current room' } });
   const rentalData = { guestCount: 2, contactName: 'Room guest', phone: '0900000000',
     hourlyRate: 30_000, minimumDurationMinutes: 30, roundingMinutes: 15,
     expectedCheckoutAt: new Date(now + 3_600_000) };
   const originalRental = await database.roomRental.create({ data: {
     ...rentalData, roomId: originalRoom.id, checkedInAt: old, checkedOutAt: recent,
   } });
+  const interimRental = await database.roomRental.create({ data: {
+    ...rentalData, roomId: interimRoom.id, checkedInAt: recent, checkedOutAt: orderTime,
+  } });
   const currentRental = await database.roomRental.create({ data: {
-    ...rentalData, roomId: currentRoom.id, checkedInAt: recent,
+    ...rentalData, roomId: currentRoom.id, checkedInAt: orderTime,
   } });
   const roomOrder = await database.order.create({ data: {
     status: 'PAID', serviceType: 'STUDY_ROOM', totalAmount: 12_000, createdInShiftId: shift.id, roomRentalId: originalRental.id,
     orderItems: { create: { menuItemId: tea.id, quantity: 1, unitPrice: 12_000, createdAt: old } },
   } });
   await database.auditLog.create({ data: {
+    action: 'ROOM_MOVED', entityType: 'RoomRental', entityKey: { id: interimRental.id },
+    details: { oldRentalId: originalRental.id, newRentalId: interimRental.id },
+  } });
+  await database.auditLog.create({ data: {
     action: 'ROOM_MOVED', entityType: 'RoomRental', entityKey: { id: currentRental.id },
-    details: { oldRentalId: originalRental.id, newRentalId: currentRental.id },
+    details: { from_rental_id: interimRental.id, to_rental_id: currentRental.id },
   } });
   const roomQueue = await request(`${listPath}?serviceType=STUDY_ROOM&search=${currentRoom.code}`);
   assert.equal(roomQueue.status, 200, JSON.stringify(roomQueue.data));
+  assert.equal(roomQueue.data.items.length, 1, 'Preparation must follow both forms of room-transfer audit payload.');
   assert.equal(roomQueue.data.items[0].orderId, roomOrder.id);
   assert.equal(roomQueue.data.items[0].status, 'PAID');
   assert.equal((await request(`${listPath}/${roomOrder.id}`)).data.location, `${currentRoom.code} · Current room`);

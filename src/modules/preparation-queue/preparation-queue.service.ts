@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { ApiError } from "../../common/api-error.ts";
 import { audit } from "../../common/audit/audit.ts";
 import { pageResult } from "../../common/pagination.ts";
@@ -42,6 +43,11 @@ const MYSQL_LOCK_CONFLICT_CODES: ReadonlySet<string> = new Set([
   "1205",
   "1213",
 ]);
+const rawMySqlErrorMeta = z.object({
+  driverAdapterError: z.object({
+    cause: z.object({ originalCode: z.string() }),
+  }),
+});
 
 export class PreparationQuantityError extends ApiError {
   readonly orderItemId: number;
@@ -126,11 +132,11 @@ function changes(
 
 function retryableWriteConflict(error: unknown) {
   if (!(error instanceof Prisma.PrismaClientKnownRequestError)) return false;
-  return (
-    error.code === "P2034" ||
-    (error.code === "P2010" &&
-      MYSQL_LOCK_CONFLICT_CODES.has(String(error.meta?.code)))
-  );
+  if (error.code === "P2034") return true;
+  if (error.code !== "P2010") return false;
+  const meta = rawMySqlErrorMeta.safeParse(error.meta);
+  return meta.success &&
+    MYSQL_LOCK_CONFLICT_CODES.has(meta.data.driverAdapterError.cause.originalCode);
 }
 
 export async function prepareOrder(

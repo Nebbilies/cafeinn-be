@@ -24,8 +24,10 @@ function locations(orders: Prisma.Sql) {
   return Prisma.sql`
     WITH RECURSIVE selected_orders AS (${orders}),
     moves AS (
-      SELECT JSON_UNQUOTE(JSON_EXTRACT(details, '$.oldRentalId')) AS from_id,
-             JSON_UNQUOTE(JSON_EXTRACT(details, '$.newRentalId')) AS to_id
+      SELECT COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(details, '$.from_rental_id')), 'null'),
+                      JSON_UNQUOTE(JSON_EXTRACT(details, '$.oldRentalId'))) AS from_id,
+             COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(details, '$.to_rental_id')), 'null'),
+                      JSON_UNQUOTE(JSON_EXTRACT(details, '$.newRentalId'))) AS to_id
       FROM audit_logs
       WHERE action = 'ROOM_MOVED' AND entity_type = 'RoomRental'
     ),

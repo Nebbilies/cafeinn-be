@@ -3,6 +3,7 @@ import test from 'node:test';
 import { createApp } from '../src/app.ts';
 import {
   expectForeignOriginRejected, expectInvalidBodies, expectInvalidQueries, expectStaffSessionRequired,
+  openApiStaffOnlyOperations,
 } from './support/http-contract.ts';
 import { serve } from './support/http-fixture.ts';
 
@@ -34,10 +35,10 @@ test('preparation validates filters, pagination and writes before storage access
 test('preparation routes are documented with staff security and duplicate acknowledgement', async (context) => {
   const base = await serve(createApp(), context);
   const document = await (await fetch(base + '/api-docs.json')).json();
-  const paths = document.paths;
-  for (const operation of [paths[list].get, paths[list + '/{orderId}'].get, paths[list + '/{orderId}/prepare'].post]) {
-    assert.deepEqual(operation.security, [{ staffCookie: [] }]);
-  }
-  assert.match(paths[list + '/{orderId}/prepare'].post.responses[409].description, /PREPARATION_ALREADY_PROCESSED/);
+  const queue = openApiStaffOnlyOperations(document, list, ['get']);
+  openApiStaffOnlyOperations(document, list + '/{orderId}', ['get']);
+  const operation = openApiStaffOnlyOperations(document, list + '/{orderId}/prepare', ['post']).post;
+  assert.ok(queue.get.responses[200].content['application/json'].schema.required.includes('pagination'));
+  assert.match(operation.responses[409].description, /PREPARATION_ALREADY_PROCESSED/);
   assert.equal((await fetch(base + '/api-docs/')).status, 200);
 });
