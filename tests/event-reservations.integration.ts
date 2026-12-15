@@ -227,7 +227,8 @@ test("BL-052 reservations use the published program and enforce the shared capac
     assert.equal(created.status, 201, JSON.stringify(created.body));
     assert.equal(created.body.deliveryStatus, "FAILED");
     assert.equal(created.body.booking.heldGuestCount, 1);
-    assert.equal((await db.eventBooking.findFirstOrThrow({ where: { specialEventId: event.id } })).phone, "84901234567");
+    const { phone: storedPhone } = await db.eventBooking.findFirstOrThrow({ where: { specialEventId: event.id } });
+    assert.equal(storedPhone, "84901234567");
     const code = created.body.booking.bookingCode;
     error(await post(createPath, { ...booking, ...verification }), 400, "INVALID_BOOKING_CODE");
     error(await requestOtp({ action: "MANAGE", email }), 429, "RATE_LIMITED");
@@ -248,7 +249,10 @@ test("BL-052 reservations use the published program and enforce the shared capac
     assert.deepEqual((await post(publicRoot + "/cancel", { bookingCode: code }, access)).body, cancelled.body);
     const records = await db.auditLog.findMany({ where: { entityType: "EventBooking" }, orderBy: { id: "asc" } });
     assert.deepEqual(records.map((row) => row.action), ["BOOKING_CREATED", "BOOKING_CANCELLED"]);
-    assert.doesNotMatch(JSON.stringify(records.map((row) => row.details)), /guest-online|0901234567/);
+    const auditDetails = JSON.stringify(records.map((row) => row.details));
+    assert.doesNotMatch(auditDetails, /guest-online/);
+    assert.equal(auditDetails.includes(booking.phone), false, "Audit includes the submitted phone");
+    assert.equal(auditDetails.includes(storedPhone), false, "Audit includes the normalized phone");
   });
 
   await context.test("OTP expiry, exhausted attempts and committed issuance cooldown", async () => {
@@ -342,12 +346,26 @@ test("BL-052 reservations use the published program and enforce the shared capac
     assert.equal(await db.auditLog.count({ where: { action: "BOOKING_CREATED" } }), auditCount + 1);
   });
 
+  await context.test("a six-person hold counts only guests who have yet to arrive", async () => {
+    const held = await fixture("Six places held", 10);
+    const partial = await fixture("Four places held after arrivals", 10);
+    await addBooking(held.id, { guests: 6 });
+    await addBooking(partial.id, { guests: 6, arrived: 2 });
+    const usage = await transaction((tx) => findEventSeatUsage(tx, [held.id, partial.id], new Date()));
+    assert.deepEqual(usage.get(held.id), { arrived: 0, held: 6 });
+    assert.deepEqual(usage.get(partial.id), { arrived: 2, held: 4 });
+    const tooLarge = { ...await intent(held.id, { guestCount: 6 }), guestConfirmed: true };
+    error(await post(staffBookings(held.id), tooLarge, staff), 409, "EVENT_CAPACITY_EXCEEDED");
+    const fits = { ...await intent(partial.id, { guestCount: 4 }), guestConfirmed: true };
+    assert.equal((await post(staffBookings(partial.id), fits, staff)).status, 201);
+  });
+
   await context.test("competing online and assisted writers serialize capacity and customer identity", async () => {
-    async function expectConflict(event: Awaited<ReturnType<typeof fixture>>, phone: string, code: string) {
+    async function expectConflict(event: Awaited<ReturnType<typeof fixture>>, phone: string, guestCount: number, code: string) {
       const email = "race-" + event.id + "@example.test";
-      const booking = { ...await intent(event.id), email };
+      const booking = { ...await intent(event.id), email, guestCount };
       const proof = await codeFor({ action: "CREATE", programId: event.id, booking });
-      const staffInput = { ...await intent(event.id, { phone, email: "staff-" + event.id + "@example.test" }), guestConfirmed: true };
+      const staffInput = { ...await intent(event.id, { phone, email: "staff-" + event.id + "@example.test" }), guestCount, guestConfirmed: true };
       const results = await raceAtAreaLock(area.id, [
         () => post(publicProgram(event.id) + "/bookings", { ...booking, ...proof }),
         () => post(staffBookings(event.id), staffInput, staff),
@@ -356,9 +374,10 @@ test("BL-052 reservations use the published program and enforce the shared capac
       assert.ok(rejected);
       error(rejected, 409, code);
       assert.equal(await db.eventBooking.count({ where: { specialEventId: event.id } }), 1);
+      assert.equal((await db.eventBooking.findFirstOrThrow({ where: { specialEventId: event.id } })).guestCount, guestCount);
     }
-    await expectConflict(await fixture("Last place", 1), "0912345678", "EVENT_CAPACITY_EXCEEDED");
-    await expectConflict(await fixture("Duplicate race", 3), "+84 90 123 4567", "EVENT_BOOKING_DUPLICATE");
+    await expectConflict(await fixture("Two groups of six", 10), "0912345678", 6, "EVENT_CAPACITY_EXCEEDED");
+    await expectConflict(await fixture("Duplicate race", 3), "+84 90 123 4567", 1, "EVENT_BOOKING_DUPLICATE");
   });
 
   await context.test("partial check-ins survive locked cancellation, expiry and no-show reconciliation", async () => {
