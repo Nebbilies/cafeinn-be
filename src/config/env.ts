@@ -10,6 +10,14 @@ export const trustedOriginSchema = z.url().refine((value) => {
 export const localPortalOrigin = 'http://localhost:3000';
 const portalOriginSchema = trustedOriginSchema;
 
+/**
+ * Per-minute request budgets for the study-room availability calendars. The public lookup is
+ * anonymous and scrapeable, so it receives the stricter budget; staff reads drive assisted booking.
+ */
+export const DEFAULT_ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT = 60;
+export const DEFAULT_ROOM_AVAILABILITY_STAFF_RATE_LIMIT = 240;
+const perMinuteLimitSchema = z.coerce.number().int().min(1);
+
 const environmentSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().min(1).max(65535).default(4000),
@@ -22,6 +30,12 @@ const environmentSchema = z.object({
   RECOVERY_SECRET: z.string().min(32).optional(),
   EVENT_INVITATION_SECRET: z.string().min(32).optional(),
   PUBLIC_APP_ORIGIN: trustedOriginSchema.optional(),
+  ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT_PER_MINUTE: perMinuteLimitSchema.default(
+    DEFAULT_ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT,
+  ),
+  ROOM_AVAILABILITY_STAFF_RATE_LIMIT_PER_MINUTE: perMinuteLimitSchema.default(
+    DEFAULT_ROOM_AVAILABILITY_STAFF_RATE_LIMIT,
+  ),
   DATABASE_URL: databaseUrlSchema.optional(),
   CLOUDINARY_URL: z.url().refine((value) => {
     const url = new URL(value);
@@ -41,6 +55,10 @@ export function readEnvironment(source: NodeJS.ProcessEnv = process.env): Enviro
   const publicOrigin = result.data.PUBLIC_APP_ORIGIN ? new URL(result.data.PUBLIC_APP_ORIGIN) : undefined;
   if (result.data.NODE_ENV === 'production' && publicOrigin && publicOrigin.protocol !== 'https:')
     throw new Error('Invalid environment fields: PUBLIC_APP_ORIGIN');
+  if (result.data.ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT_PER_MINUTE >=
+    result.data.ROOM_AVAILABILITY_STAFF_RATE_LIMIT_PER_MINUTE)
+    throw new Error('Invalid environment fields: ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT_PER_MINUTE ' +
+      '(must be lower than ROOM_AVAILABILITY_STAFF_RATE_LIMIT_PER_MINUTE)');
   return {
     ...result.data,
     CORS_ORIGIN: corsOrigin === '*' ? corsOrigin : new URL(corsOrigin).origin,

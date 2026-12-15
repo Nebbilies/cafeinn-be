@@ -10,7 +10,14 @@ try {
   const environment = readEnvironment();
   const logger = createLogger(environment.LOG_LEVEL);
   let stopScheduleNotifications: (() => Promise<void>) | undefined;
-  const server = createApp({ corsOrigin: environment.CORS_ORIGIN, trustedProxyIp:environment.TRUSTED_PROXY_IP }).listen(environment.PORT, () => {
+  const server = createApp({
+    corsOrigin: environment.CORS_ORIGIN,
+    trustedProxyIp: environment.TRUSTED_PROXY_IP,
+    roomAvailabilityRateLimits: {
+      publicPerMinute: environment.ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT_PER_MINUTE,
+      staffPerMinute: environment.ROOM_AVAILABILITY_STAFF_RATE_LIMIT_PER_MINUTE,
+    },
+  }).listen(environment.PORT, () => {
     logger.info({ port: environment.PORT }, 'API listening');
     if (environment.DATABASE_URL) stopScheduleNotifications = startScheduleNotificationWorker(() => {
       logger.warn('Unable to process one or more pending schedule notifications.');

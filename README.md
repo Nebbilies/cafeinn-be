@@ -86,6 +86,8 @@ For `test:rooms:db`, apply migrations to a fresh, unseeded loopback MySQL schema
 | `PUBLIC_APP_ORIGIN` | Required for artist invitations. Use the backend origin and HTTPS in production. |
 | `EVENT_INVITATION_SECRET` | Required for artist invitations. Set a unique random key containing at least 32 characters. |
 | `RECOVERY_SECRET` | Required for staff password recovery. Use a separate key. |
+| `ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT_PER_MINUTE` | Optional positive integer, default `60`. Anonymous study-room availability requests per caller address per minute. Must stay lower than the staff budget. |
+| `ROOM_AVAILABILITY_STAFF_RATE_LIMIT_PER_MINUTE` | Optional positive integer, default `240`. Staff study-room availability requests per caller address per minute, on a limiter independent from the anonymous budget. |
 | `DATABASE_URL` | Optional for startup/liveness; required when database access is explicitly requested. |
 
 `DATABASE_URL` is the single source for connection configuration:

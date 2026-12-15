@@ -4,6 +4,11 @@ import { createApp } from '../src/app.ts';
 import { MILLISECONDS_PER_DAY } from '../src/common/constants/time.constants.ts';
 import { vietnamDate } from '../src/common/utils/time-interval.ts';
 import {
+  DEFAULT_ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT,
+  DEFAULT_ROOM_AVAILABILITY_STAFF_RATE_LIMIT,
+  readEnvironment,
+} from '../src/config/env.ts';
+import {
   ROOM_DAY_SLOT_COUNT,
   ROOM_SLOT_TIME_PATTERN,
   buildRoomDaySlots,
@@ -459,4 +464,114 @@ test('OpenAPI documents the public availability calendar without staff security'
     'roundingMinutes',
   ]);
   assert.deepEqual(estimate.properties.estimated.enum, [true]);
+});
+
+test('OpenAPI documents the rate limit on both availability calendars', async (context) => {
+  const base = await serve(createApp(), context);
+  const document = await (await fetch(`${base}/api-docs.json`)).json();
+  for (const path of [AVAILABILITY_PATH, STAFF_AVAILABILITY_PATH]) {
+    const operation = document.paths[path]?.get;
+    assert.ok(operation, path);
+    const limited = operation.responses['429'];
+    assert.ok(limited, path);
+    assert.match(limited.description, /RATE_LIMITED/);
+    const body = limited.content['application/json'];
+    assert.deepEqual(body.example, {
+      error: { code: 'RATE_LIMITED', message: 'RATE_LIMITED' },
+    });
+    assert.equal(body.schema.properties.error.properties.code.type, 'string');
+    assert.equal(body.schema.properties.error.properties.message.type, 'string');
+  }
+});
+
+test('availability rate-limit budgets default to a stricter public budget and reject invalid values', () => {
+  const defaults = readEnvironment({});
+  assert.equal(
+    defaults.ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT_PER_MINUTE,
+    DEFAULT_ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT,
+  );
+  assert.equal(
+    defaults.ROOM_AVAILABILITY_STAFF_RATE_LIMIT_PER_MINUTE,
+    DEFAULT_ROOM_AVAILABILITY_STAFF_RATE_LIMIT,
+  );
+  assert.ok(
+    defaults.ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT_PER_MINUTE <
+      defaults.ROOM_AVAILABILITY_STAFF_RATE_LIMIT_PER_MINUTE,
+  );
+
+  const configured = readEnvironment({
+    ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT_PER_MINUTE: '5',
+    ROOM_AVAILABILITY_STAFF_RATE_LIMIT_PER_MINUTE: '9',
+  });
+  assert.equal(configured.ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT_PER_MINUTE, 5);
+  assert.equal(configured.ROOM_AVAILABILITY_STAFF_RATE_LIMIT_PER_MINUTE, 9);
+
+  for (const field of [
+    'ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT_PER_MINUTE',
+    'ROOM_AVAILABILITY_STAFF_RATE_LIMIT_PER_MINUTE',
+  ]) {
+    for (const value of ['0', '-1', '1.5', 'abc', '']) {
+      assert.throws(() => readEnvironment({ [field]: value }), new RegExp(field), `${field}=${value}`);
+    }
+  }
+
+  // The public calendar must never receive a budget as generous as the staff calendar.
+  assert.throws(
+    () =>
+      readEnvironment({
+        ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT_PER_MINUTE: '60',
+        ROOM_AVAILABILITY_STAFF_RATE_LIMIT_PER_MINUTE: '60',
+      }),
+    /ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT_PER_MINUTE/,
+  );
+  assert.throws(
+    () =>
+      readEnvironment({
+        ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT_PER_MINUTE: String(
+          DEFAULT_ROOM_AVAILABILITY_STAFF_RATE_LIMIT,
+        ),
+      }),
+    /ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT_PER_MINUTE/,
+  );
+});
+
+test('public and staff availability enforce independent per-minute budgets', async (context) => {
+  const base = await serve(
+    createApp({
+      roomAvailabilityRateLimits: { publicPerMinute: 1, staffPerMinute: 2 },
+    }),
+    context,
+  );
+  const tomorrow = vietnamDate(new Date(Date.now() + MILLISECONDS_PER_DAY));
+  const query = `?date=${tomorrow}&guestCount=2`;
+  const readStaff = () =>
+    fetch(`${base}${STAFF_AVAILABILITY_PATH}${query}`, {
+      headers: { cookie: VALID_COOKIE },
+    });
+
+  // Staff traffic must not consume the anonymous budget.
+  for (const attempt of [1, 2]) {
+    const staff = await readStaff();
+    assert.notEqual(staff.status, 429, `staff attempt ${attempt}`);
+    await staff.text();
+  }
+
+  const publicAllowed = await fetch(`${base}${AVAILABILITY_PATH}${query}`);
+  assert.notEqual(publicAllowed.status, 429);
+  await publicAllowed.text();
+
+  const publicLimited = await fetch(`${base}${AVAILABILITY_PATH}${query}`);
+  assert.equal(publicLimited.status, 429);
+  assert.deepEqual(await publicLimited.json(), {
+    error: { code: 'RATE_LIMITED', message: 'RATE_LIMITED' },
+  });
+  assert.equal(publicLimited.headers.get('cache-control'), 'private, no-store');
+
+  // Anonymous traffic must not consume the staff budget, and the staff budget counts only staff reads.
+  const staffLimited = await readStaff();
+  assert.equal(staffLimited.status, 429);
+  assert.deepEqual(await staffLimited.json(), {
+    error: { code: 'RATE_LIMITED', message: 'RATE_LIMITED' },
+  });
+  assert.equal(staffLimited.headers.get('cache-control'), 'private, no-store');
 });

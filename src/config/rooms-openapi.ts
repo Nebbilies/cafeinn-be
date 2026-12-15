@@ -266,6 +266,7 @@ const exitMaintenanceErrorDescriptions: Record<number, string> = {
 
 const publicRoomAvailabilityErrorDescriptions: Record<number, string> = {
   400: 'Missing, malformed, past, partial, unaligned, reversed, out-of-hours, or out-of-range query parameter, or an unknown query parameter (INVALID_INPUT).',
+  429: 'Too many anonymous availability requests from this caller within the current minute (RATE_LIMITED).',
   500: 'A stored room rounding policy value is invalid (ROOM_POLICY_INVALID).',
 };
 
@@ -273,6 +274,7 @@ const staffRoomAvailabilityErrorDescriptions: Record<number, string> = {
   ...publicRoomAvailabilityErrorDescriptions,
   401: 'Authentication session required or expired (SESSION_REQUIRED).',
   403: `Missing ${ROOMS_MANAGE_PERMISSION} or sales.manage permission (FORBIDDEN).`,
+  429: 'Too many staff availability reads from this caller within the current minute (RATE_LIMITED).',
 };
 
 const roomErrorExamples: Record<number, { error: { code: string; message: string } }> = {
@@ -282,6 +284,7 @@ const roomErrorExamples: Record<number, { error: { code: string; message: string
   404: { error: { code: 'ROOM_NOT_FOUND', message: 'ROOM_NOT_FOUND' } },
   409: { error: { code: 'ROOM_CODE_EXISTS', message: 'ROOM_CODE_EXISTS' } },
   422: { error: { code: 'ROOM_UNAVAILABLE', message: 'ROOM_UNAVAILABLE' } },
+  429: { error: { code: 'RATE_LIMITED', message: 'RATE_LIMITED' } },
 };
 
 function errorResponses(
@@ -311,7 +314,7 @@ export const roomPaths = {
       tags: ['Rooms'],
       summary: 'List study-room availability',
       description:
-        'Returns one page of active study rooms that seat the party for the requested Asia/Ho_Chi_Minh opening day, each with its 32 half-hour availability cells from 07:00 to 23:00. Anonymous callers are allowed, the response is private and must not be stored, and availability is confirmed only when a booking is created.',
+        'Returns one page of active study rooms that seat the party for the requested Asia/Ho_Chi_Minh opening day, each with its 32 half-hour availability cells from 07:00 to 23:00. Anonymous callers are allowed, the response is private and must not be stored, and availability is confirmed only when a booking is created. Requests are rate-limited per caller address and return 429 RATE_LIMITED once the anonymous budget for the current minute is exhausted.',
       security: [],
       parameters: queryParameters(
         { ...paginationParameters, ...roomAvailabilityParameters },
@@ -324,7 +327,7 @@ export const roomPaths = {
             'Paginated study-room availability calendar. `emptyMessage` asks the caller to adjust filters when no room matches.',
           content: content(publicRoomAvailabilityEnvelope),
         },
-        ...errorResponses([400, 500], publicRoomAvailabilityErrorDescriptions, {
+        ...errorResponses([400, 429, 500], publicRoomAvailabilityErrorDescriptions, {
           500: {
             error: {
               code: 'ROOM_POLICY_INVALID',
@@ -339,7 +342,7 @@ export const roomPaths = {
     get: {
       tags: ['Rooms'],
       summary: 'List study-room availability for staff',
-      description: `Returns the same availability calendar as the public lookup for counter and assisted-booking use: one page of active study rooms that seat the party for the requested Asia/Ho_Chi_Minh opening day, each with its 32 half-hour cells from 07:00 to 23:00. Requires ${ROOMS_MANAGE_PERMISSION} or sales.manage. Each room adds \`busyIntervals\` with the occupying HELD or CHECKED_IN bookings and active rentals, their representative contact name and phone, and the stay identifier, ordered by start time then stay ID. Walk-in rentals without their own contact fall back to the linked booking contact. The response is private and must not be stored, and availability is confirmed only when a booking is created.`,
+      description: `Returns the same availability calendar as the public lookup for counter and assisted-booking use: one page of active study rooms that seat the party for the requested Asia/Ho_Chi_Minh opening day, each with its 32 half-hour cells from 07:00 to 23:00. Requires ${ROOMS_MANAGE_PERMISSION} or sales.manage. Each room adds \`busyIntervals\` with the occupying HELD or CHECKED_IN bookings and active rentals, their representative contact name and phone, and the stay identifier, ordered by start time then stay ID. Walk-in rentals without their own contact fall back to the linked booking contact. The response is private and must not be stored, and availability is confirmed only when a booking is created. Requests are rate-limited per caller address on a separate staff budget and return 429 RATE_LIMITED once the budget for the current minute is exhausted.`,
       security: [{ staffCookie: [] }],
       parameters: queryParameters(
         { ...paginationParameters, ...roomAvailabilityParameters },
@@ -352,7 +355,7 @@ export const roomPaths = {
             'Paginated study-room availability calendar with occupying stays and their representative contacts. `emptyMessage` asks the caller to adjust filters when no room matches.',
           content: content(staffRoomAvailabilityEnvelope),
         },
-        ...errorResponses([400, 401, 403, 500], staffRoomAvailabilityErrorDescriptions, {
+        ...errorResponses([400, 401, 403, 429, 500], staffRoomAvailabilityErrorDescriptions, {
           500: {
             error: {
               code: 'ROOM_POLICY_INVALID',
