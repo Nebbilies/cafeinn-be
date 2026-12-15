@@ -19,6 +19,7 @@ import { ROOM_AVAILABILITY_SORTS } from '../src/modules/rooms/rooms.constants.ts
 import { roomAvailabilityQuery } from '../src/modules/rooms/rooms.schema.ts';
 import {
   expectInvalidQueries,
+  expectStaffSessionRequired,
   openApiParameters,
 } from './support/http-contract.ts';
 import { serve } from './support/http-fixture.ts';
@@ -27,8 +28,44 @@ const AVAILABILITY_PATH = '/api/v1/public/rooms/availability';
 const STAFF_AVAILABILITY_PATH = '/api/v1/rooms/availability';
 const VALID_COOKIE = 'cafeinn_session=' + 'c'.repeat(64);
 
+/** Query parameters both calendars accept, and the fields their 200 envelope and page items share. */
+const AVAILABILITY_PARAMETER_NAMES = [
+  'date',
+  'endTime',
+  'guestCount',
+  'page',
+  'pageSize',
+  'sort',
+  'startTime',
+];
+const REQUIRED_AVAILABILITY_PARAMETERS = ['date', 'guestCount'];
+const AVAILABILITY_ENVELOPE_PROPERTIES = [
+  'advisoryNote',
+  'date',
+  'emptyMessage',
+  'items',
+  'pagination',
+  'timeZone',
+  'window',
+];
+const PUBLIC_AVAILABILITY_ITEM_PROPERTIES = [
+  'capacity',
+  'code',
+  'estimate',
+  'hourlyRate',
+  'id',
+  'minimumDurationMinutes',
+  'name',
+  'roundingMinutes',
+  'slots',
+];
+
 function sortedKeys(value: object) {
   return Object.keys(value).sort((left, right) => left.localeCompare(right));
+}
+
+function sortedNames(names: readonly string[]) {
+  return [...names].sort((left, right) => left.localeCompare(right));
 }
 
 test('the room day is 32 half-hour cells from 07:00 to 23:00 in Asia/Ho_Chi_Minh', () => {
@@ -215,43 +252,54 @@ test('public availability serves anonymous callers and always sets private no-st
   assert.equal(windowed.headers.get('cache-control'), 'private, no-store');
 });
 
+/**
+ * Query strings both availability calendars reject before touching storage. The anonymous
+ * calendar runs the shared list plus the extra cases it alone exercises.
+ */
+function invalidAvailabilityQueries(today: string) {
+  const valid = `date=${today}&guestCount=2`;
+  return {
+    shared: [
+      'guestCount=2',
+      `date=${today}`,
+      'date=2020-01-01&guestCount=2',
+      'date=not-a-date&guestCount=2',
+      `date=${today}&guestCount=0`,
+      `date=${today}&guestCount=256`,
+      `date=${today}&guestCount=1.5`,
+      `${valid}&page=0`,
+      `${valid}&pageSize=51`,
+      `${valid}&sort=name.asc`,
+      `${valid}&unknown=1`,
+      `${valid}&startTime=09:00`,
+      `${valid}&endTime=09:30`,
+      `${valid}&startTime=09:15&endTime=09:45`,
+      `${valid}&startTime=06:59&endTime=07:30`,
+      `${valid}&startTime=07:00&endTime=23:01`,
+      `${valid}&startTime=10:30&endTime=10:00`,
+    ],
+    anonymousExtras: [
+      // An impossible calendar day, a non-numeric guest count, and an order key the calendar refuses.
+      'date=2027-02-30&guestCount=2',
+      `date=${today}&guestCount=abc`,
+      `${valid}&sort=id.asc`,
+      // Windows that reach past closing, sit inside one cell, or have zero length.
+      `${valid}&startTime=22:30&endTime=23:30`,
+      `${valid}&startTime=10:00&endTime=10:00`,
+    ],
+  };
+}
+
 test('public availability rejects missing, past, malformed, and unknown query parameters', async (context) => {
   const base = await serve(createApp(), context);
-  const today = vietnamDate(new Date());
-  const valid = `date=${today}&guestCount=2`;
-  await expectInvalidQueries(base, AVAILABILITY_PATH, [
-    'guestCount=2',
-    `date=${today}`,
-    'date=2020-01-01&guestCount=2',
-    'date=not-a-date&guestCount=2',
-    'date=2027-02-30&guestCount=2',
-    `date=${today}&guestCount=0`,
-    `date=${today}&guestCount=256`,
-    `date=${today}&guestCount=abc`,
-    `date=${today}&guestCount=1.5`,
-    `${valid}&page=0`,
-    `${valid}&pageSize=51`,
-    `${valid}&sort=name.asc`,
-    `${valid}&sort=id.asc`,
-    `${valid}&unknown=1`,
-    `${valid}&startTime=09:00`,
-    `${valid}&endTime=09:30`,
-    `${valid}&startTime=09:15&endTime=09:45`,
-    `${valid}&startTime=06:59&endTime=07:30`,
-    `${valid}&startTime=07:00&endTime=23:01`,
-    `${valid}&startTime=22:30&endTime=23:30`,
-    `${valid}&startTime=10:00&endTime=10:00`,
-    `${valid}&startTime=10:30&endTime=10:00`,
-  ]);
+  const { shared, anonymousExtras } = invalidAvailabilityQueries(vietnamDate(new Date()));
+  await expectInvalidQueries(base, AVAILABILITY_PATH, [...shared, ...anonymousExtras]);
 });
 
 test('staff availability refuses anonymous callers and is routed before the room detail route', async (context) => {
   const base = await serve(createApp(), context);
 
-  const anonymous = await fetch(`${base}${STAFF_AVAILABILITY_PATH}`);
-  assert.equal(anonymous.status, 401);
-  assert.equal((await anonymous.json()).error.code, 'SESSION_REQUIRED');
-  assert.equal(anonymous.headers.get('cache-control'), 'private, no-store');
+  await expectStaffSessionRequired(base, [['GET', STAFF_AVAILABILITY_PATH]]);
 
   // A well-formed query reaches the availability handler; the detail route would answer
   // 400 INVALID_INPUT because "availability" is not a room ID.
@@ -273,94 +321,145 @@ test('staff availability refuses anonymous callers and is routed before the room
 
 test('staff availability validates its query before storage access', async (context) => {
   const base = await serve(createApp(), context);
-  const today = vietnamDate(new Date());
-  const valid = `date=${today}&guestCount=2`;
-  await expectInvalidQueries(
-    base,
-    STAFF_AVAILABILITY_PATH,
-    [
-      'guestCount=2',
-      `date=${today}`,
-      'date=2020-01-01&guestCount=2',
-      'date=not-a-date&guestCount=2',
-      `date=${today}&guestCount=0`,
-      `date=${today}&guestCount=256`,
-      `date=${today}&guestCount=1.5`,
-      `${valid}&page=0`,
-      `${valid}&pageSize=51`,
-      `${valid}&sort=name.asc`,
-      `${valid}&unknown=1`,
-      `${valid}&startTime=09:00`,
-      `${valid}&endTime=09:30`,
-      `${valid}&startTime=09:15&endTime=09:45`,
-      `${valid}&startTime=06:59&endTime=07:30`,
-      `${valid}&startTime=07:00&endTime=23:01`,
-      `${valid}&startTime=10:30&endTime=10:00`,
-    ],
-    VALID_COOKIE,
-  );
+  const { shared } = invalidAvailabilityQueries(vietnamDate(new Date()));
+  await expectInvalidQueries(base, STAFF_AVAILABILITY_PATH, shared, VALID_COOKIE);
 });
+
+type OpenApiSchema = {
+  type?: string;
+  nullable?: boolean;
+  default?: unknown;
+  minimum?: number;
+  maximum?: number;
+  pattern?: string;
+  minItems?: number;
+  maxItems?: number;
+  enum?: unknown[];
+  required?: string[];
+  properties?: Record<string, OpenApiSchema>;
+  items?: OpenApiSchema;
+};
+
+type OpenApiResponseBody = { schema: OpenApiSchema; example?: unknown };
+
+type OpenApiResponse = {
+  description?: string;
+  content?: Record<string, OpenApiResponseBody>;
+};
+
+type OpenApiOperation = {
+  security?: unknown;
+  parameters: {
+    name: string;
+    required?: boolean;
+    schema: Record<string, unknown>;
+  }[];
+  responses: Record<string, OpenApiResponse | undefined>;
+};
+
+/** Both availability operations of the served OpenAPI document, keyed by path. */
+async function availabilityOperations(base: string) {
+  const document = await (await fetch(`${base}/api-docs.json`)).json();
+  const publicOperation: OpenApiOperation | undefined =
+    document.paths[AVAILABILITY_PATH]?.get;
+  const staffOperation: OpenApiOperation | undefined =
+    document.paths[STAFF_AVAILABILITY_PATH]?.get;
+  assert.ok(publicOperation, AVAILABILITY_PATH);
+  assert.ok(staffOperation, STAFF_AVAILABILITY_PATH);
+  return {
+    publicOperation,
+    staffOperation,
+    byPath: new Map<string, OpenApiOperation>([
+      [AVAILABILITY_PATH, publicOperation],
+      [STAFF_AVAILABILITY_PATH, staffOperation],
+    ]),
+  };
+}
+
+function openApiResponse(
+  operation: OpenApiOperation,
+  status: string,
+): OpenApiResponse {
+  const response = operation.responses[status];
+  assert.ok(response, status);
+  return response;
+}
+
+function openApiContent(
+  operation: OpenApiOperation,
+  status: string,
+): OpenApiResponseBody {
+  const body = openApiResponse(operation, status).content?.['application/json'];
+  assert.ok(body, status);
+  return body;
+}
+
+function responseErrorCode(operation: OpenApiOperation, status: string) {
+  const example = openApiContent(operation, status).example as
+    | { error?: { code?: string } }
+    | undefined;
+  return example?.error?.code;
+}
+
+function propertyOf(schema: OpenApiSchema, name: string): OpenApiSchema {
+  const property = schema.properties?.[name];
+  assert.ok(property, name);
+  return property;
+}
+
+/**
+ * Both calendars document the same query contract: one allowlisted parameter set, the same two
+ * required fields, and an invalid-query error.
+ */
+function expectAvailabilityQueryContract(operation: OpenApiOperation) {
+  const parameters = openApiParameters(operation);
+  assert.deepEqual(sortedKeys(parameters), AVAILABILITY_PARAMETER_NAMES);
+  const required = operation.parameters
+    .filter((parameter) => parameter.required === true)
+    .map((parameter) => parameter.name)
+    .sort((left, right) => left.localeCompare(right));
+  assert.deepEqual(required, REQUIRED_AVAILABILITY_PARAMETERS);
+  assert.ok(openApiResponse(operation, '400'), '400');
+  return parameters;
+}
+
+/**
+ * Both calendars wrap their page items in the same envelope. Returns the envelope schema and the
+ * schema of one page item.
+ */
+function expectAvailabilityEnvelope(operation: OpenApiOperation) {
+  const schema = openApiContent(operation, '200').schema;
+  assert.deepEqual(
+    sortedKeys(schema.properties ?? {}),
+    AVAILABILITY_ENVELOPE_PROPERTIES,
+  );
+  const item = schema.properties?.items?.items;
+  assert.ok(item, 'items');
+  return { schema, item };
+}
 
 test('OpenAPI documents staff availability with staff cookie security and contact intervals', async (context) => {
   const base = await serve(createApp(), context);
-  const document = await (await fetch(`${base}/api-docs.json`)).json();
-  const operation = document.paths[STAFF_AVAILABILITY_PATH]?.get;
-  assert.ok(operation);
-  assert.deepEqual(operation.security, [{ staffCookie: [] }]);
+  const { publicOperation, staffOperation } = await availabilityOperations(base);
+  assert.deepEqual(staffOperation.security, [{ staffCookie: [] }]);
 
-  const parameters = openApiParameters(operation);
-  assert.deepEqual(sortedKeys(parameters), [
-    'date',
-    'endTime',
-    'guestCount',
-    'page',
-    'pageSize',
-    'sort',
-    'startTime',
-  ]);
-  const required = operation.parameters
-    .filter((parameter: { required?: boolean }) => parameter.required)
-    .map((parameter: { name: string }) => parameter.name)
-    .sort((left: string, right: string) => left.localeCompare(right));
-  assert.deepEqual(required, ['date', 'guestCount']);
-  for (const status of ['400', '401', '403']) {
-    assert.ok(operation.responses[status], status);
+  expectAvailabilityQueryContract(staffOperation);
+  for (const status of ['401', '403']) {
+    assert.ok(openApiResponse(staffOperation, status), status);
   }
-  assert.match(operation.responses['403'].description, /FORBIDDEN/);
-  assert.equal(
-    operation.responses['403'].content['application/json'].example.error.code,
-    'FORBIDDEN',
-  );
-  assert.equal(
-    operation.responses['401'].content['application/json'].example.error.code,
-    'SESSION_REQUIRED',
-  );
+  assert.match(openApiResponse(staffOperation, '403').description ?? '', /FORBIDDEN/);
+  assert.equal(responseErrorCode(staffOperation, '403'), 'FORBIDDEN');
+  assert.equal(responseErrorCode(staffOperation, '401'), 'SESSION_REQUIRED');
 
-  const schema = operation.responses['200'].content['application/json'].schema;
-  assert.deepEqual(sortedKeys(schema.properties), [
-    'advisoryNote',
-    'date',
-    'emptyMessage',
-    'items',
-    'pagination',
-    'timeZone',
-    'window',
-  ]);
-  const itemProperties = schema.properties.items.items.properties;
-  assert.deepEqual(sortedKeys(itemProperties), [
-    'busyIntervals',
-    'capacity',
-    'code',
-    'estimate',
-    'hourlyRate',
-    'id',
-    'minimumDurationMinutes',
-    'name',
-    'roundingMinutes',
-    'slots',
-  ]);
-  const busyInterval = itemProperties.busyIntervals.items;
-  assert.deepEqual(sortedKeys(busyInterval.properties), [
+  const { item } = expectAvailabilityEnvelope(staffOperation);
+  // The staff page item adds the occupying stays to the anonymous fields.
+  assert.deepEqual(
+    sortedKeys(item.properties ?? {}),
+    sortedNames([...PUBLIC_AVAILABILITY_ITEM_PROPERTIES, 'busyIntervals']),
+  );
+  const busyInterval = item.properties?.busyIntervals?.items;
+  assert.ok(busyInterval, 'busyIntervals');
+  assert.deepEqual(sortedKeys(busyInterval.properties ?? {}), [
     'bookingId',
     'contactName',
     'endsAt',
@@ -369,33 +468,20 @@ test('OpenAPI documents staff availability with staff cookie security and contac
     'rentalId',
     'startsAt',
   ]);
-  assert.deepEqual(busyInterval.properties.kind.enum, ['BOOKING', 'RENTAL']);
+  assert.deepEqual(propertyOf(busyInterval, 'kind').enum, ['BOOKING', 'RENTAL']);
 
   // The anonymous calendar stays free of stays, contacts, and identifiers.
-  const publicItem =
-    document.paths[AVAILABILITY_PATH].get.responses['200'].content['application/json']
-      .schema.properties.items.items;
-  assert.equal(publicItem.properties.busyIntervals, undefined);
-  assert.equal(publicItem.properties.contactName, undefined);
+  const publicItem = expectAvailabilityEnvelope(publicOperation).item;
+  assert.equal(publicItem.properties?.busyIntervals, undefined);
+  assert.equal(publicItem.properties?.contactName, undefined);
 });
 
 test('OpenAPI documents the public availability calendar without staff security', async (context) => {
   const base = await serve(createApp(), context);
-  const document = await (await fetch(`${base}/api-docs.json`)).json();
-  const operation = document.paths[AVAILABILITY_PATH]?.get;
-  assert.ok(operation);
+  const { publicOperation: operation } = await availabilityOperations(base);
   assert.deepEqual(operation.security, []);
 
-  const parameters = openApiParameters(operation);
-  assert.deepEqual(sortedKeys(parameters), [
-    'date',
-    'endTime',
-    'guestCount',
-    'page',
-    'pageSize',
-    'sort',
-    'startTime',
-  ]);
+  const parameters = expectAvailabilityQueryContract(operation);
   assert.equal(parameters.page?.default, 1);
   assert.equal(parameters.pageSize?.default, 10);
   assert.equal(parameters.pageSize?.maximum, 50);
@@ -410,42 +496,20 @@ test('OpenAPI documents the public availability calendar without staff security'
     assert.equal(parameters[name]?.type, 'string');
     assert.equal(parameters[name]?.pattern, ROOM_SLOT_TIME_PATTERN.source);
   }
-  const required = operation.parameters
-    .filter((parameter: { required?: boolean }) => parameter.required)
-    .map((parameter: { name: string }) => parameter.name)
-    .sort((left: string, right: string) => left.localeCompare(right));
-  assert.deepEqual(required, ['date', 'guestCount']);
-  assert.ok(operation.responses['400']);
 
-  const schema = operation.responses['200'].content['application/json'].schema;
-  assert.deepEqual(sortedKeys(schema.properties), [
-    'advisoryNote',
-    'date',
-    'emptyMessage',
-    'items',
-    'pagination',
-    'timeZone',
-    'window',
-  ]);
-  assert.deepEqual(sortedKeys(schema.properties.items.items.properties), [
-    'capacity',
-    'code',
-    'estimate',
-    'hourlyRate',
-    'id',
-    'minimumDurationMinutes',
-    'name',
-    'roundingMinutes',
-    'slots',
-  ]);
-  const slots = schema.properties.items.items.properties.slots;
+  const { schema, item } = expectAvailabilityEnvelope(operation);
+  assert.deepEqual(
+    sortedKeys(item.properties ?? {}),
+    PUBLIC_AVAILABILITY_ITEM_PROPERTIES,
+  );
+  const slots = propertyOf(item, 'slots');
   assert.equal(slots.minItems, ROOM_DAY_SLOT_COUNT);
   assert.equal(slots.maxItems, ROOM_DAY_SLOT_COUNT);
 
-  const window = schema.properties.window;
+  const window = propertyOf(schema, 'window');
   assert.equal(window.nullable, true);
   assert.equal(window.type, 'object');
-  assert.deepEqual(sortedKeys(window.properties), [
+  assert.deepEqual(sortedKeys(window.properties ?? {}), [
     'endsAt',
     'endTime',
     'startsAt',
@@ -453,34 +517,34 @@ test('OpenAPI documents the public availability calendar without staff security'
   ]);
   assert.deepEqual(window.required, ['startTime', 'endTime', 'startsAt', 'endsAt']);
 
-  const estimate = schema.properties.items.items.properties.estimate;
+  const estimate = propertyOf(item, 'estimate');
   assert.equal(estimate.nullable, true);
   assert.equal(estimate.type, 'object');
-  assert.deepEqual(sortedKeys(estimate.properties), [
+  assert.deepEqual(sortedKeys(estimate.properties ?? {}), [
     'amount',
     'billableMinutes',
     'estimated',
     'minimumDurationMinutes',
     'roundingMinutes',
   ]);
-  assert.deepEqual(estimate.properties.estimated.enum, [true]);
+  assert.deepEqual(propertyOf(estimate, 'estimated').enum, [true]);
 });
 
 test('OpenAPI documents the rate limit on both availability calendars', async (context) => {
   const base = await serve(createApp(), context);
-  const document = await (await fetch(`${base}/api-docs.json`)).json();
-  for (const path of [AVAILABILITY_PATH, STAFF_AVAILABILITY_PATH]) {
-    const operation = document.paths[path]?.get;
-    assert.ok(operation, path);
-    const limited = operation.responses['429'];
-    assert.ok(limited, path);
-    assert.match(limited.description, /RATE_LIMITED/);
-    const body = limited.content['application/json'];
-    assert.deepEqual(body.example, {
-      error: { code: 'RATE_LIMITED', message: 'RATE_LIMITED' },
-    });
-    assert.equal(body.schema.properties.error.properties.code.type, 'string');
-    assert.equal(body.schema.properties.error.properties.message.type, 'string');
+  const { byPath } = await availabilityOperations(base);
+  for (const [path, operation] of byPath) {
+    const limited = openApiResponse(operation, '429');
+    assert.match(limited.description ?? '', /RATE_LIMITED/, path);
+    const body = openApiContent(operation, '429');
+    assert.deepEqual(
+      body.example,
+      { error: { code: 'RATE_LIMITED', message: 'RATE_LIMITED' } },
+      path,
+    );
+    const errorSchema = propertyOf(body.schema, 'error');
+    assert.equal(propertyOf(errorSchema, 'code').type, 'string');
+    assert.equal(propertyOf(errorSchema, 'message').type, 'string');
   }
 });
 

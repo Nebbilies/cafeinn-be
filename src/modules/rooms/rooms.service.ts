@@ -40,6 +40,9 @@ import {
   lockRoomContext,
   lockRooms,
   resolveEffectiveRoundingMinutes,
+  type RoomAvailability,
+  type RoomAvailabilityQuery,
+  type RoomBusyInterval,
   type RoomBusyIntervalContact,
   type RoomBusyIntervalKind,
 } from './rooms.public.ts';
@@ -313,6 +316,72 @@ function availabilityEnvelope<Item>(
   };
 }
 
+type AvailabilityPage<Item> = {
+  items: Item[];
+  requestedWindow: RequestedAvailabilityWindow | null;
+  totalItems: number;
+};
+
+/** The busy-interval lookup both calendars issue, before adding contact visibility. */
+function availabilityBusyQuery(
+  query: RoomAvailabilityQueryInput,
+  base: AvailabilityPageBase,
+): RoomAvailabilityQuery {
+  return {
+    interval: base.dayInterval,
+    guestCount: query.guestCount,
+    roomIds: base.rows.map((row) => row.id),
+    now: base.now,
+  };
+}
+
+/**
+ * Builds one availability page inside the caller transaction. Both calendars share this
+ * RepeatableRead flow; they differ only in whether occupying stays carry contacts and in how the
+ * page items expose them.
+ */
+async function availabilityPageItems<Interval extends RoomBusyInterval, Item>(
+  tx: Transaction,
+  query: RoomAvailabilityQueryInput,
+  readBusyRooms: (base: AvailabilityPageBase) => Promise<
+    RoomAvailability<Interval>[]
+  >,
+  toItem: (
+    fields: RoomAvailabilityRoomFields,
+    busyIntervals: readonly Interval[],
+  ) => Item,
+): Promise<AvailabilityPage<Item>> {
+  const base = await availabilityPageBase(tx, query);
+  const [busyRooms, roundingValues] = await Promise.all([
+    readBusyRooms(base),
+    listRoomRoundingSettingValues(
+      tx,
+      base.rows.map((row) => row.id),
+    ),
+  ]);
+  const busyByRoom = new Map(
+    busyRooms.map((room) => [room.id, room.busyIntervals]),
+  );
+  const items = base.rows.map((row) => {
+    const busyIntervals = busyByRoom.get(row.id) ?? [];
+    return toItem(
+      availabilityRoomFields(
+        row,
+        roundingValues,
+        base.dayInterval,
+        busyIntervals,
+        base.requestedWindow,
+      ),
+      busyIntervals,
+    );
+  });
+  return {
+    items,
+    requestedWindow: base.requestedWindow,
+    totalItems: base.totalItems,
+  };
+}
+
 /**
  * Reads one page of serviceable study rooms for an anonymous caller and marks each room's full
  * opening-day grid. A requested time window excludes rooms with any effective conflict in it.
@@ -321,34 +390,17 @@ export function listPublicRoomAvailability(
   query: RoomAvailabilityQueryInput,
 ): Promise<PublicRoomAvailabilityResponse> {
   return transaction(async (tx) => {
-    const base = await availabilityPageBase(tx, query);
-    const roomIds = base.rows.map((row) => row.id);
-    const [busyRooms, roundingValues] = await Promise.all([
-      findRoomAvailability(tx, {
-        interval: base.dayInterval,
-        guestCount: query.guestCount,
-        roomIds,
-        now: base.now,
-      }),
-      listRoomRoundingSettingValues(tx, roomIds),
-    ]);
-    const busyByRoom = new Map(
-      busyRooms.map((room) => [room.id, room.busyIntervals]),
-    );
-    const items = base.rows.map((row) =>
-      availabilityRoomFields(
-        row,
-        roundingValues,
-        base.dayInterval,
-        busyByRoom.get(row.id) ?? [],
-        base.requestedWindow,
-      ),
+    const page = await availabilityPageItems(
+      tx,
+      query,
+      (base) => findRoomAvailability(tx, availabilityBusyQuery(query, base)),
+      (fields) => fields,
     );
     return availabilityEnvelope(
       query,
-      base.requestedWindow,
-      items,
-      base.totalItems,
+      page.requestedWindow,
+      page.items,
+      page.totalItems,
     );
   }, 'RepeatableRead');
 }
@@ -388,39 +440,24 @@ export function listStaffRoomAvailability(
 ): Promise<StaffRoomAvailabilityResponse> {
   return transaction(async (tx) => {
     await authorizeAnyOf(tx, token, ROOM_AVAILABILITY_PERMISSIONS);
-    const base = await availabilityPageBase(tx, query);
-    const roomIds = base.rows.map((row) => row.id);
-    const [busyRooms, roundingValues] = await Promise.all([
-      findRoomAvailability(tx, {
-        interval: base.dayInterval,
-        guestCount: query.guestCount,
-        roomIds,
-        includeContacts: true,
-        now: base.now,
-      }),
-      listRoomRoundingSettingValues(tx, roomIds),
-    ]);
-    const busyByRoom = new Map(
-      busyRooms.map((room) => [room.id, room.busyIntervals]),
-    );
-    const items = base.rows.map((row) => {
-      const busyIntervals = busyByRoom.get(row.id) ?? [];
-      return {
-        ...availabilityRoomFields(
-          row,
-          roundingValues,
-          base.dayInterval,
-          busyIntervals,
-          base.requestedWindow,
-        ),
+    const page = await availabilityPageItems(
+      tx,
+      query,
+      (base) =>
+        findRoomAvailability(tx, {
+          ...availabilityBusyQuery(query, base),
+          includeContacts: true,
+        }),
+      (fields, busyIntervals) => ({
+        ...fields,
         busyIntervals: staffBusyIntervals(busyIntervals),
-      };
-    });
+      }),
+    );
     return availabilityEnvelope(
       query,
-      base.requestedWindow,
-      items,
-      base.totalItems,
+      page.requestedWindow,
+      page.items,
+      page.totalItems,
     );
   }, 'RepeatableRead');
 }

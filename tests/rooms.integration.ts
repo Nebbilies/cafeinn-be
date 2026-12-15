@@ -2455,7 +2455,14 @@ test('public study-room availability calendar on isolated MySQL', async (context
   for (const banned of ['contactName', 'phone', 'email', 'deletedAt', 'bookingId', 'rentalId']) {
     assert.doesNotMatch(calendar.text, new RegExp(banned));
   }
-  for (const phone of ['09000003301', '09000003302', '09000003303', '09000003304', '09000003308']) {
+  // Every seeded contact value, including the walk-in and completed-rental phones, stays absent.
+  for (const phone of [
+    `09000003${heldRoom.id}`,
+    `09000003${checkedInRoom.id}`,
+    `09000003${releasedRoom.id}`,
+    '0900000304',
+    '0900000308',
+  ]) {
     assert.equal(calendar.text.includes(phone), false, phone);
   }
 

@@ -308,22 +308,15 @@ export function softDeleteStudyRoomRecord(
   });
 }
 
+const ABSENT_ROUNDING_SETTING_VALUES = { globalValue: null, roomValue: null };
+
+/** The global and per-room rounding policy values of one room, inside the caller transaction. */
 export async function findRoundingSettingValues(
   tx: Transaction,
   roomId: number,
 ): Promise<{ globalValue: string | null; roomValue: string | null }> {
-  const roomKey = roomRoundingSettingKey(roomId);
-  const rows = await tx.systemSetting.findMany({
-    where: { key: { in: [GLOBAL_ROUNDING_SETTING_KEY, roomKey] } },
-    select: { key: true, value: true },
-  });
-  let globalValue: string | null = null;
-  let roomValue: string | null = null;
-  for (const row of rows) {
-    if (row.key === roomKey) roomValue = row.value;
-    else if (row.key === GLOBAL_ROUNDING_SETTING_KEY) globalValue = row.value;
-  }
-  return { globalValue, roomValue };
+  const values = await listRoomRoundingSettingValues(tx, [roomId]);
+  return values.get(roomId) ?? ABSENT_ROUNDING_SETTING_VALUES;
 }
 
 /**
