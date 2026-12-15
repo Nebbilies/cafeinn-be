@@ -84,11 +84,12 @@ export const roomAvailabilityParameters = {
 };
 
 /**
- * Public availability query; `now` fixes which Asia/Ho_Chi_Minh dates count as past and whether
- * today's window start has already passed. A window is both times or neither, aligned to
- * half-hours, inside `07:00 <= start < end <= 23:00`, and never starting before `now` today.
+ * Availability query shared by the anonymous and staff calendars; `now` fixes which
+ * Asia/Ho_Chi_Minh dates count as past and whether today's window start has already passed.
+ * A window is both times or neither, aligned to half-hours, inside `07:00 <= start < end <= 23:00`,
+ * and never starting before `now` today.
  */
-export function publicRoomAvailabilityQuery(now: Date = new Date()) {
+export function roomAvailabilityQuery(now: Date = new Date()) {
   const today = vietnamDate(now);
   return paginationQuery
     .safeExtend(roomAvailabilityParameters)
@@ -190,8 +191,8 @@ export function parseRoundingMinutesSetting(raw: string): number {
 export type CreateStudyRoomInput = z.infer<typeof createStudyRoom>;
 export type PatchStudyRoomInput = z.infer<typeof patchStudyRoom>;
 export type RoomListQuery = z.infer<typeof listRoomsQuery>;
-export type PublicRoomAvailabilityQuery = z.infer<
-  ReturnType<typeof publicRoomAvailabilityQuery>
+export type RoomAvailabilityQueryInput = z.infer<
+  ReturnType<typeof roomAvailabilityQuery>
 >;
 export type MaintenanceResolutionInput = z.infer<typeof maintenanceResolution>;
 export type EnterMaintenanceInput = z.infer<typeof enterMaintenanceBody>;

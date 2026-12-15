@@ -1817,6 +1817,427 @@ test('study-room availability and interval conflict seam on isolated MySQL', asy
   ]);
 });
 
+test('staff study-room availability with representative contacts on isolated MySQL', async (context) => {
+  const db = getPrisma();
+  context.after(disconnectDatabase);
+
+  // Two days ahead keeps the requested day in the future whatever the wall clock says.
+  const day = vietnamDate(new Date(Date.now() + 2 * MILLISECONDS_PER_DAY));
+  const at = (time: string) => new Date(`${day}T${time}+07:00`);
+
+  // A 60-guest party isolates these rooms from every earlier scenario in the shared schema.
+  const guestCount = 60;
+  const addRoom = (
+    code: string,
+    capacity: number,
+    hourlyRate: number,
+    status: 'ACTIVE' | 'MAINTENANCE' = 'ACTIVE',
+  ) =>
+    db.studyRoom.create({
+      data: {
+        code,
+        name: `${code} Study`,
+        capacity,
+        hourlyRate,
+        minimumDurationMinutes: 60,
+        status,
+      },
+    });
+  const addBooking = (
+    roomId: number,
+    status: 'HELD' | 'CHECKED_IN',
+    start: string,
+    end: string,
+    contactName: string,
+    phone: string,
+  ) =>
+    db.roomBooking.create({
+      data: {
+        roomId,
+        contactName,
+        phone,
+        channel: 'STAFF_ASSISTED',
+        guestCount: 2,
+        expectedCheckinAt: at(start),
+        expectedCheckoutAt: at(end),
+        status,
+      },
+    });
+  const addRental = (input: {
+    roomId: number;
+    checkedInAt: string;
+    expectedCheckoutAt: string;
+    roomBookingId?: number;
+    contactName?: string;
+    phone?: string;
+  }) =>
+    db.roomRental.create({
+      data: {
+        roomId: input.roomId,
+        roomBookingId: input.roomBookingId,
+        contactName: input.contactName,
+        phone: input.phone,
+        guestCount: 2,
+        checkedInAt: at(input.checkedInAt),
+        expectedCheckoutAt: at(input.expectedCheckoutAt),
+        hourlyRate: 60_000,
+        minimumDurationMinutes: 60,
+        roundingMinutes: 15,
+      },
+    });
+
+  const roomsManage = await db.permission.upsert({
+    where: { code: 'rooms.manage' },
+    create: { code: 'rooms.manage' },
+    update: {},
+  });
+  const salesManage = await db.permission.upsert({
+    where: { code: 'sales.manage' },
+    create: { code: 'sales.manage' },
+    update: {},
+  });
+  const eventsManage = await db.permission.upsert({
+    where: { code: 'events.manage' },
+    create: { code: 'events.manage' },
+    update: {},
+  });
+  const password = 'test-Availability-123';
+  const passwordHash = await hashPassword(password);
+  const addStaff = async (
+    username: string,
+    roleName: 'ADMIN' | 'SALES_STAFF' | 'EVENT_STAFF',
+    permissionId: number,
+  ) => {
+    // Earlier scenarios own the ADMIN and SALES_STAFF roles; grant the permission they lack.
+    const role = await db.role.upsert({
+      where: { name: roleName },
+      create: { name: roleName },
+      update: {},
+    });
+    await db.rolePermission.upsert({
+      where: { roleId_permissionId: { roleId: role.id, permissionId } },
+      create: { roleId: role.id, permissionId },
+      update: {},
+    });
+    await db.employee.create({
+      data: {
+        username,
+        fullName: `${username} Staff`,
+        email: `${username}@example.test`,
+        passwordHash,
+        status: 'ACTIVE',
+        employeeRoles: { create: { roleId: role.id } },
+      },
+    });
+  };
+  await addStaff('availability-admin', 'ADMIN', roomsManage.id);
+  await addStaff('availability-sales', 'SALES_STAFF', salesManage.id);
+  await addStaff('availability-events', 'EVENT_STAFF', eventsManage.id);
+
+  const freeRoom = await addRoom('S401', 60, 50_000);
+  const heldRoom = await addRoom('S402', 62, 70_000);
+  const checkedInRoom = await addRoom('S403', 64, 90_000);
+  const rentalRoom = await addRoom('S404', 66, 30_000);
+  const orderingRoom = await addRoom('S405', 68, 40_000);
+  const smallRoom = await addRoom('S406', 40, 60_000);
+  const maintenanceRoom = await addRoom('S407', 60, 60_000, 'MAINTENANCE');
+  const deletedRoom = await addRoom('S408', 60, 60_000);
+  await db.studyRoom.update({
+    where: { id: deletedRoom.id },
+    data: { deletedAt: at('00:00:00') },
+  });
+  const roundingRoom = await addRoom('S409', 70, 60_000);
+
+  const heldBooking = await addBooking(
+    heldRoom.id,
+    'HELD',
+    '09:00:00',
+    '10:00:00',
+    'Held Contact',
+    '0900000402',
+  );
+  const checkedInBooking = await addBooking(
+    checkedInRoom.id,
+    'CHECKED_IN',
+    '12:00:00',
+    '15:00:00',
+    'Booking Contact',
+    '0900000403',
+  );
+  const linkedRental = await addRental({
+    roomId: checkedInRoom.id,
+    roomBookingId: checkedInBooking.id,
+    checkedInAt: '12:00:00',
+    expectedCheckoutAt: '14:00:00',
+  });
+  const walkInRental = await addRental({
+    roomId: rentalRoom.id,
+    checkedInAt: '14:00:00',
+    expectedCheckoutAt: '15:30:00',
+    contactName: 'Walk-in Contact',
+    phone: '0900000404',
+  });
+  const firstCreated = await addBooking(
+    orderingRoom.id,
+    'HELD',
+    '09:00:00',
+    '11:00:00',
+    'First Created',
+    '0900000451',
+  );
+  const secondCreated = await addBooking(
+    orderingRoom.id,
+    'HELD',
+    '09:00:00',
+    '10:00:00',
+    'Second Created',
+    '0900000452',
+  );
+  const thirdCreated = await addBooking(
+    orderingRoom.id,
+    'HELD',
+    '08:30:00',
+    '09:00:00',
+    'Third Created',
+    '0900000453',
+  );
+
+  await db.systemSetting.upsert({
+    where: { key: 'rooms.rounding_minutes' },
+    create: { key: 'rooms.rounding_minutes', value: '30' },
+    update: { value: '30' },
+  });
+  await db.systemSetting.upsert({
+    where: { key: `rooms.${roundingRoom.id}.rounding_minutes` },
+    create: { key: `rooms.${roundingRoom.id}.rounding_minutes`, value: '45' },
+    update: { value: '45' },
+  });
+
+  const base = await serve(createApp(), context);
+  const adminSession = await login(base, 'availability-admin', password);
+  const salesSession = await login(base, 'availability-sales', password);
+  const eventSession = await login(base, 'availability-events', password);
+
+  const getStaffAvailability = (query: string, cookie: string) =>
+    requestJson(base, 'GET', `/api/v1/rooms/availability?${query}`, cookie);
+  const getPublicAvailability = (query: string) =>
+    requestJson(base, 'GET', `/api/v1/public/rooms/availability?${query}`);
+
+  type BusyInterval = {
+    kind: 'BOOKING' | 'RENTAL';
+    bookingId?: number;
+    rentalId?: number;
+    startsAt: string;
+    endsAt: string;
+    contactName: string | null;
+    phone: string | null;
+  };
+  type AvailabilityItem = {
+    id: number;
+    code: string;
+    capacity: number;
+    hourlyRate: number;
+    minimumDurationMinutes: number;
+    roundingMinutes: number;
+    slots: { startTime: string; available: boolean }[];
+    estimate: { amount: number; billableMinutes: number; roundingMinutes: number } | null;
+    busyIntervals?: BusyInterval[];
+  };
+  const roomOf = (items: AvailabilityItem[], code: string) => {
+    const room = items.find((item) => item.code === code);
+    assert.ok(room, code);
+    return room;
+  };
+  const defaultQuery = `date=${day}&guestCount=${guestCount}`;
+
+  // --- 1. Session and any-of authorization ---
+  const anonymous = await requestJson(
+    base,
+    'GET',
+    `/api/v1/rooms/availability?${defaultQuery}`,
+  );
+  assert.equal(anonymous.status, 401);
+  assert.equal(anonymous.body.error.code, 'SESSION_REQUIRED');
+  assert.equal(anonymous.headers.get('cache-control'), 'private, no-store');
+
+  const forbidden = await getStaffAvailability(defaultQuery, eventSession.cookie);
+  assert.equal(forbidden.status, 403);
+  assert.equal(forbidden.body.error.code, 'FORBIDDEN');
+
+  const admin = await getStaffAvailability(defaultQuery, adminSession.cookie);
+  assert.equal(admin.status, 200);
+  assert.equal(admin.headers.get('cache-control'), 'private, no-store');
+  const sales = await getStaffAvailability(defaultQuery, salesSession.cookie);
+  assert.equal(sales.status, 200);
+  assert.deepEqual(sales.body, admin.body);
+
+  // --- 2. Same serviceable set, grid, and envelope as the anonymous calendar ---
+  const publicCalendar = await getPublicAvailability(defaultQuery);
+  assert.equal(publicCalendar.status, 200);
+  assert.deepEqual(
+    admin.body.items.map((room: AvailabilityItem) => room.code),
+    ['S401', 'S402', 'S403', 'S404', 'S405', 'S409'],
+  );
+  assert.deepEqual(admin.body.pagination, {
+    page: 1,
+    pageSize: 10,
+    totalItems: 6,
+    totalPages: 1,
+  });
+  assert.equal(admin.body.window, null);
+  assert.equal(admin.body.timeZone, 'Asia/Ho_Chi_Minh');
+  assert.match(admin.body.advisoryNote, /confirmed only when the booking is created/i);
+  assert.equal(admin.body.emptyMessage, null);
+  for (const room of admin.body.items as AvailabilityItem[]) {
+    assert.equal(room.slots.length, 32);
+    assert.equal(room.estimate, null);
+    assert.ok(Array.isArray(room.busyIntervals));
+  }
+
+  // Public and staff calendars agree on availability and differ only in busy intervals.
+  assert.deepEqual(
+    publicCalendar.body.items.map((room: AvailabilityItem) => room.code),
+    admin.body.items.map((room: AvailabilityItem) => room.code),
+  );
+  assert.deepEqual(
+    { ...publicCalendar.body, items: [] },
+    { ...admin.body, items: [] },
+  );
+  for (const publicRoom of publicCalendar.body.items as AvailabilityItem[]) {
+    const { busyIntervals, ...staffRoom } = roomOf(
+      admin.body.items as AvailabilityItem[],
+      publicRoom.code,
+    );
+    assert.deepEqual(staffRoom, publicRoom, publicRoom.code);
+    assert.ok(busyIntervals !== undefined);
+  }
+  for (const banned of ['busyIntervals', 'contactName', 'phone', 'bookingId', 'rentalId']) {
+    assert.equal(JSON.stringify(publicCalendar.body).includes(banned), false, banned);
+  }
+
+  // --- 3. Occupying stays with representative contacts ---
+  assert.deepEqual(roomOf(admin.body.items, 'S401').busyIntervals, []);
+  assert.deepEqual(roomOf(admin.body.items, 'S402').busyIntervals, [
+    {
+      kind: 'BOOKING',
+      bookingId: heldBooking.id,
+      startsAt: at('09:00:00').toISOString(),
+      endsAt: at('10:00:00').toISOString(),
+      contactName: 'Held Contact',
+      phone: '0900000402',
+    },
+  ]);
+
+  // A linked rental without its own walk-in contact falls back to the booking contact.
+  const checkedInIntervals = roomOf(admin.body.items, 'S403').busyIntervals ?? [];
+  assert.equal(checkedInIntervals.length, 2);
+  const checkedInBookingInterval = checkedInIntervals.find(
+    (busy) => busy.bookingId === checkedInBooking.id,
+  );
+  const checkedInRentalInterval = checkedInIntervals.find(
+    (busy) => busy.rentalId === linkedRental.id,
+  );
+  assert.deepEqual(checkedInBookingInterval, {
+    kind: 'BOOKING',
+    bookingId: checkedInBooking.id,
+    startsAt: at('12:00:00').toISOString(),
+    endsAt: at('15:00:00').toISOString(),
+    contactName: 'Booking Contact',
+    phone: '0900000403',
+  });
+  assert.deepEqual(checkedInRentalInterval, {
+    kind: 'RENTAL',
+    rentalId: linkedRental.id,
+    startsAt: at('12:00:00').toISOString(),
+    endsAt: at('14:00:00').toISOString(),
+    contactName: 'Booking Contact',
+    phone: '0900000403',
+  });
+
+  assert.deepEqual(roomOf(admin.body.items, 'S404').busyIntervals, [
+    {
+      kind: 'RENTAL',
+      rentalId: walkInRental.id,
+      startsAt: at('14:00:00').toISOString(),
+      endsAt: at('15:30:00').toISOString(),
+      contactName: 'Walk-in Contact',
+      phone: '0900000404',
+    },
+  ]);
+
+  // Start time first, then stay ID: the third hold opens the day, and of the two holds at
+  // 09:00 the one created first comes first even though it ends later.
+  assert.deepEqual(
+    (roomOf(admin.body.items, 'S405').busyIntervals ?? []).map((busy) => busy.bookingId),
+    [thirdCreated.id, firstCreated.id, secondCreated.id],
+  );
+  const repeated = await getStaffAvailability(defaultQuery, adminSession.cookie);
+  assert.deepEqual(repeated.body.items, admin.body.items);
+
+  // --- 4. Window filtering and estimates match the anonymous calendar ---
+  const windowQuery = `${defaultQuery}&startTime=09:00&endTime=10:00`;
+  const staffWindow = await getStaffAvailability(windowQuery, adminSession.cookie);
+  assert.equal(staffWindow.status, 200);
+  assert.deepEqual(staffWindow.body.window, {
+    startTime: '09:00',
+    endTime: '10:00',
+    startsAt: at('09:00').toISOString(),
+    endsAt: at('10:00').toISOString(),
+  });
+  const windowCodes = (body: { items: AvailabilityItem[] }) =>
+    body.items.map((room) => room.code);
+  assert.deepEqual(windowCodes(staffWindow.body), ['S401', 'S403', 'S404', 'S409']);
+  const publicWindow = await getPublicAvailability(windowQuery);
+  assert.ok(publicWindow.body);
+  assert.deepEqual(windowCodes(publicWindow.body), windowCodes(staffWindow.body));
+  assert.deepEqual(
+    roomOf(staffWindow.body.items, 'S409').estimate,
+    roomOf(publicWindow.body.items, 'S409').estimate,
+  );
+  assert.deepEqual(roomOf(staffWindow.body.items, 'S409').estimate, {
+    amount: 90_000,
+    billableMinutes: 90,
+    roundingMinutes: 45,
+    minimumDurationMinutes: 60,
+    estimated: true,
+  });
+
+  // --- 5. Validation and paging behave like the public lookup ---
+  for (const query of [
+    `date=${day}`,
+    `guestCount=${guestCount}`,
+    `${defaultQuery}&pageSize=51`,
+    `${defaultQuery}&sort=id.asc`,
+    `${defaultQuery}&unknown=1`,
+    `${defaultQuery}&startTime=09:00`,
+  ]) {
+    const invalid = await getStaffAvailability(query, adminSession.cookie);
+    assert.equal(invalid.status, 400, query);
+    assert.equal(invalid.body.error.code, 'INVALID_INPUT', query);
+  }
+
+  const pastEnd = await getStaffAvailability(
+    `${defaultQuery}&page=9`,
+    adminSession.cookie,
+  );
+  assert.equal(pastEnd.status, 200);
+  assert.deepEqual(pastEnd.body.items, []);
+  assert.match(pastEnd.body.emptyMessage, /change/i);
+  assert.deepEqual(pastEnd.body.pagination, {
+    page: 9,
+    pageSize: 10,
+    totalItems: 6,
+    totalPages: 1,
+  });
+
+  // No room outside the serviceable set ever appears, and every earlier room stays excluded.
+  const allCodes = new Set(windowCodes(admin.body));
+  for (const code of [smallRoom.code, maintenanceRoom.code, deletedRoom.code]) {
+    assert.equal(allCodes.has(code), false, code);
+  }
+  assert.equal(allCodes.has(freeRoom.code), true);
+});
+
 test('public study-room availability calendar on isolated MySQL', async (context) => {
   const db = getPrisma();
   context.after(disconnectDatabase);
@@ -2296,3 +2717,4 @@ test('public study-room availability calendar on isolated MySQL', async (context
     endsAt: at('21:30').toISOString(),
   });
 });
+

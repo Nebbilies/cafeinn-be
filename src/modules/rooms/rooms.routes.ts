@@ -6,7 +6,7 @@ import {
   listRoomsQuery,
   maintenanceImpactQuery,
   patchStudyRoom,
-  publicRoomAvailabilityQuery,
+  roomAvailabilityQuery,
   roomId,
 } from './rooms.schema.ts';
 import {
@@ -16,6 +16,7 @@ import {
   exitMaintenance,
   listPublicRoomAvailability,
   listRooms,
+  listStaffRoomAvailability,
   previewMaintenanceImpact,
   roomDetail,
   updateRoom,
@@ -26,12 +27,22 @@ export const publicRoomRoutes = Router();
 
 publicRoomRoutes.get('/availability', async (req, res) => {
   res.json(
-    await listPublicRoomAvailability(publicRoomAvailabilityQuery().parse(req.query)),
+    await listPublicRoomAvailability(roomAvailabilityQuery().parse(req.query)),
   );
 });
 
 roomRoutes.get('/', async (req, res) => {
   res.json(await listRooms(requireToken(req), listRoomsQuery.parse(req.query)));
+});
+
+// Registered before `/:id` so "availability" is never parsed as a room ID.
+roomRoutes.get('/availability', async (req, res) => {
+  res.json(
+    await listStaffRoomAvailability(
+      requireToken(req),
+      roomAvailabilityQuery().parse(req.query),
+    ),
+  );
 });
 
 roomRoutes.post('/', async (req, res) => {

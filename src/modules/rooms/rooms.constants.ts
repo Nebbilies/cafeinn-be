@@ -7,6 +7,15 @@ export {
 export const STUDY_ROOM_ENTITY_TYPE = 'study_rooms';
 export const ROOMS_MANAGE_PERMISSION = 'rooms.manage';
 
+/**
+ * Availability reads serve room configuration and sales staff: the assisted-booking screen
+ * needs the same calendar as the anonymous lookup plus representative occupant contacts.
+ */
+export const ROOM_AVAILABILITY_PERMISSIONS = [
+  ROOMS_MANAGE_PERMISSION,
+  'sales.manage',
+] as const;
+
 export const ROOM_STATUSES = ['ACTIVE', 'MAINTENANCE'] as const;
 export type StudyRoomStatusValue = (typeof ROOM_STATUSES)[number];
 

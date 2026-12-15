@@ -122,15 +122,35 @@ const publicRoomAvailabilityOutput = z.object({
   estimate: roomEstimateOutput.nullable(),
 });
 
-const publicRoomAvailabilityEnvelope = paginatedResponse(
-  publicRoomAvailabilityOutput,
-).extend({
+const staffRoomBusyIntervalOutput = z.object({
+  kind: z.enum(['BOOKING', 'RENTAL']),
+  bookingId: z.int().optional(),
+  rentalId: z.int().optional(),
+  startsAt: z.iso.datetime(),
+  endsAt: z.iso.datetime(),
+  contactName: z.string().nullable(),
+  phone: z.string().nullable(),
+});
+
+const staffRoomAvailabilityOutput = publicRoomAvailabilityOutput.extend({
+  busyIntervals: z.array(staffRoomBusyIntervalOutput),
+});
+
+const roomAvailabilityEnvelopeFields = {
   date: calendarDate,
   timeZone: z.literal(ROOM_AVAILABILITY_TIME_ZONE),
   window: roomAvailabilityWindowOutput.nullable(),
   advisoryNote: z.string(),
   emptyMessage: z.string().nullable(),
-});
+};
+
+const publicRoomAvailabilityEnvelope = paginatedResponse(
+  publicRoomAvailabilityOutput,
+).extend(roomAvailabilityEnvelopeFields);
+
+const staffRoomAvailabilityEnvelope = paginatedResponse(
+  staffRoomAvailabilityOutput,
+).extend(roomAvailabilityEnvelopeFields);
 
 const error = z.object({
   error: z.object({ code: z.string(), message: z.string() }),
@@ -144,7 +164,7 @@ const roomListQueryDescriptions = {
   sort: 'Sort by ID, code, name, or hourly rate. Equal values are ordered by ascending room ID.',
 };
 
-const publicRoomAvailabilityQueryDescriptions = {
+const roomAvailabilityQueryDescriptions = {
   page: 'One-based page number.',
   pageSize: 'Number of study rooms per page.',
   date: 'Opening day (YYYY-MM-DD) in Asia/Ho_Chi_Minh. Past dates are rejected.',
@@ -249,6 +269,12 @@ const publicRoomAvailabilityErrorDescriptions: Record<number, string> = {
   500: 'A stored room rounding policy value is invalid (ROOM_POLICY_INVALID).',
 };
 
+const staffRoomAvailabilityErrorDescriptions: Record<number, string> = {
+  ...publicRoomAvailabilityErrorDescriptions,
+  401: 'Authentication session required or expired (SESSION_REQUIRED).',
+  403: `Missing ${ROOMS_MANAGE_PERMISSION} or sales.manage permission (FORBIDDEN).`,
+};
+
 const roomErrorExamples: Record<number, { error: { code: string; message: string } }> = {
   400: { error: { code: 'INVALID_INPUT', message: 'INVALID_INPUT' } },
   401: { error: { code: 'SESSION_REQUIRED', message: 'SESSION_REQUIRED' } },
@@ -289,7 +315,7 @@ export const roomPaths = {
       security: [],
       parameters: queryParameters(
         { ...paginationParameters, ...roomAvailabilityParameters },
-        publicRoomAvailabilityQueryDescriptions,
+        roomAvailabilityQueryDescriptions,
         ['date', 'guestCount'],
       ),
       responses: {
@@ -299,6 +325,34 @@ export const roomPaths = {
           content: content(publicRoomAvailabilityEnvelope),
         },
         ...errorResponses([400, 500], publicRoomAvailabilityErrorDescriptions, {
+          500: {
+            error: {
+              code: 'ROOM_POLICY_INVALID',
+              message: 'ROOM_POLICY_INVALID',
+            },
+          },
+        }),
+      },
+    },
+  },
+  '/api/v1/rooms/availability': {
+    get: {
+      tags: ['Rooms'],
+      summary: 'List study-room availability for staff',
+      description: `Returns the same availability calendar as the public lookup for counter and assisted-booking use: one page of active study rooms that seat the party for the requested Asia/Ho_Chi_Minh opening day, each with its 32 half-hour cells from 07:00 to 23:00. Requires ${ROOMS_MANAGE_PERMISSION} or sales.manage. Each room adds \`busyIntervals\` with the occupying HELD or CHECKED_IN bookings and active rentals, their representative contact name and phone, and the stay identifier, ordered by start time then stay ID. Walk-in rentals without their own contact fall back to the linked booking contact. The response is private and must not be stored, and availability is confirmed only when a booking is created.`,
+      security: [{ staffCookie: [] }],
+      parameters: queryParameters(
+        { ...paginationParameters, ...roomAvailabilityParameters },
+        roomAvailabilityQueryDescriptions,
+        ['date', 'guestCount'],
+      ),
+      responses: {
+        '200': {
+          description:
+            'Paginated study-room availability calendar with occupying stays and their representative contacts. `emptyMessage` asks the caller to adjust filters when no room matches.',
+          content: content(staffRoomAvailabilityEnvelope),
+        },
+        ...errorResponses([400, 401, 403, 500], staffRoomAvailabilityErrorDescriptions, {
           500: {
             error: {
               code: 'ROOM_POLICY_INVALID',

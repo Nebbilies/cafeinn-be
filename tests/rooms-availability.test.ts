@@ -11,7 +11,7 @@ import {
   roomDayInterval,
 } from '../src/modules/rooms/rooms-calendar.ts';
 import { ROOM_AVAILABILITY_SORTS } from '../src/modules/rooms/rooms.constants.ts';
-import { publicRoomAvailabilityQuery } from '../src/modules/rooms/rooms.schema.ts';
+import { roomAvailabilityQuery } from '../src/modules/rooms/rooms.schema.ts';
 import {
   expectInvalidQueries,
   openApiParameters,
@@ -19,6 +19,8 @@ import {
 import { serve } from './support/http-fixture.ts';
 
 const AVAILABILITY_PATH = '/api/v1/public/rooms/availability';
+const STAFF_AVAILABILITY_PATH = '/api/v1/rooms/availability';
+const VALID_COOKIE = 'cafeinn_session=' + 'c'.repeat(64);
 
 function sortedKeys(value: object) {
   return Object.keys(value).sort((left, right) => left.localeCompare(right));
@@ -69,7 +71,7 @@ test('a cell is unavailable only when an effective busy interval intersects it',
 test('the availability window is optional, paired, aligned, ordered, inside opening hours, and not in the past today', () => {
   const now = new Date('2027-01-15T12:10:00+07:00');
   const parse = (overrides: Record<string, string>) =>
-    publicRoomAvailabilityQuery(now).safeParse({
+    roomAvailabilityQuery(now).safeParse({
       date: '2027-01-15',
       guestCount: '2',
       ...overrides,
@@ -96,7 +98,7 @@ test('the availability window is optional, paired, aligned, ordered, inside open
   // After closing time every window of today has already started, while tomorrow may open at 07:00.
   const afterClosing = new Date('2027-01-15T23:30:00+07:00');
   const parseAfterClosing = (date: string, overrides: Record<string, string>) =>
-    publicRoomAvailabilityQuery(afterClosing).safeParse({
+    roomAvailabilityQuery(afterClosing).safeParse({
       date,
       guestCount: '2',
       ...overrides,
@@ -236,6 +238,140 @@ test('public availability rejects missing, past, malformed, and unknown query pa
     `${valid}&startTime=10:00&endTime=10:00`,
     `${valid}&startTime=10:30&endTime=10:00`,
   ]);
+});
+
+test('staff availability refuses anonymous callers and is routed before the room detail route', async (context) => {
+  const base = await serve(createApp(), context);
+
+  const anonymous = await fetch(`${base}${STAFF_AVAILABILITY_PATH}`);
+  assert.equal(anonymous.status, 401);
+  assert.equal((await anonymous.json()).error.code, 'SESSION_REQUIRED');
+  assert.equal(anonymous.headers.get('cache-control'), 'private, no-store');
+
+  // A well-formed query reaches the availability handler; the detail route would answer
+  // 400 INVALID_INPUT because "availability" is not a room ID.
+  const tomorrow = vietnamDate(new Date(Date.now() + MILLISECONDS_PER_DAY));
+  const available = await fetch(
+    `${base}${STAFF_AVAILABILITY_PATH}?date=${tomorrow}&guestCount=2`,
+    { headers: { cookie: VALID_COOKIE } },
+  );
+  assert.notEqual(available.status, 400, 'availability must be registered before /:id');
+  assert.notEqual((await available.json()).error?.code, 'INVALID_INPUT');
+
+  // The detail route keeps rejecting a non-numeric ID.
+  const detail = await fetch(`${base}/api/v1/rooms/not-a-room-id`, {
+    headers: { cookie: VALID_COOKIE },
+  });
+  assert.equal(detail.status, 400);
+  assert.equal((await detail.json()).error.code, 'INVALID_INPUT');
+});
+
+test('staff availability validates its query before storage access', async (context) => {
+  const base = await serve(createApp(), context);
+  const today = vietnamDate(new Date());
+  const valid = `date=${today}&guestCount=2`;
+  await expectInvalidQueries(
+    base,
+    STAFF_AVAILABILITY_PATH,
+    [
+      'guestCount=2',
+      `date=${today}`,
+      'date=2020-01-01&guestCount=2',
+      'date=not-a-date&guestCount=2',
+      `date=${today}&guestCount=0`,
+      `date=${today}&guestCount=256`,
+      `date=${today}&guestCount=1.5`,
+      `${valid}&page=0`,
+      `${valid}&pageSize=51`,
+      `${valid}&sort=name.asc`,
+      `${valid}&unknown=1`,
+      `${valid}&startTime=09:00`,
+      `${valid}&endTime=09:30`,
+      `${valid}&startTime=09:15&endTime=09:45`,
+      `${valid}&startTime=06:59&endTime=07:30`,
+      `${valid}&startTime=07:00&endTime=23:01`,
+      `${valid}&startTime=10:30&endTime=10:00`,
+    ],
+    VALID_COOKIE,
+  );
+});
+
+test('OpenAPI documents staff availability with staff cookie security and contact intervals', async (context) => {
+  const base = await serve(createApp(), context);
+  const document = await (await fetch(`${base}/api-docs.json`)).json();
+  const operation = document.paths[STAFF_AVAILABILITY_PATH]?.get;
+  assert.ok(operation);
+  assert.deepEqual(operation.security, [{ staffCookie: [] }]);
+
+  const parameters = openApiParameters(operation);
+  assert.deepEqual(sortedKeys(parameters), [
+    'date',
+    'endTime',
+    'guestCount',
+    'page',
+    'pageSize',
+    'sort',
+    'startTime',
+  ]);
+  const required = operation.parameters
+    .filter((parameter: { required?: boolean }) => parameter.required)
+    .map((parameter: { name: string }) => parameter.name)
+    .sort((left: string, right: string) => left.localeCompare(right));
+  assert.deepEqual(required, ['date', 'guestCount']);
+  for (const status of ['400', '401', '403']) {
+    assert.ok(operation.responses[status], status);
+  }
+  assert.match(operation.responses['403'].description, /FORBIDDEN/);
+  assert.equal(
+    operation.responses['403'].content['application/json'].example.error.code,
+    'FORBIDDEN',
+  );
+  assert.equal(
+    operation.responses['401'].content['application/json'].example.error.code,
+    'SESSION_REQUIRED',
+  );
+
+  const schema = operation.responses['200'].content['application/json'].schema;
+  assert.deepEqual(sortedKeys(schema.properties), [
+    'advisoryNote',
+    'date',
+    'emptyMessage',
+    'items',
+    'pagination',
+    'timeZone',
+    'window',
+  ]);
+  const itemProperties = schema.properties.items.items.properties;
+  assert.deepEqual(sortedKeys(itemProperties), [
+    'busyIntervals',
+    'capacity',
+    'code',
+    'estimate',
+    'hourlyRate',
+    'id',
+    'minimumDurationMinutes',
+    'name',
+    'roundingMinutes',
+    'slots',
+  ]);
+  const busyInterval = itemProperties.busyIntervals.items;
+  assert.deepEqual(sortedKeys(busyInterval.properties), [
+    'bookingId',
+    'contactName',
+    'endsAt',
+    'kind',
+    'phone',
+    'rentalId',
+    'startsAt',
+  ]);
+  assert.deepEqual(busyInterval.properties.kind.enum, ['BOOKING', 'RENTAL']);
+
+  // The anonymous calendar stays free of stays, contacts, and identifiers.
+  const publicItem =
+    document.paths[AVAILABILITY_PATH].get.responses['200'].content['application/json']
+      .schema.properties.items.items;
+  assert.equal(publicItem.properties.busyIntervals, undefined);
+  assert.equal(publicItem.properties.contactName, undefined);
 });
 
 test('OpenAPI documents the public availability calendar without staff security', async (context) => {
