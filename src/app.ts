@@ -43,6 +43,12 @@ import type { BookingMailer } from "./modules/event-reservations/event-booking-v
 import { BOOKING_BODY_LIMIT_BYTES } from "./modules/event-reservations/constants/event-reservations.constants.ts";
 
 const programSchedulePath = "/api/v1/programs/:programId";
+const publicProgramsPath = "/api/v1/public/programs";
+const publicProgramReadPaths = [
+  publicProgramsPath,
+  publicProgramsPath + "/:programId",
+  publicProgramsPath + "/:programId/schedule",
+];
 const publicBookingPaths = [
   "/api/v1/public/event-bookings",
   "/api/v1/public/programs/:programId/bookings",
@@ -83,6 +89,17 @@ export function createApp({
     eventBookingErrorHandler,
   );
   app.use("/api/v1/public", publicEventBookingRoutes(bookingMailer));
+  const customerReadCors = cors((request, callback) => {
+    const origin = request.headers.origin;
+    const method = request.method === "OPTIONS"
+      ? request.headers["access-control-request-method"]
+      : request.method;
+    const allowed = origin && origin !== staffOrigin && origin === eventBookingOrigin &&
+      (method === "GET" || method === "HEAD");
+    callback(null, { origin: allowed ? origin : false, methods: ["GET", "HEAD"] });
+  });
+  app.get(publicProgramReadPaths, customerReadCors);
+  app.options(publicProgramReadPaths, customerReadCors);
   app.use(
     cors((request, callback) => {
       const origin = request.headers.origin;
@@ -146,12 +163,12 @@ export function createApp({
   app.use(programSchedulePath, scheduleRoutes, scheduleErrorHandler);
   app.use(programSchedulePath + "/bookings", staffEventBookingRoutes(bookingMailer));
   app.use(
-    "/api/v1/public/programs",
+    publicProgramsPath,
     publicScheduleRoutes,
     scheduleErrorHandler,
   );
   app.use("/api/v1/programs", programsRoutes);
-  app.use("/api/v1/public/programs", publicProgramRoutes);
+  app.use(publicProgramsPath, publicProgramRoutes);
   app.use("/api/v1/recurring-batches", recurringBatchRoutes);
   app.use("/api/v1/expenses", expensesRoutes);
   app.use("/api/v1/profit-reports", profitReportsRoutes);
