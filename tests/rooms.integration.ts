@@ -2272,18 +2272,20 @@ test('staff study-room availability with representative contacts on isolated MyS
   });
 
   // --- 5. Validation and paging behave like the public lookup ---
-  for (const query of [
-    `date=${day}`,
-    `guestCount=${guestCount}`,
-    `${defaultQuery}&pageSize=51`,
-    `${defaultQuery}&sort=id.asc`,
-    `${defaultQuery}&unknown=1`,
-    `${defaultQuery}&startTime=09:00`,
-  ]) {
-    const invalid = await getStaffAvailability(query, adminSession.cookie);
-    assert.equal(invalid.status, 400, query);
-    assert.equal(invalid.body.error.code, 'INVALID_INPUT', query);
-  }
+  await Promise.all(
+    [
+      `date=${day}`,
+      `guestCount=${guestCount}`,
+      `${defaultQuery}&pageSize=51`,
+      `${defaultQuery}&sort=id.asc`,
+      `${defaultQuery}&unknown=1`,
+      `${defaultQuery}&startTime=09:00`,
+    ].map(async (query) => {
+      const invalid = await getStaffAvailability(query, adminSession.cookie);
+      assert.equal(invalid.status, 400, query);
+      assert.equal(invalid.body.error.code, 'INVALID_INPUT', query);
+    }),
+  );
 
   const pastEnd = await getStaffAvailability(
     `${defaultQuery}&page=9`,

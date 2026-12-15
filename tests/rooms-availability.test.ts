@@ -804,11 +804,13 @@ test('public and staff availability enforce independent per-minute budgets', asy
     });
 
   // Staff traffic must not consume the anonymous budget.
-  for (const attempt of [1, 2]) {
-    const staff = await readStaff();
-    assert.notEqual(staff.status, 429, `staff attempt ${attempt}`);
-    await staff.text();
-  }
+  await Promise.all(
+    [1, 2].map(async (attempt) => {
+      const staff = await readStaff();
+      assert.notEqual(staff.status, 429, `staff attempt ${attempt}`);
+      await staff.text();
+    }),
+  );
 
   const publicAllowed = await fetch(`${base}${AVAILABILITY_PATH}${query}`);
   assert.notEqual(publicAllowed.status, 429);
