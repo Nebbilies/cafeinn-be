@@ -52,9 +52,15 @@ export async function resolveCover(tx: Transaction, url: string | null | undefin
     const asset = await registerImage(tx, upload);
     return { coverImageId: asset.id, coverImageUrl: imageUrl(asset.url, 'cover') };
   }
-  if (url && new URL(url).hostname === 'res.cloudinary.com' && new URL(url).pathname.includes(`/${prefix}`)) {
-    const original = url.replace(`/image/upload/${coverRendition}/`, '/image/upload/');
-    const asset = await tx.imageAsset.findFirst({ where: { url: original } });
+  const delivery = url ? new URL(url) : null;
+  const cloudName = URL.parse(process.env.CLOUDINARY_URL ?? '')?.hostname;
+  const uploadPath = `/${cloudName}/image/upload/`;
+  if (cloudName && delivery?.hostname === 'res.cloudinary.com' &&
+      delivery.pathname.startsWith(uploadPath) && delivery.pathname.includes(`/${prefix}`)) {
+    const rendition = [coverRendition, menuRendition].find((value) =>
+      delivery.pathname.startsWith(`${uploadPath}${value}/`));
+    if (rendition) delivery.pathname = delivery.pathname.replace(`${uploadPath}${rendition}/`, uploadPath);
+    const asset = await tx.imageAsset.findFirst({ where: { url: delivery.href } });
     if (!asset) throw new ApiError(400, 'IMAGE_INVALID');
     await lockImage(tx, asset.id);
     const current = await tx.imageAsset.findUnique({ where: { id: asset.id } });

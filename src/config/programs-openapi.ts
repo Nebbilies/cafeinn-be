@@ -132,7 +132,11 @@ function operation(
     422: "AREA_UNAVAILABLE: not an active, non-deleted acoustic area.",
     500: "Sanitized INTERNAL_ERROR; no internal connection or query details.",
   };
-  if (options.image) Object.assign(errors, imageErrorDescriptions);
+  if (options.image) {
+    Object.assign(errors, imageErrorDescriptions);
+    errors[400] += " IMAGE_INVALID: invalid image bytes or a managed cover URL that does not resolve to a stored asset.";
+    errors[409] += " IMAGE_CHANGED: the managed cover was removed or retired during resolution.";
+  }
   for (const [status, description] of Object.entries(errors))
     responses[Number(status)] = {
       description,

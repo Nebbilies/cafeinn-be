@@ -120,7 +120,8 @@ export async function update(token: string, id: number, patch: PatchProgram, ima
     });
     const data = programData(input);
     await assertProgramAvailability(tx, data, id);
-    const cover = upload || patch.coverImageUrl !== undefined
+    const coverChanged = patch.coverImageUrl !== undefined && patch.coverImageUrl !== before.coverImageUrl;
+    const cover = upload || coverChanged
       ? await resolveCover(tx, input.coverImageUrl, upload)
       : { coverImageId: before.coverImageId, coverImageUrl: before.coverImageUrl };
     if (input.specialEvent)

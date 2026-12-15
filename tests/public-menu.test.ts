@@ -41,4 +41,13 @@ test('Swagger describes image media types and public menu reads', async (context
   assert.deepEqual(document.paths['/api/v1/public/menu/items'].get.security, []);
   assert.ok(document.paths['/api/v1/menu/items/{id}/image'].put.requestBody.content['image/webp']);
   assert.ok(document.paths['/api/v1/programs'].post.requestBody.content['multipart/form-data']);
+  for (const operation of [
+    document.paths['/api/v1/programs'].post,
+    document.paths['/api/v1/programs/{id}'].patch,
+    document.paths['/api/v1/recurring-batches'].post,
+  ]) {
+    assert.match(operation.responses[400].description, /INVALID_INPUT:.*IMAGE_INVALID:/);
+    assert.match(operation.responses[409].description, /STALE_PROGRAM.*PREVIEW_STALE.*IMAGE_CHANGED:/);
+  }
+  assert.doesNotMatch(document.paths['/api/v1/recurring-batches/preview'].post.responses[409].description, /IMAGE_CHANGED/);
 });

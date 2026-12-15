@@ -1154,4 +1154,70 @@ test("program contracts, transactions and concurrent writes on isolated MySQL", 
     assert.equal(effective.bookingAllowed, true);
     assert.equal((await db.scheduleVersion.findUniqueOrThrow({ where: { id: created.id } })).status, "SUPERSEDED");
   });
+
+  await context.test("Cloudinary cover URL resolution and legacy compatibility", async (covers) => {
+    const previousCloud = process.env.CLOUDINARY_URL;
+    process.env.CLOUDINARY_URL = "cloudinary://placeholder:placeholder@cafeinn-review";
+    covers.after(() => {
+      if (previousCloud === undefined) delete process.env.CLOUDINARY_URL;
+      else process.env.CLOUDINARY_URL = previousCloud;
+    });
+    const publicId = "cafeinn/images/cover-review";
+    const delivery = "https://res.cloudinary.com/cafeinn-review/image/upload";
+    const original = `${delivery}/v1/${publicId}.png`;
+    const cover = `${delivery}/c_limit,w_1200,h_800,f_auto,q_auto/v1/${publicId}.png`;
+    async function createCover(day: string, coverImageUrl: string) {
+      const response = await request("/programs", "POST", input(day, { coverImageUrl }));
+      const result = await response.json();
+      assert.equal(response.status, 201, JSON.stringify(result));
+      return result;
+    }
+
+    await covers.test("another delivery cloud retains its external URL even in the same folder", async () => {
+      const external = cover.replace("/cafeinn-review/", "/other-cloud/");
+      const program = await createCover("2028-01-01", external);
+      const stored = await db.program.findUniqueOrThrow({ where: { id: program.id } });
+      assert.equal(stored.coverImageId, null);
+      assert.equal(stored.coverImageUrl, external);
+    });
+
+    await covers.test("both renditions resolve to the same managed cover and respect retirement", async () => {
+      const asset = await db.imageAsset.create({ data: { publicId, url: original } });
+      const menu = `${delivery}/c_limit,w_480,h_360,f_auto,q_auto/v1/${publicId}.png`;
+      const fromCover = await createCover("2028-01-02", cover);
+      const fromMenu = await createCover("2028-01-03", menu);
+      assert.equal(fromCover.coverImageUrl, cover);
+      assert.equal(fromMenu.coverImageUrl, cover);
+      const matches = await db.program.count({
+        where: { id: { in: [fromCover.id, fromMenu.id] }, coverImageId: asset.id },
+      });
+      assert.equal(matches, 2);
+
+      const retiredId = "cafeinn/images/retired-review";
+      const retiredUrl = `${delivery}/v1/${retiredId}.png`;
+      await db.imageAsset.create({ data: { publicId: retiredId, url: retiredUrl, retiredAt: new Date() } });
+      const retired = await request("/programs", "POST", input("2028-01-04", { coverImageUrl: retiredUrl }));
+      assert.equal(retired.status, 409);
+      assert.equal((await retired.json()).error.code, "IMAGE_CHANGED");
+    });
+
+    await covers.test("a draft can retain its identical legacy URL without a managed asset", async () => {
+      const legacy = `${delivery}/v1/cafeinn/images/legacy-review.png`;
+      const program = await createCover("2028-01-05", "https://example.test/cover.png");
+      await db.program.update({ where: { id: program.id }, data: { coverImageUrl: legacy } });
+      const path = `/programs/${program.id}`;
+      const same = await request(path, "PATCH", { revision: program.revision, name: "Retained cover", coverImageUrl: legacy });
+      const updated = await same.json();
+      assert.equal(same.status, 200, JSON.stringify(updated));
+      assert.equal(updated.coverImageUrl, legacy);
+
+      const omitted = await request(path, "PATCH", { revision: updated.revision, name: "Omitted cover" });
+      assert.equal(omitted.status, 200);
+      assert.equal((await omitted.json()).coverImageUrl, legacy);
+
+      const removed = await request(path, "PATCH", { revision: updated.revision + 1, coverImageUrl: null });
+      assert.equal(removed.status, 200);
+      assert.equal((await removed.json()).coverImageUrl, null);
+    });
+  });
 });
