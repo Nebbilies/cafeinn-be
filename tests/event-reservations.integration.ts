@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
-import mariadb from "mariadb";
+import mariadb, { type Connection } from "mariadb";
 import { createApp } from "../src/app.ts";
 import { createDatabaseOptions } from "../src/database/connection-options.ts";
 import { disconnectDatabase, getPrisma } from "../src/database/prisma.ts";
-import { transaction, type Transaction } from "../src/database/transaction.ts";
+import { transaction } from "../src/database/transaction.ts";
 import { hashPassword } from "../src/modules/auth/auth-password.ts";
 import { reconcileEventBookings } from "../src/modules/event-reservations/event-reservation-expiry.service.ts";
 import { requestBookingCode } from "../src/modules/event-reservations/event-booking-verification.service.ts";
@@ -23,6 +23,7 @@ type HttpResult = { status: number; body: {
   error: { code: string };
   challenge: string;
   accessToken: string;
+  expiresAt: string;
   booking: { bookingCode: string; bookingId: number; heldGuestCount: number };
   deliveryStatus: string;
   currentTerms: { surchargePerPerson: number; termsToken: string };
@@ -32,52 +33,51 @@ type HttpResult = { status: number; body: {
   status: string;
 } };
 
-function lockSignal() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((done) => { resolve = done; });
-  return { promise, resolve };
-}
-
-async function waitAtLock(signal: Promise<void>, worker: Promise<{ status: number }>) {
-  await Promise.race([
-    signal,
-    worker.then(({ status }) => { throw new Error("Request returned " + status + " before reaching the area lock."); }),
-    delay(5000, undefined, { ref: false }).then(() => { throw new Error("Request did not reach the area lock."); }),
-  ]);
+async function waitForAreaLock(blocker: Connection, areaId: number, workers: Promise<{ status: number }>[]) {
+  const controller = new AbortController();
+  const observed = (async () => {
+    while (!controller.signal.aborted) {
+      const [row] = await blocker.query<{ waiting: bigint }[]>( // NOSONAR -- observe the database before polling again.
+        `SELECT COUNT(DISTINCT locks.THREAD_ID) AS waiting
+         FROM performance_schema.data_lock_waits AS waits
+         JOIN performance_schema.data_locks AS locks
+           ON locks.ENGINE = waits.ENGINE AND locks.ENGINE_LOCK_ID = waits.REQUESTING_ENGINE_LOCK_ID
+         WHERE locks.OBJECT_SCHEMA = DATABASE() AND locks.OBJECT_NAME = 'service_areas'
+           AND locks.INDEX_NAME = 'PRIMARY' AND locks.LOCK_TYPE = 'RECORD'
+           AND locks.LOCK_STATUS = 'WAITING' AND locks.LOCK_DATA = ?`,
+        [String(areaId)],
+      );
+      if (Number(row?.waiting) >= workers.length) return;
+      await delay(25, undefined, { signal: controller.signal }); // NOSONAR -- bound the polling frequency.
+    }
+  })();
+  try {
+    await Promise.race([
+      observed,
+      Promise.race(workers).then(({ status }) => { throw new Error("Request returned " + status + " before MySQL reported the area lock wait."); }),
+      delay(5000, undefined, { signal: controller.signal, ref: false }).then(() => {
+        throw new Error("MySQL did not report the expected area lock waits.");
+      }),
+    ]);
+  } finally {
+    controller.abort();
+    await Promise.allSettled([observed]);
+  }
 }
 
 async function raceAtAreaLock<T extends { status: number }>(areaId: number, operations: [() => Promise<T>, () => Promise<T>]) {
-  const db = getPrisma();
-  const original = db.$transaction;
   const blocker = await mariadb.createConnection(createDatabaseOptions(target));
-  const first = lockSignal();
-  const second = lockSignal();
-  const signals = [first, second];
   const workers: Promise<T>[] = [];
-  let matches = 0;
-  type Work = (tx: Transaction) => Promise<unknown>;
-  const run = original.bind(db) as (work: Work, options?: unknown) => Promise<unknown>;
   try {
     await blocker.beginTransaction();
     await blocker.query("SELECT id FROM service_areas WHERE id = ? FOR UPDATE", [areaId]);
-    db.$transaction = ((work: Work, options?: unknown) => run((tx) => work(new Proxy(tx, {
-      get(object, property, receiver) {
-        if (property !== "$queryRaw") return Reflect.get(object, property, receiver);
-        return (sql: TemplateStringsArray, ...values: unknown[]) => {
-          const result = object.$queryRaw(sql, ...values);
-          if (sql.join("").includes("FROM service_areas") && sql.join("").includes("FOR UPDATE")) signals[matches++]?.resolve();
-          return result;
-        };
-      },
-    })), options)) as typeof db.$transaction;
     workers.push(operations[0]());
-    await waitAtLock(first.promise, workers[0]);
+    await waitForAreaLock(blocker, areaId, workers);
     workers.push(operations[1]());
-    await waitAtLock(second.promise, workers[1]);
+    await waitForAreaLock(blocker, areaId, workers);
     await blocker.commit();
     return await Promise.all(workers);
   } finally {
-    db.$transaction = original;
     try {
       await blocker.end();
     } finally {
@@ -233,8 +233,9 @@ test("BL-052 reservations use the published program and enforce the shared capac
     const code = created.body.booking.bookingCode;
     error(await post(createPath, { ...booking, ...verification }), 400, "INVALID_BOOKING_CODE");
     error(await requestOtp({ action: "MANAGE", email }), 429, "RATE_LIMITED");
-    await db.verificationCode.updateMany({ where: { recipientEmail: email }, data: { createdAt: new Date(Date.now() - 61_000) } });
-    const access = await getGuestAccess(email);
+    assert.ok(created.body.accessToken);
+    assert.ok(Date.parse(created.body.expiresAt) > Date.now());
+    const access = { authorization: "Bearer " + created.body.accessToken };
     const stranger = await getGuestAccess("stranger@example.test");
     error(await post(publicRoot + "/cancel", { bookingCode: code }, stranger), 404, "EVENT_BOOKING_NOT_FOUND");
     assert.deepEqual((await post(publicRoot + "/lookup", {}, stranger)).body.items, []);
@@ -254,6 +255,19 @@ test("BL-052 reservations use the published program and enforce the shared capac
     assert.doesNotMatch(auditDetails, /guest-online/);
     assert.equal(auditDetails.includes(booking.phone), false, "Audit includes the submitted phone");
     assert.equal(auditDetails.includes(storedPhone), false, "Audit includes the normalized phone");
+  });
+
+  await context.test("the online booking credential cannot self-cancel after the cutoff", async () => {
+    const event = await fixture("Guest cancellation cutoff", 8, new Date(Date.now() - 1000));
+    const booking = { ...await intent(event.id), email: "past-cutoff@example.test" };
+    const proof = await codeFor({ action: "CREATE", programId: event.id, booking });
+    const created = await post(publicProgram(event.id) + "/bookings", { ...booking, ...proof });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    const result = await post(publicRoot + "/cancel", { bookingCode: created.body.booking.bookingCode }, {
+      authorization: "Bearer " + created.body.accessToken,
+    });
+    error(result, 409, "BOOKING_CANCELLATION_CLOSED");
+    assert.equal((await db.eventBooking.findFirstOrThrow({ where: { specialEventId: event.id } })).status, "HELD");
   });
 
   await context.test("OTP delivery failures log a safe challenge ID and keep the issued response", async () => {
@@ -294,7 +308,7 @@ test("BL-052 reservations use the published program and enforce the shared capac
   await context.test("staff create, legacy contacts, scoped lookup and cancellation after the guest deadline", async () => {
     const event = await fixture("Staff", 8, new Date(Date.now() - 1000));
     const another = await fixture("Different event");
-    const legacy = await addBooking(event.id, { guests: 1, email: " Legacy@example.test ", phone: "090-123-4567" });
+    const legacy = await addBooking(event.id, { guests: 1, email: " Legacy@example.test ", phone: "840901234567" });
     const path = staffBookings(event.id);
     const request = { ...await intent(event.id), guestConfirmed: true };
     error(await post(path, request, sales), 403, "FORBIDDEN");
@@ -302,7 +316,7 @@ test("BL-052 reservations use the published program and enforce the shared capac
     error(await post(path, { ...request, email: "staff-created@example.test" }, staff), 409, "EVENT_BOOKING_DUPLICATE");
     const created = await post(path, { ...request, email: "legacy@example.test", phone: "0912345678" }, staff);
     assert.equal(created.status, 201, JSON.stringify(created.body));
-    const byPhone = await post(path + "/lookup", { search: { by: "PHONE", value: "+84(90)123-4567" }, pageSize: 1 }, staff);
+    const byPhone = await post(path + "/lookup", { search: { by: "PHONE", value: "+84 (0) 90 123 4567" }, pageSize: 1 }, staff);
     assert.equal(byPhone.body.pagination.totalItems, 1);
     assert.equal(byPhone.body.items[0].bookingId, legacy.id);
     const beyond = await post(path + "/lookup", { search: { by: "PHONE", value: "0901234567" }, page: 3, pageSize: 1 }, staff);
@@ -391,7 +405,8 @@ test("BL-052 reservations use the published program and enforce the shared capac
         () => post(publicProgram(event.id) + "/bookings", { ...booking, ...proof }),
         () => post(staffBookings(event.id), staffInput, staff),
       ]);
-      const rejected = results.find((result) => result.status !== 201);
+      assert.equal(results.filter(({ status }) => status === 201).length, 1);
+      const rejected = results.find((result) => result.status === 409);
       assert.ok(rejected);
       error(rejected, 409, code);
       assert.equal(await db.eventBooking.count({ where: { specialEventId: event.id } }), 1);

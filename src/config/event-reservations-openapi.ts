@@ -63,6 +63,7 @@ const staffBooking = booking.extend({
   notes: z.string().nullable(),
 });
 const delivery = z.strictObject({ deliveryStatus: z.enum(DELIVERY_STATES) });
+const guestAccess = z.strictObject({ accessToken: z.string(), expiresAt: instant });
 const errorEnvelope = z.strictObject({
   error: z.strictObject({ code: z.string(), message: z.string() }),
 });
@@ -205,7 +206,7 @@ export const eventReservationPaths = {
     post: operation(
       "createOnlineEventBooking",
       "Verify email and reserve event places",
-      delivery.extend({ booking }),
+      delivery.extend({ booking, ...guestAccess.shape }),
       {
         scoped: true,
         status: 201,
@@ -215,7 +216,7 @@ export const eventReservationPaths = {
         conflict: createConflict,
         returnsTerms: true,
         description:
-          "Use the current termsToken and the same normalized intent submitted when requesting the code. A committed booking remains valid if delivery fails.",
+          "Use the current termsToken and the same normalized intent submitted when requesting the code. After commit, the response includes a 15-minute Bearer credential for the verified email. A committed booking remains valid if delivery fails.",
       },
     ),
   },
@@ -246,10 +247,7 @@ export const eventReservationPaths = {
     post: operation(
       "confirmEventBookingAccess",
       "Verify an email for guest booking management",
-      z.strictObject({
-        accessToken: z.string(),
-        expiresAt: instant,
-      }),
+      guestAccess,
       {
         input: managementConfirmation,
         example: { email, ...challengeExample },

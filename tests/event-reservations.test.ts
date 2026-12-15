@@ -32,6 +32,10 @@ test("event booking references and phone normalization follow the agreed formats
   assert.equal(normalizePhone("(+84) 90.123-4567"), "84901234567");
   assert.equal(normalizePhone("0901234567"), "84901234567");
   assert.equal(normalizePhone("0084 901-234-567"), "84901234567");
+  assert.equal(normalizePhone("+84 (0) 90 123 4567"), "84901234567");
+  assert.equal(normalizePhone("0084 (0) 90 123 4567"), "84901234567");
+  assert.equal(normalizePhone("840901234567"), "84901234567");
+  assert.equal(normalizePhone("+44 (0) 123456789"), null);
   assert.equal(normalizePhone(null), null);
   assert.equal(guestLookup.safeParse({ page: 2147483647, pageSize: 50 }).success, false);
 });
@@ -72,6 +76,10 @@ test("event booking routes enforce origin, guest access, strict input, staff ses
   const docs = await (await fetch(base + "/api-docs.json")).json();
   const staffOperation = openApiStaffOnlyOperations(docs, "/api/v1/programs/{programId}/bookings", ["post"]).post;
   const guestOperation = docs.paths[publicRoot + "/cancel"].post;
+  const onlineReceipt = docs.paths["/api/v1/public/programs/{programId}/bookings"].post
+    .responses["201"].content["application/json"].schema;
+  assert.ok(onlineReceipt.required.includes("accessToken"));
+  assert.ok(onlineReceipt.required.includes("expiresAt"));
   assert.deepEqual(guestOperation.security, [{ eventBookingBearer: [] }]);
   assert.ok(staffOperation.responses["201"].content["application/json"].schema);
   assert.ok(staffOperation.responses["409"].content["application/json"].schema);

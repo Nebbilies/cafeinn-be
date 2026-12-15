@@ -118,14 +118,17 @@ export async function consumeBookingCode(
 
 const accessClaims = z.strictObject({ email: bookingEmail, expiresAt: z.int().positive() });
 
+export function issueBookingAccess(email: string) {
+  const expiresAt = Date.now() + MANAGEMENT_DURATION_MS;
+  const payload = Buffer.from(JSON.stringify({ email, expiresAt }), "utf8").toString("base64url");
+  const signature = signed(key(), "event-booking-management", payload);
+  return { accessToken: `${payload}.${signature}`, expiresAt: new Date(expiresAt).toISOString() };
+}
+
 export async function verifyManagementCode(input: ManagementConfirmation) {
   const verifiedAt = await bookingTransaction((tx) => consumeBookingCode(tx, managementProof(input.email), input));
   if (!verifiedAt) throw invalidBookingCode();
-
-  const expiresAt = verifiedAt.getTime() + MANAGEMENT_DURATION_MS;
-  const payload = Buffer.from(JSON.stringify({ email: input.email, expiresAt }), "utf8").toString("base64url");
-  const signature = signed(key(), "event-booking-management", payload);
-  return { accessToken: `${payload}.${signature}`, expiresAt: new Date(expiresAt).toISOString() };
+  return issueBookingAccess(input.email);
 }
 
 export function verifiedBookingEmail(header: string | undefined) {

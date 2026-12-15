@@ -1,6 +1,7 @@
 import { pageOffset } from "../../common/pagination.ts";
 import type { Transaction } from "../../database/transaction.ts";
 import { Prisma } from "../../generated/prisma/client.ts";
+import { storedPhoneFormats } from "./utils/booking-identity.ts";
 import {
   ACTIVE_HOLD_STATES, RECONCILIATION_BOOKING_LIMIT, RECONCILIATION_EVENT_LIMIT,
 } from "./constants/event-reservations.constants.ts";
@@ -49,10 +50,7 @@ function searchCondition(search: Search) {
     return Prisma.sql`
       CAST(LOWER(REGEXP_REPLACE(email, '^[[:space:]]+|[[:space:]]+$', '')) AS BINARY) = CAST(${search.value} AS BINARY)
     `;
-  const phone = search.value;
-  const formats = [phone, `+${phone}`, `00${phone}`];
-  if (phone.startsWith("84")) formats.push(`0${phone.slice(2)}`);
-  return Prisma.sql`REGEXP_REPLACE(phone, '[[:space:]().-]', '') IN (${Prisma.join(formats)})`;
+  return Prisma.sql`REGEXP_REPLACE(phone, '[[:space:]().-]', '') IN (${Prisma.join(storedPhoneFormats(search.value))})`;
 }
 
 export async function findBookingPage(

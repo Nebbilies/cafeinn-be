@@ -6,7 +6,7 @@ import { transaction, type Transaction } from "../../database/transaction.ts";
 import { authorize } from "../auth/auth.service.ts";
 import { sendMail } from "../notifications/mail.service.ts";
 import { findEventSeatUsage, lockProgramContext, requireProgramExists } from "../programs/programs.public.ts";
-import { consumeBookingCode, creationProof, invalidBookingCode } from "./event-booking-verification.service.ts";
+import { consumeBookingCode, creationProof, invalidBookingCode, issueBookingAccess } from "./event-booking-verification.service.ts";
 import { bookingId, normalizeEmail, normalizePhone } from "./utils/booking-identity.ts";
 import { sendConfirmation } from "./utils/booking-confirmation.ts";
 import {
@@ -73,7 +73,8 @@ export async function createOnlineBooking(programId: number, input: OnlineCreati
     return { row: await book(tx, program, input, now), now };
   });
   if (!result) throw invalidBookingCode();
-  return { booking: bookingView(result.row, result.now), deliveryStatus: await sendConfirmation(result.row, mailer) };
+  const deliveryStatus = await sendConfirmation(result.row, mailer);
+  return { booking: bookingView(result.row, result.now), deliveryStatus, ...issueBookingAccess(input.email) };
 }
 
 export async function createStaffBooking(token: string, programId: number, input: StaffCreation, mailer = sendMail) {
@@ -98,10 +99,19 @@ export function lookupStaffBookings(token: string, programId: number, input: Sta
   return transaction(async (tx) => {
     await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
     await requireProgramExists(tx, programId);
-    const search = input.search;
-    const condition = search.by === "CODE" ? { by: search.by, value: bookingId(search.value) } : {
-      by: search.by, value: search.by === "PHONE" ? normalizePhone(search.value) ?? "" : search.value,
-    };
+    const { by, value } = input.search;
+    let condition: Parameters<typeof findBookingPage>[1];
+    switch (by) {
+      case "CODE":
+        condition = { by, value: bookingId(value) };
+        break;
+      case "PHONE":
+        condition = { by, value: normalizePhone(value) ?? "" };
+        break;
+      case "EMAIL":
+        condition = { by, value };
+        break;
+    }
     const { rows, total } = await findBookingPage(tx, condition, input, programId);
     const now = new Date();
     return pageResult(rows.map((row) => staffBookingView(row, now)), input, total);
