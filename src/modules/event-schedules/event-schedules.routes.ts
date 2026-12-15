@@ -2,6 +2,8 @@ import { Router, type Request } from "express";
 import { createErrorHandler } from "../../common/middleware/error-handler.ts";
 import { resourceId } from "../../common/schemas/resource-id.schema.ts";
 import { requireToken } from "../auth/auth-cookie.ts";
+import { eventImageBody } from "../images/image-input.ts";
+import { MAX_SCHEDULE_DRAFT_BODY_BYTES } from "./constants/event-schedule-limits.constants.ts";
 import {
   createDraft, reasonInput, releaseInput, retryInput, revisionInput, saveDraft, schedulePageQuery,
 } from "./event-schedules.schema.ts";
@@ -14,6 +16,7 @@ function programIdFrom(req: Request) {
 }
 const versions = "/schedule-versions";
 export const saveScheduleDraftPath = versions + "/:versionId/draft";
+const scheduleImageBody = eventImageBody(MAX_SCHEDULE_DRAFT_BODY_BYTES);
 scheduleRoutes.get(versions, async (req, res) => {
   res.json(await schedules.list(requireToken(req), programIdFrom(req), schedulePageQuery.parse(req.query)));
 });
@@ -23,8 +26,10 @@ scheduleRoutes.post(versions, async (req, res) => {
 scheduleRoutes.get(versions + "/:versionId", async (req, res) => {
   res.json(await schedules.detail(requireToken(req), programIdFrom(req), resourceId.parse(req.params.versionId)));
 });
-scheduleRoutes.put(saveScheduleDraftPath, async (req, res) => {
-  res.json(await schedules.save(requireToken(req), programIdFrom(req), resourceId.parse(req.params.versionId), saveDraft.parse(req.body)));
+scheduleRoutes.put(saveScheduleDraftPath, scheduleImageBody.middleware, async (req, res) => {
+  const token = requireToken(req);
+  const { fields, image } = await scheduleImageBody.parse(req);
+  res.json(await schedules.save(token, programIdFrom(req), resourceId.parse(req.params.versionId), saveDraft.parse(fields), image));
 });
 scheduleRoutes.get(versions + "/:versionId/checklist", async (req, res) => {
   res.json(await schedules.checklist(requireToken(req), programIdFrom(req), resourceId.parse(req.params.versionId)));

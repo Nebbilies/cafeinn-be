@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { imageErrorDescriptions, imageMultipartContent } from "./image-openapi.ts";
 import {
   DEFAULT_HOLD_MINUTES,
   MAX_AREA_ID,
@@ -113,6 +114,7 @@ function operation(
     output?: z.ZodType;
     status?: number;
     id?: boolean;
+    image?: boolean;
   } = {},
 ) {
   const responses: Record<number, unknown> = {
@@ -130,6 +132,7 @@ function operation(
     422: "AREA_UNAVAILABLE: not an active, non-deleted acoustic area.",
     500: "Sanitized INTERNAL_ERROR; no internal connection or query details.",
   };
+  if (options.image) Object.assign(errors, imageErrorDescriptions);
   for (const [status, description] of Object.entries(errors))
     responses[Number(status)] = {
       description,
@@ -157,13 +160,13 @@ function operation(
       ? {
           requestBody: {
             required: true,
-            content: content(options.input, "input"),
+            content: { ...content(options.input, "input"), ...(options.image && imageMultipartContent) },
           },
         }
       : {}),
   };
 }
-const intervalRules = `Requires ${EVENTS_MANAGE_PERMISSION}. DRAFT and PUBLISHED reserve their acoustic area; CANCELLED releases it. Intervals are half-open, adjacency is valid, and both types stay within one Asia/Ho_Chi_Minh date. ISO instants require an offset and at most three fractional-second digits; whole seconds are accepted. Public content is required; coverImageUrl is optional and never fetched/uploaded by this API.`;
+const intervalRules = `Requires ${EVENTS_MANAGE_PERMISSION}. DRAFT and PUBLISHED reserve their acoustic area; CANCELLED releases it. Intervals are half-open, adjacency is valid, and both types stay within one Asia/Ho_Chi_Minh date. ISO instants require an offset and at most three fractional-second digits; whole seconds are accepted. Public content is required and coverImageUrl is optional.`;
 
 export const programPaths = {
   "/api/v1/programs": {
@@ -188,7 +191,7 @@ export const programPaths = {
       "Create a special draft",
       intervalRules +
         ` Capacity is independent of seats; surcharge 0 is free. Registration/self-cancellation deadlines independently do not exceed start; hold defaults to ${DEFAULT_HOLD_MINUTES} minutes and is capped by end.`,
-      { input: createProgram, output: program, status: 201 },
+      { input: createProgram, output: program, status: 201, image: true },
     ),
   },
   "/api/v1/programs/{id}": {
@@ -201,7 +204,7 @@ export const programPaths = {
       "Edit an unused draft",
       intervalRules +
         " Revision is required. At least one editable field is required. specialEvent, when supplied, replaces the complete configuration. Effective description must be nonempty. Any invitation/history, schedule, booking or attendance requires a coordinated flow; published/cancelled programs cannot be edited here.",
-      { id: true, input: patchProgram, output: program },
+      { id: true, input: patchProgram, output: program, image: true },
     ),
     delete: operation(
       "Delete an unused draft",
@@ -221,7 +224,7 @@ export const programPaths = {
     post: operation(
       "Create selected recurring drafts",
       `Requires input and 1-${MAX_SELECTED_DATES} distinct selectedDates belonging to that recurrence rule. Out-of-rule dates return INVALID_INPUT. Recomputes eligibility under area lock and creates the selected set atomically; any selected conflict causes PREVIEW_STALE with no domain writes. No proof of a prior preview is required. Empty selection is rejected without writes. No booking/check-in/surcharge configuration. No durable request replay: resubmitting while the created drafts still reserve those intervals returns PREVIEW_STALE. After their deletion/cancellation/time change, a new submission can create a new batch.`,
-      { input: createBatch, output: batchCreated, status: 201 },
+      { input: createBatch, output: batchCreated, status: 201, image: true },
     ),
   },
   "/api/v1/recurring-batches/{id}": {

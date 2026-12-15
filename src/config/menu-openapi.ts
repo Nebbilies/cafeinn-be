@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { imageErrorDescriptions } from './image-openapi.ts';
+import { imageTypes } from '../modules/images/image-input.ts';
 import { paginatedResponse, paginationParameters } from '../common/pagination.ts';
 import { createCategory, createItem, maxMenuId, maxMenuPrice, menuStatuses, patchCategory, patchItem, patchItemStatus } from '../modules/menu/menu.schema.ts';
 
@@ -7,7 +9,9 @@ const status = z.enum(menuStatuses);
 const option = z.object({ id, name: z.string() });
 const record = option.extend({ code: z.string(), description: z.string().nullable(), createdAt: z.iso.datetime(), updatedAt: z.iso.datetime() });
 const category = record.extend({ itemCount: z.int().min(0) });
-const item = record.extend({ categoryId: id, category: option, unitPrice: z.int().min(0).max(maxMenuPrice), status, hasOrderHistory: z.boolean() });
+const item = record.extend({ categoryId: id, category: option, unitPrice: z.int().min(0).max(maxMenuPrice), status, hasOrderHistory: z.boolean(), imageUrl: z.string().nullable() });
+const publicItem = item.pick({ id: true, code: true, name: true, category: true, unitPrice: true, imageUrl: true })
+  .extend({ status: z.enum(['AVAILABLE', 'OUT_OF_STOCK']) });
 const history = z.object({
   id: z.string(), createdAt: z.iso.datetime(), employeeId: id.nullable(), employeeName: z.string().nullable(), before: status, after: status,
 });
@@ -26,6 +30,8 @@ function operation(summary: string, options: {
   output?: z.ZodType;
   status?: number;
   conflict?: string;
+  public?: boolean;
+  image?: boolean;
 }) {
   const parameters = Object.entries(options.query ?? {}).map(([name, schema]) => ({
     name, in: 'query', required: false, schema: z.toJSONSchema(schema, { target: 'openapi-3.0', io: 'input' }),
@@ -33,17 +39,24 @@ function operation(summary: string, options: {
   if (options.pathId) parameters.unshift({ name: 'id', in: 'path', required: true, schema: z.toJSONSchema(id, { target: 'openapi-3.0' }) });
   return {
     tags: ['Menu'], summary,
-    description: `Requires ${options.permission ?? 'menu.manage'}.`,
-    security: [{ staffCookie: [] }],
+    description: options.public ? 'Available without a staff session.' : `Requires ${options.permission ?? 'menu.manage'}.`,
+    security: options.public ? [] : [{ staffCookie: [] }],
     ...(parameters.length > 0 && { parameters }),
     ...(options.input && { requestBody: { required: true, content: content(options.input, 'input') } }),
+    ...(options.image && { requestBody: {
+      required: true,
+      content: Object.fromEntries(imageTypes.map((type) => [type, { schema: { type: 'string', format: 'binary', description: 'At most 5 MiB.' } }])),
+    } }),
     responses: {
       [options.status ?? 200]: { description: summary, ...(options.output && { content: content(options.output) }) },
       ...(parameters.length > 0 || options.input ? { '400': { description: 'Invalid input.', content: content(error) } } : {}),
-      '401': { description: 'Staff session required.', content: content(error) },
-      '403': { description: 'Permission, transition, or origin rejected.', content: content(error) },
+      ...(!options.public && {
+        '401': { description: 'Staff session required.', content: content(error) },
+        '403': { description: 'Permission, transition, or origin rejected.', content: content(error) },
+      }),
       ...(options.pathId || options.input === createItem ? { '404': { description: 'Menu item or category is unavailable.', content: content(error) } } : {}),
       ...(options.conflict && { '409': { description: options.conflict, content: content(error) } }),
+      ...(options.image && Object.fromEntries(Object.entries(imageErrorDescriptions).map(([code, description]) => [code, { description, content: content(error) }]))),
     },
   };
 }
@@ -52,6 +65,17 @@ const both = 'menu.manage or menu.status';
 const pathId = true;
 
 export const menuPaths = {
+  '/api/v1/public/menu/items': {
+    get: operation('Browse the public menu', { public: true, query: { ...paginationParameters, search: list.search, categoryId: id },
+      output: paginatedResponse(publicItem).extend({ catalogUpdatedAt: z.iso.datetime().nullable() }) }),
+  },
+  '/api/v1/public/menu/categories': {
+    get: operation('List public menu category options', { public: true, output: z.array(option) }),
+  },
+  '/api/v1/menu/items/{id}/image': {
+    put: operation('Replace a dish image', { pathId, output: item, image: true, conflict: 'The image has changed since upload started.' }),
+    delete: operation('Clear a dish image', { pathId, output: item }),
+  },
   '/api/v1/menu/categories': {
     get: operation('List categories', { query: { ...list, hasItems: z.enum(['true', 'false']) }, output: paginatedResponse(category) }),
     post: operation('Create category', { input: createCategory, output: category, status: 201, conflict: 'The category name is reserved.' }),

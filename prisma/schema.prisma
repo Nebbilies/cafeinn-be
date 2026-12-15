@@ -421,6 +421,19 @@ model MenuCategory {
 }
 
 /// Source ERD: MON
+model ImageAsset {
+  id        Int       @id @default(autoincrement()) @db.Int
+  publicId  String    @unique @map("public_id") @db.VarChar(255)
+  url       String    @db.VarChar(2048)
+  retiredAt DateTime? @map("retired_at") @db.Timestamp(3)
+
+  menuItems        MenuItem[]
+  programs         Program[]
+  scheduleVersions ScheduleVersion[]
+
+  @@map("image_assets")
+}
+
 model MenuItem {
   id         Int            @id @default(autoincrement()) @db.Int
   categoryId Int            @map("category_id") @db.Int
@@ -431,11 +444,14 @@ model MenuItem {
   createdAt  DateTime       @default(now()) @map("created_at") @db.Timestamp(3)
   updatedAt  DateTime       @default(now()) @updatedAt @map("updated_at") @db.Timestamp(3)
   deletedAt  DateTime?      @map("deleted_at") @db.Timestamp(3)
+  imageId    Int?           @map("image_id") @db.Int
 
   orderItems OrderItem[]  @relation("OrderItem_menuItemId")
   category   MenuCategory @relation("MenuItem_categoryId", fields: [categoryId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  image      ImageAsset? @relation(fields: [imageId], references: [id], onDelete: Restrict, onUpdate: Restrict)
 
   @@index([categoryId])
+  @@index([imageId])
   @@map("menu_items")
 }
 
@@ -544,6 +560,7 @@ model Program {
   name                       String        @db.VarChar(150)
   description                String?       @db.Text
   coverImageUrl              String?       @map("cover_image_url") @db.VarChar(2048)
+  coverImageId               Int?          @map("cover_image_id") @db.Int
   revision                   Int           @default(1) @db.UnsignedInt
   kind                       ProgramKind
   startsAt                   DateTime      @map("starts_at") @db.Timestamp(3)
@@ -562,9 +579,11 @@ model Program {
   scheduleVersions         ScheduleVersion[]  @relation("ScheduleVersion_programId")
   specialEvent             SpecialEvent?      @relation("SpecialEvent_programId")
   scheduleNotifications    EventScheduleNotification[]
+  coverImage               ImageAsset?        @relation(fields: [coverImageId], references: [id], onDelete: Restrict, onUpdate: Restrict)
 
   @@index([areaId])
   @@index([recurringBatchId])
+  @@index([coverImageId])
   @@map("programs")
 }
 
@@ -610,6 +629,7 @@ model ScheduleVersion {
   version   Int                   @db.UnsignedSmallInt
   reason    String?               @db.VarChar(255)
   snapshot  Json?                 @db.Json
+  coverImageId Int?                @map("cover_image_id") @db.Int
   status    ScheduleVersionStatus
   createdAt DateTime              @default(now()) @map("created_at") @db.Timestamp(3)
   updatedAt DateTime              @default(now()) @updatedAt @map("updated_at") @db.Timestamp(3)
@@ -617,8 +637,10 @@ model ScheduleVersion {
   publishedForProgram Program?       @relation("Program_publishedScheduleVersionId")
   scheduleSlots       ScheduleSlot[] @relation("ScheduleSlot_scheduleVersionId")
   program             Program        @relation("ScheduleVersion_programId", fields: [programId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  coverImage          ImageAsset?    @relation(fields: [coverImageId], references: [id], onDelete: Restrict, onUpdate: Restrict)
 
   @@unique([programId, version])
+  @@index([coverImageId])
   @@map("schedule_versions")
 }
 

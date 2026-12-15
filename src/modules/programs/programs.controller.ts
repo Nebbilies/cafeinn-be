@@ -1,5 +1,6 @@
 import type { Request, Response } from "express";
 import { requireToken } from "../auth/auth-cookie.ts";
+import { eventImageBody } from "../images/image-input.ts";
 import {
   createBatch,
   batchInput,
@@ -12,6 +13,8 @@ import {
 import * as programs from "./programs.service.ts";
 import * as batches from "./recurring-batches.service.ts";
 
+export const programImageBody = eventImageBody();
+
 export async function list(req: Request, res: Response) {
   res.json(
     await programs.list(requireToken(req), listPrograms.parse(req.query)),
@@ -23,18 +26,25 @@ export async function detail(req: Request, res: Response) {
   );
 }
 export async function create(req: Request, res: Response) {
+  const token = requireToken(req);
+  const { fields, image } = await programImageBody.parse(req);
   res
     .status(201)
     .json(
-      await programs.create(requireToken(req), createProgram.parse(req.body)),
+      await programs.create(token, createProgram.parse(fields), image),
     );
 }
 export async function update(req: Request, res: Response) {
+  const token = requireToken(req);
+  const { fields, image } = await programImageBody.parse(req);
+  // A file-only edit still supplies a cover change to the existing patch schema.
+  const patch = image && fields && typeof fields === 'object' && !Array.isArray(fields)
+    ? { coverImageUrl: null, ...fields } : fields;
   res.json(
     await programs.update(
-      requireToken(req),
+      token,
       programId.parse(req.params.id),
-      patchProgram.parse(req.body),
+      patchProgram.parse(patch), image,
     ),
   );
 }
@@ -52,9 +62,11 @@ export async function previewBatch(req: Request, res: Response) {
   );
 }
 export async function createRecurringBatch(req: Request, res: Response) {
+  const token = requireToken(req);
+  const { fields, image } = await programImageBody.parse(req);
   const output = await batches.create(
-    requireToken(req),
-    createBatch.parse(req.body),
+    token,
+    createBatch.parse(fields), image,
   );
   res.status(201).json(output);
 }

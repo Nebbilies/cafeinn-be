@@ -1,6 +1,9 @@
 import { audit } from "../../common/audit/audit.ts";
 import { transaction } from "../../database/transaction.ts";
 import { authorize } from "../auth/auth.service.ts";
+import { resolveCover, retireImage } from "../images/images.public.ts";
+import type { ImageInput } from "../images/image-input.ts";
+import { saveWithProgramCover } from "./program-cover.ts";
 import {
   EVENTS_MANAGE_PERMISSION,
   PROGRAM_STATUSES,
@@ -29,7 +32,6 @@ export function programData(input: ProgramInput) {
     areaId: input.areaId,
     name: input.name,
     description: input.description,
-    coverImageUrl: input.coverImageUrl ?? null,
     startsAt: new Date(input.startsAt),
     endsAt: new Date(input.endsAt),
   };
@@ -57,8 +59,8 @@ export function detail(token: string, id: number) {
   });
 }
 
-export function create(token: string, input: ProgramInput) {
-  return transaction(async (tx) => {
+export function create(token: string, input: ProgramInput, image?: ImageInput) {
+  return saveWithProgramCover(token, image, input.coverImageUrl, (upload) => transaction(async (tx) => {
     const actor = await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
     await lockAreas(tx, [input.areaId]);
     const data = programData(input);
@@ -66,6 +68,7 @@ export function create(token: string, input: ProgramInput) {
     const row = await tx.program.create({
       data: {
         ...data,
+        ...await resolveCover(tx, input.coverImageUrl, upload),
         kind: input.kind,
         status: PROGRAM_STATUSES.DRAFT,
         ...(input.specialEvent
@@ -83,11 +86,11 @@ export function create(token: string, input: ProgramInput) {
       details: { after: result },
     });
     return result;
-  });
+  }));
 }
 
-export function update(token: string, id: number, patch: PatchProgram) {
-  return transaction(async (tx) => {
+export async function update(token: string, id: number, patch: PatchProgram, image?: ImageInput) {
+  const { result, retired } = await saveWithProgramCover(token, image, patch.coverImageUrl, (upload) => transaction(async (tx) => {
     const actor = await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
     const before = await lockProgramContext(tx, id, patch.areaId);
     await requireEditable(tx, before, patch.revision);
@@ -117,6 +120,9 @@ export function update(token: string, id: number, patch: PatchProgram) {
     });
     const data = programData(input);
     await assertProgramAvailability(tx, data, id);
+    const cover = upload || patch.coverImageUrl !== undefined
+      ? await resolveCover(tx, input.coverImageUrl, upload)
+      : { coverImageId: before.coverImageId, coverImageUrl: before.coverImageUrl };
     if (input.specialEvent)
       await tx.specialEvent.update({
         where: { programId: id },
@@ -124,7 +130,7 @@ export function update(token: string, id: number, patch: PatchProgram) {
       });
     const after = await tx.program.update({
       where: { id },
-      data: { ...data, revision: { increment: 1 } },
+      data: { ...data, ...cover, revision: { increment: 1 } },
       include: programInclude,
     });
     const result = programDto(after);
@@ -135,8 +141,10 @@ export function update(token: string, id: number, patch: PatchProgram) {
       entityKey: { id },
       details: { before: dto, after: result },
     });
-    return result;
-  });
+    return { result, retired: before.coverImageId === cover.coverImageId ? null : before.coverImageId };
+  }));
+  await retireImage(retired);
+  return result;
 }
 
 export function remove(token: string, id: number, revision: number) {
@@ -154,5 +162,6 @@ export function remove(token: string, id: number, revision: number) {
       entityKey: { id },
       details: { before: programDto(row) },
     });
-  });
+    return row.coverImageId;
+  }).then(retireImage);
 }

@@ -31,6 +31,10 @@ export const listItemsQuery = listQuery.safeExtend({
   status: patchItemStatus.shape.status.optional(),
 }).strict();
 export const listStatusHistoryQuery = paginationQuery.strict();
+export const publicMenuQuery = paginationQuery.safeExtend({
+  search: z.string().trim().max(100).optional(),
+  categoryId: menuId.optional(),
+}).strict();
 
 export const statusAuditDetails = z.object({
   before: patchItemStatus,

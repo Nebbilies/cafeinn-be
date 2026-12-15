@@ -7,6 +7,9 @@ import type { TimeWindow } from "../../common/utils/time-interval.ts";
 import { transaction, type Transaction } from "../../database/transaction.ts";
 import { lockArtist } from "../artists/artists.public.ts";
 import { authorize } from "../auth/auth.service.ts";
+import type { ImageInput } from "../images/image-input.ts";
+import { resolveCover, retireImage } from "../images/images.public.ts";
+import { saveWithProgramCover } from "../programs/program-cover.ts";
 import {
   activeProgramProposals, hasConfirmedConflict, invalidateOpenProposals,
   proposalsForSchedule, releaseCommitment,
@@ -216,8 +219,10 @@ export function create(token: string, programId: number, input: z.output<typeof 
     const base = input.baseVersionId ? await requireVersion(tx, programId, input.baseVersionId) : null;
     if (base && base.status !== "FINALIZED" && base.status !== "PUBLISHED")
       throw new ApiError(409, "SCHEDULE_BASE_INVALID", "Use a finalized or currently published base version.");
-    const snapshot = readSnapshot(base?.snapshot) ?? currentSnapshot(program);
-    const draft = await repo.insertDraft(tx, programId, (latest?.version ?? 0) + 1, snapshot, input.reason);
+    const baseSnapshot = readSnapshot(base?.snapshot);
+    const snapshot = baseSnapshot ?? currentSnapshot(program);
+    const coverImageId = baseSnapshot ? base?.coverImageId ?? null : program.coverImageId;
+    const draft = await repo.insertDraft(tx, programId, (latest?.version ?? 0) + 1, snapshot, coverImageId, input.reason);
     if (base) {
       const target = await requireVersion(tx, programId, draft.id);
       const states = new Map(base.scheduleSlots.flatMap((slot) => slot.artistAssignments.flatMap(({ invitation }) =>
@@ -273,8 +278,9 @@ async function invalidateProposalsAfterDraftMove(tx: Transaction, program: Progr
   await invalidateOpenProposals(tx, program.id, { windows, now: new Date() });
 }
 
-export function save(token: string, programId: number, versionId: number, input: z.output<typeof saveDraft>) {
-  return transaction(async (tx) => {
+export async function save(token: string, programId: number, versionId: number, input: z.output<typeof saveDraft>, image?: ImageInput) {
+  const { detail, retired } = await saveWithProgramCover(token, image, input.snapshot.program.coverImageUrl,
+    (upload) => transaction(async (tx) => {
     const actor = await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
     const program = await lockProgramContext(tx, programId, input.snapshot.program.areaId);
     requireRevision(program, input.programRevision);
@@ -286,15 +292,24 @@ export function save(token: string, programId: number, versionId: number, input:
     assertChecks([await programChecks(tx, program, input.snapshot), ...result.items], true);
     validateNewAssignments(version, input.slots, result.proposals);
     await repo.replaceSlots(tx, version, input.slots, result.states);
-    await repo.saveVersionSnapshot(tx, versionId, input.snapshot);
+    const prior = readSnapshot(version.snapshot)?.program.coverImageUrl;
+    const nextUrl = input.snapshot.program.coverImageUrl === undefined ? prior : input.snapshot.program.coverImageUrl;
+    const cover = !upload && nextUrl === prior
+      ? { coverImageId: version.coverImageId, coverImageUrl: nextUrl ?? null }
+      : await resolveCover(tx, nextUrl, upload);
+    const snapshot = { ...input.snapshot, program: { ...input.snapshot.program, coverImageUrl: cover.coverImageUrl } };
+    await repo.saveVersionSnapshot(tx, versionId, snapshot, cover.coverImageId);
     await invalidateProposalsAfterDraftMove(tx, program, readSnapshot(version.snapshot), input.snapshot);
     const next = await repo.bumpProgram(tx, programId);
     await audit(tx, {
       employeeId: actor.id, action: "RECORD_UPDATED", entityType: "ScheduleVersion", entityKey: { id: versionId },
-      details: { programId, programRevision: next.revision },
+      details: { programId, programRevision: next.revision, coverImageId: cover.coverImageId },
     });
-    return detailDto(tx, await requireVersion(tx, programId, versionId), next.revision);
-  });
+    const detail = await detailDto(tx, await requireVersion(tx, programId, versionId), next.revision);
+    return { detail, retired: cover.coverImageId === version.coverImageId ? null : version.coverImageId };
+  }));
+  await retireImage(retired);
+  return detail;
 }
 
 export function checklist(token: string, programId: number, versionId: number) {
@@ -350,7 +365,7 @@ export async function transition(
     ]);
     const inspected = await inspect(tx, programId, snapshot, slots);
     assertChecks([await programChecks(tx, program, snapshot), ...inspected.items], false);
-    const bookings = publish ? await applyPublication(tx, program, versionId, snapshot, actor.id) : null;
+    const bookings = publish ? await applyPublication(tx, program, versionId, snapshot, version.coverImageId, actor.id) : null;
     for (const proposal of retired) {
       await releaseCommitment(tx, {
         programId, invitationId: proposal.id, artistId: proposal.artistId, employeeId: actor.id,
@@ -393,12 +408,14 @@ export async function transition(
       subject: "CafeInn schedule changed",
       body: snapshot.program.name + " has a replacement schedule. The previous commitment has been released.",
     }, retired.map(({ artist }) => artist.email)));
-    return { version: await detailDto(tx, await requireVersion(tx, programId, versionId), next.revision), notices };
+    const versionDetail = await detailDto(tx, await requireVersion(tx, programId, versionId), next.revision);
+    return { version: versionDetail, notices, retiredImage: publish && program.coverImageId !== version.coverImageId ? program.coverImageId : null };
   });
+  await retireImage(result.retiredImage);
   return { version: result.version, delivery: { queued: result.notices.length } };
 }
 
-async function applyPublication(tx: Transaction, program: Program, versionId: number, snapshot: Snapshot, employeeId: number) {
+async function applyPublication(tx: Transaction, program: Program, versionId: number, snapshot: Snapshot, coverImageId: number | null, employeeId: number) {
   const candidate = snapshot.program;
   const previous = currentSnapshot(program).program;
   const publishedWindow = scheduleWindow(candidate);
@@ -428,7 +445,7 @@ async function applyPublication(tx: Transaction, program: Program, versionId: nu
   }
   await repo.supersedePriorVersions(tx, program.id, versionId);
   await repo.applySpecialTerms(tx, program.id, candidate.specialEvent);
-  await repo.applyProgramPublication(tx, program.id, versionId, candidate);
+  await repo.applyProgramPublication(tx, program.id, versionId, candidate, coverImageId);
   return { cancelled, updated };
 }
 
