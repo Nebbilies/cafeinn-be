@@ -1,5 +1,6 @@
 import { createHmac, randomInt, timingSafeEqual } from "node:crypto";
 import { ApiError } from "../../common/api-error.ts";
+import { createLogger } from "../../common/logger.ts";
 import { resourceIdValue } from "../../common/schemas/resource-id.schema.ts";
 import { readEnvironment } from "../../config/env.ts";
 import type { Transaction } from "../../database/transaction.ts";
@@ -12,9 +13,12 @@ import { bookingEmail } from "./event-reservations.schema.ts";
 import { bookingTransaction } from "./event-reservations.transaction.ts";
 import { createChallenge, expireChallenge, failChallenge, lockChallenge, lockLatestChallenge } from "./event-booking-verification.repository.ts";
 import { sendMail } from "../notifications/mail.service.ts";
+import { safeMailError } from "../notifications/utils/mail-outcome.ts";
 import { z } from "zod";
 
 export type BookingMailer = typeof sendMail;
+type VerificationLogger = Pick<ReturnType<typeof createLogger>, "warn">;
+let verificationLogger: VerificationLogger | undefined;
 
 type BookingProof = {
   email: string;
@@ -59,7 +63,11 @@ export function invalidBookingCode() {
   return new ApiError(400, "INVALID_BOOKING_CODE");
 }
 
-export async function requestBookingCode(input: VerificationRequest, mailer: BookingMailer = sendMail) {
+export async function requestBookingCode(
+  input: VerificationRequest,
+  mailer: BookingMailer = sendMail,
+  logger?: VerificationLogger,
+) {
   const secret = key();
   const proof = input.action === "CREATE" ? creationProof(input.programId, input.booking) : managementProof(input.email);
   const code = String(randomInt(10 ** OTP_DIGITS)).padStart(OTP_DIGITS, "0");
@@ -70,7 +78,7 @@ export async function requestBookingCode(input: VerificationRequest, mailer: Boo
       throw new ApiError(429, "RATE_LIMITED");
     const expiresAt = new Date(now.getTime() + OTP_DURATION_MS);
     const { id } = await createChallenge(tx, proof.email, codeHash(secret, proof, code), now, expiresAt);
-    return { challenge: challengeReference(secret, id), expiresAt: expiresAt.toISOString() };
+    return { id, expiresAt };
   }, "RepeatableRead");
   try {
     await mailer({
@@ -78,10 +86,14 @@ export async function requestBookingCode(input: VerificationRequest, mailer: Boo
       subject: "CafeInn · Mã xác thực đặt chỗ sự kiện",
       text: `Mã xác thực CafeInn: ${code}. Mã có hiệu lực trong ${OTP_DURATION_MINUTES} phút.`,
     });
-  } catch {
-    return issued;
+  } catch (error) {
+    const log = logger ?? (verificationLogger ??= createLogger(readEnvironment().LOG_LEVEL));
+    log.warn(
+      { challengeId: issued.id, error: safeMailError(error) },
+      "Unable to send event booking verification email.",
+    );
   }
-  return issued;
+  return { challenge: challengeReference(secret, issued.id), expiresAt: issued.expiresAt.toISOString() };
 }
 
 export async function consumeBookingCode(

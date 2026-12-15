@@ -8,6 +8,7 @@ import { disconnectDatabase, getPrisma } from "../src/database/prisma.ts";
 import { transaction, type Transaction } from "../src/database/transaction.ts";
 import { hashPassword } from "../src/modules/auth/auth-password.ts";
 import { reconcileEventBookings } from "../src/modules/event-reservations/event-reservation-expiry.service.ts";
+import { requestBookingCode } from "../src/modules/event-reservations/event-booking-verification.service.ts";
 import { bookingCode } from "../src/modules/event-reservations/utils/booking-identity.ts";
 import { dueEventIds } from "../src/modules/event-reservations/event-reservations.repository.ts";
 import { findEventSeatUsage, lockProgramContext } from "../src/modules/programs/programs.public.ts";
@@ -253,6 +254,26 @@ test("BL-052 reservations use the published program and enforce the shared capac
     assert.doesNotMatch(auditDetails, /guest-online/);
     assert.equal(auditDetails.includes(booking.phone), false, "Audit includes the submitted phone");
     assert.equal(auditDetails.includes(storedPhone), false, "Audit includes the normalized phone");
+  });
+
+  await context.test("OTP delivery failures log a safe challenge ID and keep the issued response", async () => {
+    const email = "undeliverable-otp@example.test";
+    const warnings: { fields: unknown; message: unknown }[] = [];
+    const response = await requestBookingCode({ action: "MANAGE", email }, async ({ to, text }) => {
+      throw Object.assign(new Error(to + " " + text), {
+        code: "EENVELOPE", responseCode: 550, response: to + " " + text,
+      });
+    }, {
+      warn: (fields: unknown, message?: unknown) => { warnings.push({ fields, message }); },
+    });
+    const challenge = await db.verificationCode.findFirstOrThrow({ where: { recipientEmail: email } });
+    assert.equal(response.challenge.split(".")[0], String(challenge.id));
+    assert.equal(response.expiresAt, challenge.expiresAt.toISOString());
+    assert.deepEqual(warnings, [{
+      fields: { challengeId: challenge.id, error: { code: "EENVELOPE", responseCode: 550 } },
+      message: "Unable to send event booking verification email.",
+    }]);
+    error(await requestOtp({ action: "MANAGE", email }), 429, "RATE_LIMITED");
   });
 
   await context.test("OTP expiry, exhausted attempts and committed issuance cooldown", async () => {

@@ -1,3 +1,22 @@
+const smtpErrorCodes: ReadonlySet<string> = new Set([
+  "EABORT", "EAUTH", "ECONNECTION", "ECONNREFUSED", "ECONNRESET", "EDNS",
+  "EENVELOPE", "EMESSAGE", "ESOCKET", "ETIMEDOUT", "ETLS",
+]);
+
+export function safeMailError(error: unknown) {
+  if (typeof error !== "object" || error === null) return { code: "UNKNOWN" };
+  const reportedCode = "code" in error ? error.code : undefined;
+  const responseCode = "responseCode" in error ? error.responseCode : undefined;
+  const code = typeof reportedCode === "string" && smtpErrorCodes.has(reportedCode)
+    ? reportedCode
+    : "UNKNOWN";
+  return {
+    code,
+    ...(typeof responseCode === "number" && Number.isInteger(responseCode) &&
+      responseCode >= 400 && responseCode < 600 && { responseCode }),
+  };
+}
+
 export function confirmedMailFailure(error: unknown) {
   if (typeof error !== "object" || error === null) return false;
   if ("code" in error && error.code === "EABORT") return false;
