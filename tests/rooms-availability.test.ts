@@ -30,6 +30,7 @@ const VALID_COOKIE = 'cafeinn_session=' + 'c'.repeat(64);
 
 /** Query parameters both calendars accept, and the fields their 200 envelope and page items share. */
 const AVAILABILITY_PARAMETER_NAMES = [
+  'amenities',
   'date',
   'endTime',
   'guestCount',
@@ -49,6 +50,7 @@ const AVAILABILITY_ENVELOPE_PROPERTIES = [
   'window',
 ];
 const PUBLIC_AVAILABILITY_ITEM_PROPERTIES = [
+  'amenities',
   'capacity',
   'code',
   'estimate',
@@ -155,6 +157,47 @@ test('the availability window is optional, paired, aligned, ordered, inside open
       .success,
     true,
   );
+});
+
+test('the amenities filter is optional, comma-separated, trimmed, non-empty, bounded, and deduplicated', () => {
+  const now = new Date('2027-01-15T12:10:00+07:00');
+  const parse = (amenities?: string) =>
+    roomAvailabilityQuery(now).safeParse({
+      date: '2027-01-15',
+      guestCount: '2',
+      ...(amenities === undefined ? {} : { amenities }),
+    });
+
+  const omitted = parse();
+  assert.equal(omitted.success, true);
+  assert.equal(omitted.data?.amenities, undefined);
+
+  assert.deepEqual(parse('wifi')?.data?.amenities, ['wifi']);
+  // Terms are trimmed and repeated terms match once, ignoring case.
+  assert.deepEqual(parse(' wifi , Projector ,WiFi')?.data?.amenities, [
+    'wifi',
+    'Projector',
+  ]);
+  assert.deepEqual(
+    parse(Array.from({ length: 10 }, (_, index) => `term${index}`).join(','))?.data
+      ?.amenities?.length,
+    10,
+  );
+
+  const invalid = [
+    '',
+    'wifi,',
+    ',wifi',
+    'wifi,,projector',
+    'wifi, ,projector',
+    Array.from({ length: 11 }, (_, index) => `term${index}`).join(','),
+    // A repeated term still counts toward the limit supplied by the caller.
+    `${Array.from({ length: 10 }, (_, index) => `term${index}`).join(',')},term0`,
+    'a'.repeat(51),
+  ];
+  for (const amenities of invalid) {
+    assert.equal(parse(amenities).success, false, amenities);
+  }
 });
 
 test('the estimate bills the longer of the window and the minimum duration, rounded up', () => {
@@ -496,6 +539,8 @@ test('OpenAPI documents the public availability calendar without staff security'
     assert.equal(parameters[name]?.type, 'string');
     assert.equal(parameters[name]?.pattern, ROOM_SLOT_TIME_PATTERN.source);
   }
+  // The comma-separated amenities filter is one optional string parameter.
+  assert.equal(parameters.amenities?.type, 'string');
 
   const { schema, item } = expectAvailabilityEnvelope(operation);
   assert.deepEqual(

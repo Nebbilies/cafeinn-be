@@ -7,6 +7,7 @@ import { calendarDate } from '../common/schemas/calendar-date.schema.ts';
 import {
   MAX_DURATION_MINUTES,
   MAX_HOURLY_RATE,
+  MAX_ROOM_AMENITIES_LENGTH,
   MAX_ROOM_CAPACITY,
   MAX_ROOM_ID,
   MIN_DURATION_MINUTES,
@@ -35,6 +36,7 @@ const roomOutput = z.object({
     .int()
     .min(MIN_DURATION_MINUTES)
     .max(MAX_DURATION_MINUTES),
+  amenities: z.string().max(MAX_ROOM_AMENITIES_LENGTH).nullable(),
   status: z.enum(ROOM_STATUSES),
   createdAt: z.iso.datetime(),
   updatedAt: z.iso.datetime(),
@@ -117,6 +119,7 @@ const publicRoomAvailabilityOutput = z.object({
     .int()
     .min(MIN_DURATION_MINUTES)
     .max(MAX_DURATION_MINUTES),
+  amenities: z.string().max(MAX_ROOM_AMENITIES_LENGTH).nullable(),
   roundingMinutes: z.int().min(MIN_DURATION_MINUTES).max(MAX_DURATION_MINUTES),
   slots: z.array(roomDaySlotOutput).length(ROOM_DAY_SLOT_COUNT),
   estimate: roomEstimateOutput.nullable(),
@@ -173,6 +176,8 @@ const roomAvailabilityQueryDescriptions = {
     'Optional window start (HH:MM) in Asia/Ho_Chi_Minh. Supply both times or neither, align to :00 or :30, and keep 07:00 <= start < end <= 23:00. Today it must not be in the past.',
   endTime:
     'Optional window end (HH:MM) in Asia/Ho_Chi_Minh. Supply both times or neither, align to :00 or :30, and keep 07:00 <= start < end <= 23:00.',
+  amenities:
+    'Optional comma-separated amenity terms. Each term is trimmed and non-empty, at most 10 terms of at most 50 characters are accepted, and repeated terms match once. A room matches only when its amenities contain every term, case-insensitively; a room without amenities never matches.',
   sort: 'Sort by code, capacity, or hourly rate. Equal values are ordered by ascending room ID.',
 };
 
@@ -388,7 +393,7 @@ export const roomPaths = {
     post: {
       tags: ['Rooms'],
       summary: 'Create study room',
-      description: `Creates a study room with a unique code across live and soft-deleted rooms. Requires ${ROOMS_MANAGE_PERMISSION}.`,
+      description: `Creates a study room with a unique code across live and soft-deleted rooms and optional amenities. Requires ${ROOMS_MANAGE_PERMISSION}.`,
       security: [{ staffCookie: [] }],
       requestBody: {
         required: true,
@@ -408,7 +413,7 @@ export const roomPaths = {
       tags: ['Rooms'],
       summary: 'Get study room detail',
       description:
-        'Returns one live study room with its current rate, minimum duration, and status. Accessible to any authenticated staff member.',
+        'Returns one live study room with its current rate, minimum duration, amenities, and status. Accessible to any authenticated staff member.',
       security: [{ staffCookie: [] }],
       parameters: [roomIdParameter],
       responses: {
@@ -422,7 +427,7 @@ export const roomPaths = {
     patch: {
       tags: ['Rooms'],
       summary: 'Update study room',
-      description: `Updates code, name, capacity, hourly rate, or minimum duration. Status changes require the maintenance endpoints. Never rewrites rental snapshots. Requires ${ROOMS_MANAGE_PERMISSION}.`,
+      description: `Updates code, name, capacity, hourly rate, minimum duration, or amenities. An empty or null amenities value clears it. Status changes require the maintenance endpoints. Never rewrites rental snapshots. Requires ${ROOMS_MANAGE_PERMISSION}.`,
       security: [{ staffCookie: [] }],
       parameters: [roomIdParameter],
       requestBody: {

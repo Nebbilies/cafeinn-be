@@ -138,6 +138,7 @@ export type RoomAvailabilityRoomFields = {
   capacity: number;
   hourlyRate: number;
   minimumDurationMinutes: number;
+  amenities: string | null;
   roundingMinutes: number;
   slots: RoomSlot[];
   estimate: RoomEstimate | null;
@@ -232,6 +233,7 @@ async function availabilityPageBase(
   if (requestedWindow !== null) {
     const serviceable = await listServiceableStudyRooms(tx, {
       guestCount: query.guestCount,
+      amenities: query.amenities,
     });
     excludeRoomIds = await listConflictingRoomIds(
       tx,
@@ -243,6 +245,7 @@ async function availabilityPageBase(
 
   const { rows, totalItems } = await listServiceableStudyRoomPage(tx, {
     guestCount: query.guestCount,
+    amenities: query.amenities,
     sort: query.sort,
     page: query.page,
     pageSize: query.pageSize,
@@ -278,6 +281,7 @@ function availabilityRoomFields(
     capacity: row.capacity,
     hourlyRate: row.hourlyRate,
     minimumDurationMinutes: row.minimumDurationMinutes,
+    amenities: row.amenities,
     roundingMinutes,
     slots: buildRoomDaySlots(dayInterval, busyIntervals),
     estimate:

@@ -23,6 +23,7 @@ const studyRoomSelect = {
   capacity: true,
   hourlyRate: true,
   minimumDurationMinutes: true,
+  amenities: true,
   status: true,
   createdAt: true,
   updatedAt: true,
@@ -40,6 +41,7 @@ export type StudyRoomDto = {
   capacity: number;
   hourlyRate: number;
   minimumDurationMinutes: number;
+  amenities: string | null;
   status: StudyRoomStatusValue;
   createdAt: string;
   updatedAt: string;
@@ -53,6 +55,7 @@ export function studyRoomDto(row: StudyRoomRecord): StudyRoomDto {
     capacity: row.capacity,
     hourlyRate: row.hourlyRate,
     minimumDurationMinutes: row.minimumDurationMinutes,
+    amenities: row.amenities,
     status: row.status,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
@@ -66,6 +69,7 @@ export function studyRoomAuditState(row: StudyRoomRecord) {
     capacity: row.capacity,
     hourlyRate: row.hourlyRate,
     minimumDurationMinutes: row.minimumDurationMinutes,
+    amenities: row.amenities,
     status: row.status,
   };
 }
@@ -161,11 +165,17 @@ export function findLiveStudyRoom(
 
 /**
  * Lists live ACTIVE rooms that seat the requested party, in stable code order.
- * `roomId` narrows to one room; `roomIds` narrows to a batch of rooms.
+ * `roomId` narrows to one room; `roomIds` narrows to a batch of rooms; `amenities` keeps only
+ * rooms whose stored amenities contain every term.
  */
 export function listServiceableStudyRooms(
   tx: Transaction,
-  filter: { guestCount: number; roomId?: number; roomIds?: readonly number[] },
+  filter: {
+    guestCount: number;
+    amenities?: readonly string[];
+    roomId?: number;
+    roomIds?: readonly number[];
+  },
 ): Promise<StudyRoomRecord[]> {
   let idFilter: Prisma.StudyRoomWhereInput = {};
   if (filter.roomId !== undefined) idFilter = { id: filter.roomId };
@@ -173,10 +183,27 @@ export function listServiceableStudyRooms(
     idFilter = { id: { in: [...filter.roomIds] } };
   }
   return tx.studyRoom.findMany({
-    where: serviceableStudyRoomWhere(filter.guestCount, idFilter),
+    where: serviceableStudyRoomWhere(filter.guestCount, {
+      ...idFilter,
+      ...amenitiesFilterWhere(filter.amenities),
+    }),
     orderBy: [{ code: 'asc' }, { id: 'asc' }],
     select: studyRoomSelect,
   });
+}
+
+/**
+ * Every requested amenity term must appear in the stored free text. Rooms without amenities
+ * never match, and an empty or absent term list filters nothing. Matching is case-insensitive
+ * through the database collation.
+ */
+export function amenitiesFilterWhere(
+  terms: readonly string[] | undefined,
+): Prisma.StudyRoomWhereInput {
+  if (terms === undefined || terms.length === 0) return {};
+  return {
+    AND: terms.map((term) => ({ amenities: { contains: escapeLike(term) } })),
+  };
 }
 
 /** Serviceable study rooms: live, ACTIVE, and able to seat the requested party. */
@@ -194,6 +221,8 @@ export function serviceableStudyRoomWhere(
 
 export type ServiceableRoomPageQuery = {
   guestCount: number;
+  /** Keeps only rooms whose stored amenities contain every term. */
+  amenities?: readonly string[];
   sort: RoomAvailabilitySort;
   page: number;
   pageSize: number;
@@ -226,10 +255,10 @@ export async function listServiceableStudyRoomPage(
   query: ServiceableRoomPageQuery,
 ): Promise<{ rows: StudyRoomRecord[]; totalItems: number }> {
   const excluded = query.excludeRoomIds ?? [];
-  const where = serviceableStudyRoomWhere(
-    query.guestCount,
-    excluded.length === 0 ? {} : { id: { notIn: [...excluded] } },
-  );
+  const where = serviceableStudyRoomWhere(query.guestCount, {
+    ...(excluded.length === 0 ? {} : { id: { notIn: [...excluded] } }),
+    ...amenitiesFilterWhere(query.amenities),
+  });
   const totalItems = await tx.studyRoom.count({ where });
   const skip = pageOffset(query);
   const rows =
@@ -255,19 +284,26 @@ export function findStudyRoomByCode(
   });
 }
 
+/** Persisted amenities: trimmed free text; a null or empty value stores no amenities. */
+function studyRoomAmenitiesValue(
+  value: string | null | undefined,
+): string | null {
+  const trimmed = value?.trim() ?? '';
+  return trimmed === '' ? null : trimmed;
+}
+
+function studyRoomUpdateData(input: PatchStudyRoomInput) {
+  const { amenities, ...rest } = input;
+  if (amenities === undefined) return rest;
+  return { ...rest, amenities: studyRoomAmenitiesValue(amenities) };
+}
+
 export function createStudyRoomRecord(
   tx: Transaction,
   input: CreateStudyRoomInput,
 ): Promise<StudyRoomRecord> {
   return tx.studyRoom.create({
-    data: {
-      code: input.code,
-      name: input.name,
-      capacity: input.capacity,
-      hourlyRate: input.hourlyRate,
-      minimumDurationMinutes: input.minimumDurationMinutes,
-      status: input.status,
-    },
+    data: { ...input, amenities: studyRoomAmenitiesValue(input.amenities) },
     select: studyRoomSelect,
   });
 }
@@ -279,7 +315,7 @@ export function updateStudyRoomRecord(
 ): Promise<StudyRoomRecord> {
   return tx.studyRoom.update({
     where: { id },
-    data: input,
+    data: studyRoomUpdateData(input),
     select: studyRoomSelect,
   });
 }

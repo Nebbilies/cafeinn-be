@@ -192,6 +192,7 @@ Source: `PHONG_HOC`.
 | suc_chua | capacity | capacity | TINYINT UNSIGNED | No | - | Explicit input |
 | don_gia_gio | hourly_rate | hourlyRate | INT UNSIGNED | No | - | Explicit input |
 | thoi_luong_toi_thieu_phut | minimum_duration_minutes | minimumDurationMinutes | SMALLINT UNSIGNED | No | - | Explicit input |
+| (added) | amenities | amenities | VARCHAR(200) | Yes | - | NULL |
 | trang_thai | status | status | ENUM(ACTIVE,MAINTENANCE) | No | - | Explicit input |
 | (added) | created_at | createdAt | TIMESTAMP(3) | No | - | now() |
 | (added) | updated_at | updatedAt | TIMESTAMP(3) | No | - | now(); Prisma @updatedAt |

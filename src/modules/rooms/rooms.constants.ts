@@ -46,10 +46,13 @@ export const ROOM_AVAILABILITY_TIME_ZONE = 'Asia/Ho_Chi_Minh';
 export const ROOM_AVAILABILITY_ADVISORY_NOTE =
   'Availability is advisory: a study room is confirmed only when the booking is created.';
 export const ROOM_AVAILABILITY_EMPTY_MESSAGE =
-  'No study rooms match these filters. Change the date, guest count, or sort and try again.';
+  'No study rooms match these filters. Change the date, guest count, amenities, window, or sort and try again.';
 
 export const MAX_ROOM_CODE_LENGTH = 10;
 export const MAX_ROOM_NAME_LENGTH = 50;
+export const MAX_ROOM_AMENITIES_LENGTH = 200;
+export const MAX_AMENITY_FILTER_TERMS = 10;
+export const MAX_AMENITY_FILTER_TERM_LENGTH = 50;
 export const MIN_ROOM_CAPACITY = 1;
 export const MAX_ROOM_CAPACITY = 255;
 export const MIN_HOURLY_RATE = 0;

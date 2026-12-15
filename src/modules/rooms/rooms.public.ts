@@ -143,6 +143,7 @@ export type RoomAvailability<
   capacity: number;
   hourlyRate: number;
   minimumDurationMinutes: number;
+  amenities: string | null;
   busyIntervals: Interval[];
 };
 
@@ -150,6 +151,8 @@ export type RoomAvailabilityQuery = {
   /** Half-open query interval `[start, end)`. */
   interval: TimeWindow;
   guestCount: number;
+  /** Keeps only rooms whose stored amenities contain every term. */
+  amenities?: readonly string[];
   roomId?: number;
   /** Restricts the lookup to these rooms, for callers that already paged the directory. */
   roomIds?: readonly number[];
@@ -216,6 +219,7 @@ export async function findRoomAvailability(
     capacity: room.capacity,
     hourlyRate: room.hourlyRate,
     minimumDurationMinutes: room.minimumDurationMinutes,
+    amenities: room.amenities,
     busyIntervals: (rowsByRoom.get(room.id) ?? []).map((row) =>
       includeContacts ? toBusyIntervalContact(row) : toBusyInterval(row),
     ),

@@ -340,10 +340,12 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
       capacity: 8,
       hourlyRate: 120_000,
       minimumDurationMinutes: 30,
+      amenities: '  Projector, Whiteboard  ',
     },
   );
   assert.equal(createB.status, 201);
   const roomB = createB.body;
+  assert.equal(roomB.amenities, 'Projector, Whiteboard');
 
   const createC = await requestJson(
     base,
@@ -402,6 +404,11 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
     listActive.body.items.map((item: { code: string }) => item.code),
     ['R102', 'R101', 'R104'],
   );
+  assert.equal(
+    listActive.body.items.find((item: { code: string }) => item.code === 'R102')
+      .amenities,
+    'Projector, Whiteboard',
+  );
 
   const pastPage = await requestJson(
     base,
@@ -421,6 +428,14 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
   );
   assert.equal(detailRes.status, 200);
   assert.equal(detailRes.body.code, 'R101');
+  assert.equal(detailRes.body.amenities, null);
+  const detailB = await requestJson(
+    base,
+    'GET',
+    `/api/v1/rooms/${roomB.id}`,
+    staffSession.cookie,
+  );
+  assert.equal(detailB.body.amenities, 'Projector, Whiteboard');
 
   // --- 2. Rooms public seam & effective pricing policy + snapshot isolation ---
   const shift = await db.cashierShift.create({
@@ -509,10 +524,31 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
     'PATCH',
     `/api/v1/rooms/${roomA.id}`,
     adminSession.cookie,
-    { hourlyRate: 75_000, name: 'Alpha Repriced' },
+    { hourlyRate: 75_000, name: 'Alpha Repriced', amenities: 'WiFi' },
   );
   assert.equal(patchA.status, 200);
   assert.equal(patchA.body.hourlyRate, 75_000);
+  assert.equal(patchA.body.amenities, 'WiFi');
+
+  // An empty value and an explicit null both clear the stored amenities.
+  const patchEmpty = await requestJson(
+    base,
+    'PATCH',
+    `/api/v1/rooms/${roomA.id}`,
+    adminSession.cookie,
+    { amenities: '  ' },
+  );
+  assert.equal(patchEmpty.status, 200);
+  assert.equal(patchEmpty.body.amenities, null);
+  const patchNull = await requestJson(
+    base,
+    'PATCH',
+    `/api/v1/rooms/${roomA.id}`,
+    adminSession.cookie,
+    { amenities: null },
+  );
+  assert.equal(patchNull.status, 200);
+  assert.equal(patchNull.body.amenities, null);
 
   // The repriced room hands its new rate to the next rental while the historical rental keeps its snapshot
   const repricedPricing = await transaction((tx) =>
@@ -1947,6 +1983,10 @@ test('staff study-room availability with representative contacts on isolated MyS
     data: { deletedAt: at('00:00:00') },
   });
   const roundingRoom = await addRoom('S409', 70, 60_000);
+  await db.studyRoom.update({
+    where: { id: freeRoom.id },
+    data: { amenities: 'WiFi, Projector' },
+  });
 
   const heldBooking = await addBooking(
     heldRoom.id,
@@ -2038,6 +2078,7 @@ test('staff study-room availability with representative contacts on isolated MyS
     capacity: number;
     hourlyRate: number;
     minimumDurationMinutes: number;
+    amenities: string | null;
     roundingMinutes: number;
     slots: { startTime: string; available: boolean }[];
     estimate: { amount: number; billableMinutes: number; roundingMinutes: number } | null;
@@ -2093,6 +2134,22 @@ test('staff study-room availability with representative contacts on isolated MyS
     assert.equal(room.estimate, null);
     assert.ok(Array.isArray(room.busyIntervals));
   }
+  // Amenities travel on both calendars, and the staff filter narrows the same serviceable set.
+  assert.equal(roomOf(admin.body.items, 'S401').amenities, 'WiFi, Projector');
+  assert.equal(roomOf(admin.body.items, 'S402').amenities, null);
+  const amenitiesQuery = `${defaultQuery}&amenities=WIFI,projector`;
+  const staffAmenities = await getStaffAvailability(amenitiesQuery, adminSession.cookie);
+  assert.equal(staffAmenities.status, 200);
+  assert.deepEqual(
+    staffAmenities.body.items.map((room: AvailabilityItem) => room.code),
+    ['S401'],
+  );
+  const publicAmenities = await getPublicAvailability(amenitiesQuery);
+  assert.equal(publicAmenities.status, 200);
+  assert.deepEqual(
+    publicAmenities.body.items.map((room: AvailabilityItem) => room.code),
+    ['S401'],
+  );
 
   // Public and staff calendars agree on availability and differ only in busy intervals.
   assert.deepEqual(
@@ -2432,6 +2489,7 @@ test('public study-room availability calendar on isolated MySQL', async (context
     assert.deepEqual(
       Object.keys(room).sort((left, right) => left.localeCompare(right)),
       [
+        'amenities',
         'capacity',
         'code',
         'estimate',
@@ -2723,5 +2781,129 @@ test('public study-room availability calendar on isolated MySQL', async (context
     startsAt: at('21:00').toISOString(),
     endsAt: at('21:30').toISOString(),
   });
+});
+
+test('study-room amenities filter combines with date, window, and guest count on isolated MySQL', async (context) => {
+  const db = getPrisma();
+  context.after(disconnectDatabase);
+
+  // Two days ahead keeps the requested day in the future whatever the wall clock says.
+  const day = vietnamDate(new Date(Date.now() + 2 * MILLISECONDS_PER_DAY));
+  const nextDay = vietnamDate(new Date(Date.now() + 3 * MILLISECONDS_PER_DAY));
+  const at = (time: string) => new Date(`${day}T${time}+07:00`);
+
+  // A 255-guest party isolates these rooms from earlier scenarios, and every filtered query also
+  // requires amenities, which no earlier room has.
+  const guestCount = 255;
+  const addRoom = (code: string, amenities: string | null, capacity = 255) =>
+    db.studyRoom.create({
+      data: {
+        code,
+        name: `${code} Study`,
+        capacity,
+        hourlyRate: 50_000,
+        minimumDurationMinutes: 60,
+        status: 'ACTIVE',
+        amenities,
+      },
+    });
+
+  const fullMatch = await addRoom('M501', 'WiFi, Projector, Whiteboard');
+  const partialMatch = await addRoom('M502', 'WiFi');
+  const noAmenities = await addRoom('M503', null);
+  const tooSmall = await addRoom('M504', 'WiFi', 254);
+  const windowed = await addRoom('M505', 'WiFi');
+  await db.roomBooking.create({
+    data: {
+      roomId: windowed.id,
+      contactName: 'Window Guest',
+      phone: '0900000505',
+      channel: 'ONLINE',
+      guestCount: 2,
+      expectedCheckinAt: at('09:00:00'),
+      expectedCheckoutAt: at('10:00:00'),
+      status: 'HELD',
+    },
+  });
+
+  const base = await serve(createApp(), context);
+  const getAvailability = async (query: string) => {
+    const response = await fetch(
+      `${base}/api/v1/public/rooms/availability?${query}`,
+    );
+    const text = await response.text();
+    return { status: response.status, body: text ? JSON.parse(text) : null };
+  };
+  const codes = (body: { items: { code: string }[] }) =>
+    body.items.map((room) => room.code);
+  const query = (extra: string) =>
+    `date=${day}&guestCount=${guestCount}${extra}`;
+
+  // Every term must match, case-insensitively. A partial match and a null-amenities room are excluded.
+  const allTerms = await getAvailability(query('&amenities=wifi,PROJECTOR'));
+  assert.equal(allTerms.status, 200);
+  assert.deepEqual(codes(allTerms.body), [fullMatch.code]);
+
+  const oneTerm = await getAvailability(query('&amenities=WiFi'));
+  assert.equal(oneTerm.status, 200);
+  assert.deepEqual(codes(oneTerm.body), [
+    fullMatch.code,
+    partialMatch.code,
+    windowed.code,
+  ]);
+
+  // The guest-count filter still applies beside the amenities filter.
+  assert.equal(codes(oneTerm.body).includes(tooSmall.code), false);
+
+  // The window filter excludes the room held across it, and still pages only matching rooms.
+  const windowedQuery = query('&amenities=wifi&startTime=09:00&endTime=10:00');
+  const windowedResult = await getAvailability(windowedQuery);
+  assert.equal(windowedResult.status, 200);
+  assert.deepEqual(codes(windowedResult.body), [
+    fullMatch.code,
+    partialMatch.code,
+  ]);
+  assert.deepEqual(windowedResult.body.window, {
+    startTime: '09:00',
+    endTime: '10:00',
+    startsAt: at('09:00').toISOString(),
+    endsAt: at('10:00').toISOString(),
+  });
+
+  // The same amenities on the following day keep the room whose hold is on the requested day.
+  const nextDayWindow = await getAvailability(
+    `date=${nextDay}&guestCount=${guestCount}&amenities=wifi&startTime=09:00&endTime=10:00`,
+  );
+  assert.equal(nextDayWindow.status, 200);
+  assert.deepEqual(codes(nextDayWindow.body), [
+    fullMatch.code,
+    partialMatch.code,
+    windowed.code,
+  ]);
+
+  // A past date stays rejected when amenities are supplied.
+  const past = await getAvailability('date=2020-01-01&guestCount=2&amenities=wifi');
+  assert.equal(past.status, 400);
+  assert.equal(past.body.error.code, 'INVALID_INPUT');
+
+  // The page item carries the stored amenities, and a room without them reports null.
+  const items: { code: string; amenities: string | null }[] = oneTerm.body.items;
+  assert.equal(
+    items.find((room) => room.code === fullMatch.code)?.amenities,
+    'WiFi, Projector, Whiteboard',
+  );
+  assert.equal(
+    items.find((room) => room.code === partialMatch.code)?.amenities,
+    'WiFi',
+  );
+  const unfiltered = await getAvailability(query(''));
+  assert.equal(
+    (unfiltered.body.items as { code: string; amenities: string | null }[]).find(
+      (room) => room.code === noAmenities.code,
+    )?.amenities,
+    null,
+  );
+  // No contact detail crosses the anonymous boundary even when amenities are filtered.
+  assert.equal(JSON.stringify(allTerms.body).includes('0900000505'), false);
 });
 

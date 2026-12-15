@@ -16,8 +16,11 @@ import {
 import {
   DEFAULT_ROOM_AVAILABILITY_SORT,
   DEFAULT_ROOM_SORT,
+  MAX_AMENITY_FILTER_TERM_LENGTH,
+  MAX_AMENITY_FILTER_TERMS,
   MAX_DURATION_MINUTES,
   MAX_HOURLY_RATE,
+  MAX_ROOM_AMENITIES_LENGTH,
   MAX_ROOM_CAPACITY,
   MAX_ROOM_CODE_LENGTH,
   MAX_ROOM_NAME_LENGTH,
@@ -42,6 +45,7 @@ const studyRoomEditableFields = z.object({
     .int()
     .min(MIN_DURATION_MINUTES)
     .max(MAX_DURATION_MINUTES),
+  amenities: z.string().trim().max(MAX_ROOM_AMENITIES_LENGTH).nullable().optional(),
 });
 
 export const createStudyRoom = studyRoomEditableFields
@@ -70,6 +74,35 @@ export const maintenanceImpactQuery = z.strictObject({});
 const queryInteger = (value: unknown) =>
   typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
 
+/** Deduplicates terms that match alike, keeping the first spelling the caller supplied. */
+function distinctTerms(terms: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const term of terms) {
+    const key = term.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(term);
+  }
+  return unique;
+}
+
+/**
+ * Comma-separated amenity terms: each trimmed and non-empty, at most 10 supplied terms of at
+ * most 50 characters. Repeated terms are matched once.
+ */
+const amenitiesFilter = z
+  .string()
+  .transform((value) => value.split(',').map((term) => term.trim()))
+  .pipe(
+    z
+      .array(z.string().min(1).max(MAX_AMENITY_FILTER_TERM_LENGTH))
+      .min(1)
+      .max(MAX_AMENITY_FILTER_TERMS),
+  )
+  .transform(distinctTerms)
+  .optional();
+
 export const roomAvailabilityParameters = {
   date: calendarDate,
   guestCount: z.preprocess(
@@ -78,6 +111,7 @@ export const roomAvailabilityParameters = {
   ),
   startTime: z.string().regex(ROOM_SLOT_TIME_PATTERN).optional(),
   endTime: z.string().regex(ROOM_SLOT_TIME_PATTERN).optional(),
+  amenities: amenitiesFilter,
   sort: z
     .enum(ROOM_AVAILABILITY_SORTS)
     .default(DEFAULT_ROOM_AVAILABILITY_SORT),
