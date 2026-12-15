@@ -8,7 +8,7 @@ import {
   type StudyRoomSort,
   type StudyRoomStatusValue,
 } from './rooms.constants.ts';
-import type { TimeWindow } from '../../common/utils/time-interval.ts';
+import { overlaps, type TimeWindow } from '../../common/utils/time-interval.ts';
 import type {
   CreateStudyRoomInput,
   PatchStudyRoomInput,
@@ -154,6 +154,23 @@ export function findLiveStudyRoom(
 ): Promise<StudyRoomRecord | null> {
   return tx.studyRoom.findFirst({
     where: { id, deletedAt: null },
+    select: studyRoomSelect,
+  });
+}
+
+/** Lists live ACTIVE rooms that seat the requested party, in stable code order. */
+export function listServiceableStudyRooms(
+  tx: Transaction,
+  filter: { guestCount: number; roomId?: number },
+): Promise<StudyRoomRecord[]> {
+  return tx.studyRoom.findMany({
+    where: {
+      deletedAt: null,
+      status: 'ACTIVE',
+      capacity: { gte: filter.guestCount },
+      ...(filter.roomId === undefined ? {} : { id: filter.roomId }),
+    },
+    orderBy: [{ code: 'asc' }, { id: 'asc' }],
     select: studyRoomSelect,
   });
 }
@@ -346,20 +363,42 @@ export async function hasUnclosedCheckedInBooking(
   return row !== null;
 }
 
-/**
- * Half-open conflict check `[interval.start, interval.end)` for transfer targets.
- * Adjacent intervals do not overlap, and CHECKED_IN bookings whose rental already checked out do not block.
- */
-export async function hasHalfOpenTargetConflict(
-  tx: Transaction,
-  targetRoomId: number,
+/** One effective busy interval of a room, before contact redaction. */
+export type RoomBusyIntervalRow = {
+  kind: 'BOOKING' | 'RENTAL';
+  roomId: number;
+  bookingId: number | null;
+  rentalId: number | null;
+  startsAt: Date;
+  endsAt: Date;
+  contactName: string | null;
+  phone: string | null;
+};
+
+function overlapsWindow(
+  row: { startsAt: Date; endsAt: Date },
   interval: TimeWindow,
-  excludeBookingId: number,
-): Promise<boolean> {
-  const bookingConflict = await tx.roomBooking.findFirst({
+): boolean {
+  return overlaps(row, { startsAt: interval.start, endsAt: interval.end });
+}
+
+/**
+ * Reads the effective busy intervals intersecting `[interval.start, interval.end)` for the
+ * requested rooms: HELD and unclosed CHECKED_IN bookings, and active rentals. Adjacent
+ * intervals do not intersect, and cancelled, no-show, and completed stays do not block.
+ */
+export async function listRoomBusyIntervalRows(
+  tx: Transaction,
+  roomIds: readonly number[],
+  interval: TimeWindow,
+  now: Date,
+): Promise<RoomBusyIntervalRow[]> {
+  const ids = [...new Set(roomIds)];
+  if (ids.length === 0) return [];
+
+  const bookings = await tx.roomBooking.findMany({
     where: {
-      roomId: targetRoomId,
-      id: { not: excludeBookingId },
+      roomId: { in: ids },
       expectedCheckinAt: { lt: interval.end },
       expectedCheckoutAt: { gt: interval.start },
       OR: [
@@ -370,17 +409,87 @@ export async function hasHalfOpenTargetConflict(
         },
       ],
     },
-    select: { id: true },
+    select: {
+      id: true,
+      roomId: true,
+      contactName: true,
+      phone: true,
+      expectedCheckinAt: true,
+      expectedCheckoutAt: true,
+    },
   });
-  if (bookingConflict) return true;
 
-  const rentalConflict = await tx.roomRental.findFirst({
+  const rentals = await tx.roomRental.findMany({
     where: {
-      roomId: targetRoomId,
+      roomId: { in: ids },
       checkedOutAt: null,
       checkedInAt: { lt: interval.end },
     },
-    select: { id: true },
+    select: {
+      id: true,
+      roomId: true,
+      contactName: true,
+      phone: true,
+      checkedInAt: true,
+      expectedCheckoutAt: true,
+      roomBooking: { select: { contactName: true, phone: true } },
+    },
   });
-  return rentalConflict !== null;
+
+  const rows: RoomBusyIntervalRow[] = [
+    ...bookings.map((booking) => ({
+      kind: 'BOOKING' as const,
+      roomId: booking.roomId,
+      bookingId: booking.id,
+      rentalId: null,
+      startsAt: booking.expectedCheckinAt,
+      endsAt: booking.expectedCheckoutAt,
+      contactName: booking.contactName,
+      phone: booking.phone,
+    })),
+    // An overrunning rental stays busy until the reference instant without blocking later slots.
+    ...rentals.map((rental) => ({
+      kind: 'RENTAL' as const,
+      roomId: rental.roomId,
+      bookingId: null,
+      rentalId: rental.id,
+      startsAt: rental.checkedInAt,
+      endsAt:
+        rental.expectedCheckoutAt > now ? rental.expectedCheckoutAt : now,
+      contactName: rental.contactName ?? rental.roomBooking?.contactName ?? null,
+      phone: rental.phone ?? rental.roomBooking?.phone ?? null,
+    })),
+  ];
+  return rows
+    .filter((row) => overlapsWindow(row, interval))
+    .sort(
+      (left, right) =>
+        left.startsAt.getTime() - right.startsAt.getTime() ||
+        left.endsAt.getTime() - right.endsAt.getTime() ||
+        left.kind.localeCompare(right.kind) ||
+        (left.bookingId ?? left.rentalId ?? 0) -
+          (right.bookingId ?? right.rentalId ?? 0),
+    );
+}
+
+/**
+ * Half-open conflict check `[interval.start, interval.end)` for transfer targets.
+ * Adjacent intervals do not overlap, the transferred booking itself is not a conflict, and
+ * CHECKED_IN bookings whose rental already checked out do not block.
+ */
+export async function hasHalfOpenTargetConflict(
+  tx: Transaction,
+  targetRoomId: number,
+  interval: TimeWindow,
+  excludeBookingId: number,
+): Promise<boolean> {
+  const rows = await listRoomBusyIntervalRows(
+    tx,
+    [targetRoomId],
+    interval,
+    new Date(),
+  );
+  return rows.some(
+    (row) => row.kind === 'RENTAL' || row.bookingId !== excludeBookingId,
+  );
 }

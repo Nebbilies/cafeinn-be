@@ -17,6 +17,8 @@ import {
 import {
   assertRoomCapacity,
   assertRoomServiceable,
+  findRoomAvailability,
+  hasRoomIntervalConflict,
   lockRoomContext,
   lockRooms,
   readEffectiveRoomPricing,
@@ -1439,4 +1441,376 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
   assert.equal(delDetails.before.deleted_at, null);
   assert.equal(delDetails.after.status, 'MAINTENANCE');
   assert.ok(typeof delDetails.after.deleted_at === 'string');
+});
+
+test('study-room availability and interval conflict seam on isolated MySQL', async (context) => {
+  const db = getPrisma();
+  context.after(disconnectDatabase);
+
+  const day = '2027-01-15';
+  const vn = (time: string, dayOffset = 0) =>
+    new Date(Date.parse(`${day}T${time}+07:00`) + dayOffset * 86_400_000);
+  const now = vn('12:00:00');
+  const dayInterval = { start: vn('00:00:00'), end: vn('00:00:00', 1) };
+  const window = (start: string, end: string) => ({
+    start: vn(start),
+    end: vn(end),
+  });
+
+  const addRoom = (
+    code: string,
+    capacity = 4,
+    status: 'ACTIVE' | 'MAINTENANCE' = 'ACTIVE',
+  ) =>
+    db.studyRoom.create({
+      data: {
+        code,
+        name: `${code} Study`,
+        capacity,
+        hourlyRate: 60_000,
+        minimumDurationMinutes: 60,
+        status,
+      },
+    });
+
+  const addBooking = (
+    roomId: number,
+    status: 'HELD' | 'CHECKED_IN' | 'CANCELLED' | 'NO_SHOW',
+    start: Date,
+    end: Date,
+    contactName = 'Guest',
+    phone = '0900000000',
+  ) =>
+    db.roomBooking.create({
+      data: {
+        roomId,
+        contactName,
+        phone,
+        channel: 'ONLINE',
+        guestCount: 2,
+        expectedCheckinAt: start,
+        expectedCheckoutAt: end,
+        status,
+      },
+    });
+
+  const addRental = (input: {
+    roomId: number;
+    checkedInAt: Date;
+    expectedCheckoutAt: Date;
+    checkedOutAt?: Date;
+    roomBookingId?: number;
+    contactName?: string;
+    phone?: string;
+  }) =>
+    db.roomRental.create({
+      data: {
+        guestCount: 2,
+        hourlyRate: 60_000,
+        minimumDurationMinutes: 60,
+        roundingMinutes: 15,
+        ...input,
+      },
+    });
+
+  const availability = (
+    roomId: number,
+    interval: { start: Date; end: Date } = dayInterval,
+    guestCount = 1,
+  ) =>
+    transaction((tx) =>
+      findRoomAvailability(tx, { interval, guestCount, roomId, now }),
+    );
+  const conflict = (
+    roomId: number,
+    interval: { start: Date; end: Date },
+  ) => transaction((tx) => hasRoomIntervalConflict(tx, roomId, interval, now));
+
+  const busyCells = (rooms: Awaited<ReturnType<typeof availability>>) =>
+    rooms.flatMap((room) =>
+      room.busyIntervals.map((busy) => [
+        busy.kind,
+        busy.startsAt.toISOString(),
+        busy.endsAt.toISOString(),
+      ]),
+    );
+
+  // --- 1. A free room has no busy intervals, in a day query and in a window query ---
+  const freeRoom = await addRoom('R201');
+  const freeDay = await availability(freeRoom.id);
+  assert.equal(freeDay.length, 1);
+  assert.equal(freeDay[0]?.code, 'R201');
+  assert.deepEqual(freeDay[0]?.busyIntervals, []);
+  const freeWindow = await availability(freeRoom.id, window('10:00:00', '10:30:00'));
+  assert.deepEqual(freeWindow[0]?.busyIntervals, []);
+  assert.equal(await conflict(freeRoom.id, window('10:00:00', '11:00:00')), false);
+
+  // --- 2. A HELD booking blocks exactly its half-open interval ---
+  const heldRoom = await addRoom('R202');
+  await addBooking(
+    heldRoom.id,
+    'HELD',
+    vn('10:00:00'),
+    vn('10:30:00'),
+    'Held Guest',
+    '0900000202',
+  );
+  assert.deepEqual(busyCells(await availability(heldRoom.id, window('10:00:00', '10:30:00'))), [
+    ['BOOKING', vn('10:00:00').toISOString(), vn('10:30:00').toISOString()],
+  ]);
+  // The stored interval is reported whole, not clipped to the query window.
+  assert.deepEqual(busyCells(await availability(heldRoom.id, window('10:15:00', '10:20:00'))), [
+    ['BOOKING', vn('10:00:00').toISOString(), vn('10:30:00').toISOString()],
+  ]);
+  // The slot starting at the booking's end is free, and so is the slot before it starts.
+  assert.deepEqual(busyCells(await availability(heldRoom.id, window('10:30:00', '11:00:00'))), []);
+  assert.deepEqual(busyCells(await availability(heldRoom.id, window('09:30:00', '10:00:00'))), []);
+  assert.equal(await conflict(heldRoom.id, window('09:30:00', '10:00:00')), false);
+  assert.equal(await conflict(heldRoom.id, window('10:00:00', '10:30:00')), true);
+  assert.equal(await conflict(heldRoom.id, window('10:30:00', '11:00:00')), false);
+  // Two back-to-back bookings leave the cells between them free.
+  const adjacentRoom = await addRoom('R203');
+  await addBooking(adjacentRoom.id, 'HELD', vn('09:00:00'), vn('10:00:00'));
+  await addBooking(adjacentRoom.id, 'HELD', vn('11:00:00'), vn('12:00:00'));
+  assert.deepEqual(busyCells(await availability(adjacentRoom.id, window('10:00:00', '11:00:00'))), []);
+  assert.equal(await conflict(adjacentRoom.id, window('10:00:00', '11:00:00')), false);
+  assert.equal(await conflict(adjacentRoom.id, window('09:30:00', '10:30:00')), true);
+
+  // --- 3. CHECKED_IN bookings and rentals block; completed stays free their cells ---
+  const checkedInRoom = await addRoom('R204');
+  const checkedInBooking = await addBooking(
+    checkedInRoom.id,
+    'CHECKED_IN',
+    vn('09:00:00'),
+    vn('13:00:00'),
+    'Checked In Guest',
+    '0900000204',
+  );
+  const checkedInRental = await addRental({
+    roomId: checkedInRoom.id,
+    roomBookingId: checkedInBooking.id,
+    checkedInAt: vn('09:00:00'),
+    expectedCheckoutAt: vn('13:00:00'),
+  });
+  assert.deepEqual(busyCells(await availability(checkedInRoom.id, window('09:00:00', '13:00:00'))), [
+    ['BOOKING', vn('09:00:00').toISOString(), vn('13:00:00').toISOString()],
+    ['RENTAL', vn('09:00:00').toISOString(), vn('13:00:00').toISOString()],
+  ]);
+  assert.equal(await conflict(checkedInRoom.id, window('12:00:00', '13:00:00')), true);
+  assert.equal(await conflict(checkedInRoom.id, window('13:00:00', '13:30:00')), false);
+
+  // A CHECKED_IN booking whose linked rental already checked out no longer blocks.
+  const checkedOutRoom = await addRoom('R205');
+  const closedBooking = await addBooking(
+    checkedOutRoom.id,
+    'CHECKED_IN',
+    vn('09:00:00'),
+    vn('13:00:00'),
+    'Early Checkout Guest',
+    '0900000205',
+  );
+  await addRental({
+    roomId: checkedOutRoom.id,
+    roomBookingId: closedBooking.id,
+    checkedInAt: vn('09:00:00'),
+    checkedOutAt: vn('09:30:00'),
+    expectedCheckoutAt: vn('13:00:00'),
+  });
+  assert.deepEqual(busyCells(await availability(checkedOutRoom.id, window('09:00:00', '13:00:00'))), []);
+  assert.equal(await conflict(checkedOutRoom.id, window('09:00:00', '13:00:00')), false);
+
+  // A walk-in active rental blocks its planned interval.
+  const rentalRoom = await addRoom('R206');
+  await addRental({
+    roomId: rentalRoom.id,
+    contactName: 'Walk-in Guest',
+    phone: '0900000206',
+    checkedInAt: vn('08:00:00'),
+    expectedCheckoutAt: vn('13:00:00'),
+  });
+  assert.deepEqual(busyCells(await availability(rentalRoom.id, window('08:00:00', '13:00:00'))), [
+    ['RENTAL', vn('08:00:00').toISOString(), vn('13:00:00').toISOString()],
+  ]);
+  assert.equal(await conflict(rentalRoom.id, window('08:00:00', '09:00:00')), true);
+  assert.equal(await conflict(rentalRoom.id, window('13:00:00', '14:00:00')), false);
+
+  // An overrunning active rental stays busy through `now` without blocking later slots or future dates.
+  const overrunRoom = await addRoom('R207');
+  await addRental({
+    roomId: overrunRoom.id,
+    contactName: 'Overrunning Guest',
+    phone: '0900000207',
+    checkedInAt: vn('08:00:00', -1),
+    expectedCheckoutAt: vn('09:00:00', -1),
+  });
+  assert.deepEqual(busyCells(await availability(overrunRoom.id)), [
+    ['RENTAL', vn('08:00:00', -1).toISOString(), now.toISOString()],
+  ]);
+  assert.equal(await conflict(overrunRoom.id, window('11:00:00', '12:00:00')), true);
+  assert.equal(await conflict(overrunRoom.id, window('12:00:00', '13:00:00')), false);
+  assert.equal(
+    await conflict(overrunRoom.id, { start: vn('10:00:00', 1), end: vn('11:00:00', 1) }),
+    false,
+  );
+  assert.deepEqual(busyCells(await availability(overrunRoom.id, { start: vn('00:00:00', 1), end: vn('00:00:00', 2) })), []);
+
+  // Cancelled and no-show bookings release their cells, and so does a completed rental.
+  const releasedRoom = await addRoom('R208');
+  await addBooking(releasedRoom.id, 'CANCELLED', vn('09:00:00'), vn('10:00:00'));
+  await addBooking(releasedRoom.id, 'NO_SHOW', vn('11:00:00'), vn('12:00:00'));
+  assert.deepEqual(busyCells(await availability(releasedRoom.id)), []);
+  assert.equal(await conflict(releasedRoom.id, window('09:00:00', '10:00:00')), false);
+  assert.equal(await conflict(releasedRoom.id, window('11:00:00', '12:00:00')), false);
+  const completedRoom = await addRoom('R209');
+  await addRental({
+    roomId: completedRoom.id,
+    contactName: 'Completed Guest',
+    phone: '0900000209',
+    checkedInAt: vn('09:00:00'),
+    checkedOutAt: vn('09:30:00'),
+    expectedCheckoutAt: vn('13:00:00'),
+  });
+  assert.deepEqual(busyCells(await availability(completedRoom.id)), []);
+  assert.equal(await conflict(completedRoom.id, window('09:00:00', '10:00:00')), false);
+
+  // --- 4. Reads perform no writes and answer inside the caller's transaction ---
+  const countsBefore = {
+    rooms: await db.studyRoom.count(),
+    bookings: await db.roomBooking.count(),
+    rentals: await db.roomRental.count(),
+    audits: await db.auditLog.count(),
+  };
+  await availability(heldRoom.id);
+  await conflict(heldRoom.id, window('10:00:00', '10:30:00'));
+  assert.deepEqual(
+    {
+      rooms: await db.studyRoom.count(),
+      bookings: await db.roomBooking.count(),
+      rentals: await db.roomRental.count(),
+      audits: await db.auditLog.count(),
+    },
+    countsBefore,
+  );
+
+  const rollback = new Error('rollback availability probe');
+  await assert.rejects(
+    transaction(async (tx) => {
+      await tx.roomBooking.create({
+        data: {
+          roomId: freeRoom.id,
+          contactName: 'Uncommitted Guest',
+          phone: '0900000203',
+          channel: 'ONLINE',
+          guestCount: 2,
+          expectedCheckinAt: vn('14:00:00'),
+          expectedCheckoutAt: vn('15:00:00'),
+          status: 'HELD',
+        },
+      });
+      assert.equal(
+        await hasRoomIntervalConflict(tx, freeRoom.id, window('14:00:00', '15:00:00')),
+        true,
+      );
+      throw rollback;
+    }),
+    (error) => error === rollback,
+  );
+  assert.equal(await conflict(freeRoom.id, window('14:00:00', '15:00:00')), false);
+
+  // --- 5. Soft-deleted, maintenance, and too-small rooms never appear ---
+  const maintenanceRoom = await addRoom('R210', 4, 'MAINTENANCE');
+  const deletedRoom = await addRoom('R211');
+  await db.studyRoom.update({
+    where: { id: deletedRoom.id },
+    data: { status: 'MAINTENANCE', deletedAt: vn('00:00:00', -2) },
+  });
+  // The deletion marker alone excludes a room whose status still reads ACTIVE.
+  const deletedActiveRoom = await addRoom('R212');
+  await db.studyRoom.update({
+    where: { id: deletedActiveRoom.id },
+    data: { deletedAt: vn('00:00:00', -2) },
+  });
+  const smallRoom = await addRoom('R213', 2);
+
+  assert.deepEqual(await availability(maintenanceRoom.id), []);
+  assert.deepEqual(await availability(deletedRoom.id), []);
+  assert.deepEqual(await availability(deletedActiveRoom.id), []);
+  assert.deepEqual(await availability(smallRoom.id, dayInterval, 3), []);
+  assert.deepEqual(
+    (await availability(smallRoom.id, dayInterval, 2)).map((room) => room.code),
+    ['R213'],
+  );
+
+  const serviceable = await transaction((tx) =>
+    findRoomAvailability(tx, { interval: dayInterval, guestCount: 3, now }),
+  );
+  const listedCodes = serviceable.map((room) => room.code);
+  for (const code of [
+    'R201',
+    'R202',
+    'R203',
+    'R204',
+    'R205',
+    'R206',
+    'R207',
+    'R208',
+    'R209',
+  ]) {
+    assert.ok(listedCodes.includes(code), `expected ${code} in the serviceable list`);
+  }
+  for (const code of ['R210', 'R211', 'R212', 'R213']) {
+    assert.equal(listedCodes.includes(code), false, `unexpected ${code} in the serviceable list`);
+  }
+  // A room with effective busy intervals still lists; window filtering belongs to the lookup layer.
+  const listedHeld = serviceable.find((room) => room.code === 'R202');
+  assert.equal(listedHeld?.busyIntervals.length, 1);
+
+  // --- 6. Contact details and stay identifiers appear only when the caller asks ---
+  const redacted = await transaction((tx) =>
+    findRoomAvailability(tx, {
+      interval: window('09:00:00', '13:00:00'),
+      guestCount: 1,
+      roomId: checkedInRoom.id,
+      now,
+    }),
+  );
+  assert.equal(redacted.length, 1);
+  assert.deepEqual(redacted[0]?.busyIntervals, [
+    { kind: 'BOOKING', startsAt: vn('09:00:00'), endsAt: vn('13:00:00') },
+    { kind: 'RENTAL', startsAt: vn('09:00:00'), endsAt: vn('13:00:00') },
+  ]);
+  for (const busy of redacted[0]?.busyIntervals ?? []) {
+    assert.deepEqual(
+      Object.keys(busy).sort((left, right) => left.localeCompare(right)),
+      ['endsAt', 'kind', 'startsAt'],
+    );
+  }
+
+  const withContacts = await transaction((tx) =>
+    findRoomAvailability(tx, {
+      interval: window('09:00:00', '13:00:00'),
+      guestCount: 1,
+      roomId: checkedInRoom.id,
+      includeContacts: true,
+      now,
+    }),
+  );
+  assert.deepEqual(withContacts[0]?.busyIntervals, [
+    {
+      kind: 'BOOKING',
+      startsAt: vn('09:00:00'),
+      endsAt: vn('13:00:00'),
+      bookingId: checkedInBooking.id,
+      contactName: 'Checked In Guest',
+      phone: '0900000204',
+    },
+    {
+      kind: 'RENTAL',
+      startsAt: vn('09:00:00'),
+      endsAt: vn('13:00:00'),
+      rentalId: checkedInRental.id,
+      contactName: 'Checked In Guest',
+      phone: '0900000204',
+    },
+  ]);
 });

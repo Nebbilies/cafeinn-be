@@ -1,5 +1,6 @@
 import { ApiError } from '../../common/api-error.ts';
 import type { Transaction } from '../../database/transaction.ts';
+import type { TimeWindow } from '../../common/utils/time-interval.ts';
 import {
   DEFAULT_ROUNDING_MINUTES,
   type StudyRoomStatusValue,
@@ -7,7 +8,10 @@ import {
 import {
   findRoundingSettingValues,
   findStudyRoomById,
+  listRoomBusyIntervalRows,
+  listServiceableStudyRooms,
   lockStudyRooms,
+  type RoomBusyIntervalRow,
 } from './rooms.repository.ts';
 import { parseRoundingMinutesSetting } from './rooms.schema.ts';
 
@@ -110,4 +114,122 @@ export async function readEffectiveRoomPricing(
     minimumDurationMinutes: room.minimumDurationMinutes,
     roundingMinutes,
   };
+}
+
+export type RoomBusyIntervalKind = 'BOOKING' | 'RENTAL';
+
+/** A room's effective busy interval as exposed to callers that must not see guest contact details. */
+export type RoomBusyInterval = {
+  kind: RoomBusyIntervalKind;
+  startsAt: Date;
+  endsAt: Date;
+};
+
+/** A room's effective busy interval for staff views, carrying the occupant's representative contact. */
+export type RoomBusyIntervalContact = RoomBusyInterval & {
+  bookingId?: number;
+  rentalId?: number;
+  contactName: string | null;
+  phone: string | null;
+};
+
+/** A serviceable study room with its effective busy intervals inside the queried interval. */
+export type RoomAvailability<
+  Interval extends RoomBusyInterval = RoomBusyInterval,
+> = {
+  id: number;
+  code: string;
+  name: string;
+  capacity: number;
+  hourlyRate: number;
+  minimumDurationMinutes: number;
+  busyIntervals: Interval[];
+};
+
+export type RoomAvailabilityQuery = {
+  /** Half-open query interval `[start, end)`. */
+  interval: TimeWindow;
+  guestCount: number;
+  roomId?: number;
+  includeContacts?: boolean;
+  now?: Date;
+};
+
+function toBusyInterval(row: RoomBusyIntervalRow): RoomBusyInterval {
+  return { kind: row.kind, startsAt: row.startsAt, endsAt: row.endsAt };
+}
+
+function toBusyIntervalContact(
+  row: RoomBusyIntervalRow,
+): RoomBusyIntervalContact {
+  return {
+    kind: row.kind,
+    startsAt: row.startsAt,
+    endsAt: row.endsAt,
+    ...(row.bookingId === null ? {} : { bookingId: row.bookingId }),
+    ...(row.rentalId === null ? {} : { rentalId: row.rentalId }),
+    contactName: row.contactName,
+    phone: row.phone,
+  };
+}
+
+/**
+ * Lists serviceable study rooms with their effective busy intervals intersecting the query
+ * interval, inside the caller transaction and without writing. Guest contact details and stay
+ * identifiers appear only when the caller asks for them.
+ */
+export function findRoomAvailability(
+  tx: Transaction,
+  input: RoomAvailabilityQuery & { includeContacts: true },
+): Promise<RoomAvailability<RoomBusyIntervalContact>[]>;
+export function findRoomAvailability(
+  tx: Transaction,
+  input: RoomAvailabilityQuery,
+): Promise<RoomAvailability[]>;
+export async function findRoomAvailability(
+  tx: Transaction,
+  input: RoomAvailabilityQuery,
+): Promise<RoomAvailability<RoomBusyInterval | RoomBusyIntervalContact>[]> {
+  const rooms = await listServiceableStudyRooms(tx, input);
+  if (rooms.length === 0) return [];
+
+  const rows = await listRoomBusyIntervalRows(
+    tx,
+    rooms.map((room) => room.id),
+    input.interval,
+    input.now ?? new Date(),
+  );
+  const rowsByRoom = new Map<number, RoomBusyIntervalRow[]>();
+  for (const row of rows) {
+    const roomRows = rowsByRoom.get(row.roomId);
+    if (roomRows) roomRows.push(row);
+    else rowsByRoom.set(row.roomId, [row]);
+  }
+
+  const includeContacts = input.includeContacts === true;
+  return rooms.map((room) => ({
+    id: room.id,
+    code: room.code,
+    name: room.name,
+    capacity: room.capacity,
+    hourlyRate: room.hourlyRate,
+    minimumDurationMinutes: room.minimumDurationMinutes,
+    busyIntervals: (rowsByRoom.get(room.id) ?? []).map((row) =>
+      includeContacts ? toBusyIntervalContact(row) : toBusyInterval(row),
+    ),
+  }));
+}
+
+/**
+ * Reports whether one room has any effective busy interval intersecting `[interval.start, interval.end)`.
+ * The caller locks the room first, so availability and booking writes share this half-open predicate.
+ */
+export async function hasRoomIntervalConflict(
+  tx: Transaction,
+  roomId: number,
+  interval: TimeWindow,
+  now: Date = new Date(),
+): Promise<boolean> {
+  const rows = await listRoomBusyIntervalRows(tx, [roomId], interval, now);
+  return rows.length > 0;
 }
