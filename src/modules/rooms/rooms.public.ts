@@ -151,6 +151,8 @@ export type RoomAvailabilityQuery = {
   interval: TimeWindow;
   guestCount: number;
   roomId?: number;
+  /** Restricts the lookup to these rooms, for callers that already paged the directory. */
+  roomIds?: readonly number[];
   includeContacts?: boolean;
   now?: Date;
 };

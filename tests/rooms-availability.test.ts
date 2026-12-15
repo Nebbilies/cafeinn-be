@@ -1,0 +1,163 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createApp } from '../src/app.ts';
+import { vietnamDate } from '../src/common/utils/time-interval.ts';
+import {
+  ROOM_DAY_SLOT_COUNT,
+  buildRoomDaySlots,
+  roomDayInterval,
+} from '../src/modules/rooms/rooms-calendar.ts';
+import { ROOM_AVAILABILITY_SORTS } from '../src/modules/rooms/rooms.constants.ts';
+import {
+  expectInvalidQueries,
+  openApiParameters,
+} from './support/http-contract.ts';
+import { serve } from './support/http-fixture.ts';
+
+const AVAILABILITY_PATH = '/api/v1/public/rooms/availability';
+
+function sortedKeys(value: object) {
+  return Object.keys(value).sort((left, right) => left.localeCompare(right));
+}
+
+test('the room day is 32 half-hour cells from 07:00 to 23:00 in Asia/Ho_Chi_Minh', () => {
+  const interval = roomDayInterval('2027-01-15');
+  assert.equal(interval.start.toISOString(), '2027-01-15T00:00:00.000Z');
+  assert.equal(interval.end.toISOString(), '2027-01-15T16:00:00.000Z');
+
+  const slots = buildRoomDaySlots(interval, []);
+  assert.equal(slots.length, ROOM_DAY_SLOT_COUNT);
+  assert.deepEqual(slots[0], {
+    startTime: '07:00',
+    endTime: '07:30',
+    startsAt: '2027-01-15T00:00:00.000Z',
+    endsAt: '2027-01-15T00:30:00.000Z',
+    available: true,
+  });
+  assert.deepEqual(slots.at(-1), {
+    startTime: '22:30',
+    endTime: '23:00',
+    startsAt: '2027-01-15T15:30:00.000Z',
+    endsAt: '2027-01-15T16:00:00.000Z',
+    available: true,
+  });
+  for (let index = 1; index < slots.length; index += 1) {
+    assert.equal(slots[index]?.startsAt, slots[index - 1]?.endsAt);
+  }
+});
+
+test('a cell is unavailable only when an effective busy interval intersects it', () => {
+  const interval = roomDayInterval('2027-01-15');
+  const at = (time: string) => new Date(`2027-01-15T${time}+07:00`);
+  const slots = buildRoomDaySlots(interval, [
+    { startsAt: at('06:00:00'), endsAt: at('07:00:00') },
+    { startsAt: at('09:00:00'), endsAt: at('10:00:00') },
+    { startsAt: at('10:30:00'), endsAt: at('10:45:00') },
+    { startsAt: at('22:30:00'), endsAt: at('23:00:00') },
+    { startsAt: at('23:00:00'), endsAt: at('23:30:00') },
+  ]);
+  assert.deepEqual(
+    slots.filter((slot) => !slot.available).map((slot) => slot.startTime),
+    ['09:00', '09:30', '10:30', '22:30'],
+  );
+});
+
+test('public availability serves anonymous callers and always sets private no-store', async (context) => {
+  const base = await serve(createApp(), context);
+
+  // A session-protected route answers 401 before validation; this endpoint validates first.
+  const past = await fetch(`${base}${AVAILABILITY_PATH}?date=2020-01-01&guestCount=2`);
+  assert.equal(past.status, 400);
+  assert.equal((await past.json()).error.code, 'INVALID_INPUT');
+  assert.equal(past.headers.get('cache-control'), 'private, no-store');
+
+  const today = vietnamDate(new Date());
+  const wellFormed = await fetch(
+    `${base}${AVAILABILITY_PATH}?date=${today}&guestCount=2`,
+  );
+  assert.equal(wellFormed.headers.get('cache-control'), 'private, no-store');
+  assert.notEqual(wellFormed.status, 401);
+  assert.notEqual(wellFormed.status, 403);
+  const body = await wellFormed.json();
+  assert.notEqual(body.error?.code, 'SESSION_REQUIRED');
+});
+
+test('public availability rejects missing, past, malformed, and unknown query parameters', async (context) => {
+  const base = await serve(createApp(), context);
+  const today = vietnamDate(new Date());
+  const valid = `date=${today}&guestCount=2`;
+  await expectInvalidQueries(base, AVAILABILITY_PATH, [
+    'guestCount=2',
+    `date=${today}`,
+    'date=2020-01-01&guestCount=2',
+    'date=not-a-date&guestCount=2',
+    'date=2027-02-30&guestCount=2',
+    `date=${today}&guestCount=0`,
+    `date=${today}&guestCount=256`,
+    `date=${today}&guestCount=abc`,
+    `date=${today}&guestCount=1.5`,
+    `${valid}&page=0`,
+    `${valid}&pageSize=51`,
+    `${valid}&sort=name.asc`,
+    `${valid}&sort=id.asc`,
+    `${valid}&unknown=1`,
+  ]);
+});
+
+test('OpenAPI documents the public availability calendar without staff security', async (context) => {
+  const base = await serve(createApp(), context);
+  const document = await (await fetch(`${base}/api-docs.json`)).json();
+  const operation = document.paths[AVAILABILITY_PATH]?.get;
+  assert.ok(operation);
+  assert.deepEqual(operation.security, []);
+
+  const parameters = openApiParameters(operation);
+  assert.deepEqual(sortedKeys(parameters), [
+    'date',
+    'guestCount',
+    'page',
+    'pageSize',
+    'sort',
+  ]);
+  assert.equal(parameters.page?.default, 1);
+  assert.equal(parameters.pageSize?.default, 10);
+  assert.equal(parameters.pageSize?.maximum, 50);
+  assert.equal(parameters.sort?.default, 'code.asc');
+  assert.deepEqual(parameters.sort?.enum, [...ROOM_AVAILABILITY_SORTS]);
+  assert.deepEqual(parameters.guestCount, {
+    type: 'integer',
+    minimum: 1,
+    maximum: 255,
+  });
+  const required = operation.parameters
+    .filter((parameter: { required?: boolean }) => parameter.required)
+    .map((parameter: { name: string }) => parameter.name)
+    .sort((left: string, right: string) => left.localeCompare(right));
+  assert.deepEqual(required, ['date', 'guestCount']);
+  assert.ok(operation.responses['400']);
+
+  const schema = operation.responses['200'].content['application/json'].schema;
+  assert.deepEqual(sortedKeys(schema.properties), [
+    'advisoryNote',
+    'date',
+    'emptyMessage',
+    'items',
+    'pagination',
+    'timeZone',
+    'window',
+  ]);
+  assert.deepEqual(sortedKeys(schema.properties.items.items.properties), [
+    'capacity',
+    'code',
+    'estimate',
+    'hourlyRate',
+    'id',
+    'minimumDurationMinutes',
+    'name',
+    'roundingMinutes',
+    'slots',
+  ]);
+  const slots = schema.properties.items.items.properties.slots;
+  assert.equal(slots.minItems, ROOM_DAY_SLOT_COUNT);
+  assert.equal(slots.maxItems, ROOM_DAY_SLOT_COUNT);
+});

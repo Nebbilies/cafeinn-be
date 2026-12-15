@@ -22,6 +22,23 @@ export const ROOM_SORTS = [
 export type StudyRoomSort = (typeof ROOM_SORTS)[number];
 export const DEFAULT_ROOM_SORT: StudyRoomSort = 'id.asc';
 
+export const ROOM_AVAILABILITY_SORTS = [
+  'code.asc',
+  'code.desc',
+  'capacity.asc',
+  'capacity.desc',
+  'hourlyRate.asc',
+  'hourlyRate.desc',
+] as const;
+export type RoomAvailabilitySort = (typeof ROOM_AVAILABILITY_SORTS)[number];
+export const DEFAULT_ROOM_AVAILABILITY_SORT: RoomAvailabilitySort = 'code.asc';
+
+export const ROOM_AVAILABILITY_TIME_ZONE = 'Asia/Ho_Chi_Minh';
+export const ROOM_AVAILABILITY_ADVISORY_NOTE =
+  'Availability is advisory: a study room is confirmed only when the booking is created.';
+export const ROOM_AVAILABILITY_EMPTY_MESSAGE =
+  'No study rooms match these filters. Change the date, guest count, or sort and try again.';
+
 export const MAX_ROOM_CODE_LENGTH = 10;
 export const MAX_ROOM_NAME_LENGTH = 50;
 export const MIN_ROOM_CAPACITY = 1;

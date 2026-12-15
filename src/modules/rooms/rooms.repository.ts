@@ -5,6 +5,7 @@ import { escapeLike } from '../../common/utils/escape-like.ts';
 import {
   GLOBAL_ROUNDING_SETTING_KEY,
   roomRoundingSettingKey,
+  type RoomAvailabilitySort,
   type StudyRoomSort,
   type StudyRoomStatusValue,
 } from './rooms.constants.ts';
@@ -158,21 +159,84 @@ export function findLiveStudyRoom(
   });
 }
 
-/** Lists live ACTIVE rooms that seat the requested party, in stable code order. */
+/**
+ * Lists live ACTIVE rooms that seat the requested party, in stable code order.
+ * `roomId` narrows to one room; `roomIds` narrows to a batch of rooms.
+ */
 export function listServiceableStudyRooms(
   tx: Transaction,
-  filter: { guestCount: number; roomId?: number },
+  filter: { guestCount: number; roomId?: number; roomIds?: readonly number[] },
 ): Promise<StudyRoomRecord[]> {
+  let idFilter: Prisma.StudyRoomWhereInput = {};
+  if (filter.roomId !== undefined) idFilter = { id: filter.roomId };
+  else if (filter.roomIds !== undefined) {
+    idFilter = { id: { in: [...filter.roomIds] } };
+  }
   return tx.studyRoom.findMany({
-    where: {
-      deletedAt: null,
-      status: 'ACTIVE',
-      capacity: { gte: filter.guestCount },
-      ...(filter.roomId === undefined ? {} : { id: filter.roomId }),
-    },
+    where: serviceableStudyRoomWhere(filter.guestCount, idFilter),
     orderBy: [{ code: 'asc' }, { id: 'asc' }],
     select: studyRoomSelect,
   });
+}
+
+/** Serviceable study rooms: live, ACTIVE, and able to seat the requested party. */
+export function serviceableStudyRoomWhere(
+  guestCount: number,
+  extra: Prisma.StudyRoomWhereInput = {},
+): Prisma.StudyRoomWhereInput {
+  return {
+    deletedAt: null,
+    status: 'ACTIVE',
+    capacity: { gte: guestCount },
+    ...extra,
+  };
+}
+
+export type ServiceableRoomPageQuery = {
+  guestCount: number;
+  sort: RoomAvailabilitySort;
+  page: number;
+  pageSize: number;
+};
+
+export function serviceableRoomOrderBy(
+  sort: RoomAvailabilitySort,
+): Prisma.StudyRoomOrderByWithRelationInput[] {
+  switch (sort) {
+    case 'code.asc':
+      return [{ code: 'asc' }, { id: 'asc' }];
+    case 'code.desc':
+      return [{ code: 'desc' }, { id: 'asc' }];
+    case 'capacity.asc':
+      return [{ capacity: 'asc' }, { id: 'asc' }];
+    case 'capacity.desc':
+      return [{ capacity: 'desc' }, { id: 'asc' }];
+    case 'hourlyRate.asc':
+      return [{ hourlyRate: 'asc' }, { id: 'asc' }];
+    default:
+      return [{ hourlyRate: 'desc' }, { id: 'asc' }];
+  }
+}
+
+/** Counts and pages serviceable rooms with the same filters, for one shared snapshot. */
+export async function listServiceableStudyRoomPage(
+  tx: Transaction,
+  query: ServiceableRoomPageQuery,
+): Promise<{ rows: StudyRoomRecord[]; totalItems: number }> {
+  const where = serviceableStudyRoomWhere(query.guestCount);
+  const totalItems = await tx.studyRoom.count({ where });
+  const skip = pageOffset(query);
+  const rows =
+    skip < totalItems
+      ? await tx.studyRoom.findMany({
+          where,
+          orderBy: serviceableRoomOrderBy(query.sort),
+          skip,
+          take: query.pageSize,
+          select: studyRoomSelect,
+        })
+      : [];
+  return { rows, totalItems };
 }
 
 export function findStudyRoomByCode(
@@ -254,6 +318,46 @@ export async function findRoundingSettingValues(
     else if (row.key === GLOBAL_ROUNDING_SETTING_KEY) globalValue = row.value;
   }
   return { globalValue, roomValue };
+}
+
+/**
+ * Reads the global and per-room rounding policy values of several rooms in one query.
+ * Every requested room appears in the result, with `null` for absent settings.
+ */
+export async function listRoomRoundingSettingValues(
+  tx: Transaction,
+  roomIds: readonly number[],
+): Promise<
+  Map<number, { globalValue: string | null; roomValue: string | null }>
+> {
+  const ids = [...new Set(roomIds)];
+  const values = new Map<
+    number,
+    { globalValue: string | null; roomValue: string | null }
+  >();
+  if (ids.length === 0) return values;
+
+  const roomIdByKey = new Map(
+    ids.map((id) => [roomRoundingSettingKey(id), id]),
+  );
+  const rows = await tx.systemSetting.findMany({
+    where: {
+      key: { in: [GLOBAL_ROUNDING_SETTING_KEY, ...roomIdByKey.keys()] },
+    },
+    select: { key: true, value: true },
+  });
+
+  let globalValue: string | null = null;
+  const roomValues = new Map<number, string>();
+  for (const row of rows) {
+    const roomId = roomIdByKey.get(row.key);
+    if (roomId === undefined) globalValue = row.value;
+    else roomValues.set(roomId, row.value);
+  }
+  for (const id of ids) {
+    values.set(id, { globalValue, roomValue: roomValues.get(id) ?? null });
+  }
+  return values;
 }
 
 export async function hasFutureRoomBooking(

@@ -1,10 +1,13 @@
 import { z } from 'zod';
 import { ApiError } from '../../common/api-error.ts';
 import { paginationQuery } from '../../common/pagination.ts';
+import { calendarDate } from '../../common/schemas/calendar-date.schema.ts';
 import { positiveIntId } from '../../common/schemas/positive-int-id.schema.ts';
 import { resourceIdValue } from '../../common/schemas/resource-id.schema.ts';
+import { vietnamDate } from '../../common/utils/time-interval.ts';
 import { maintenanceCancellationReason } from '../bookings/bookings.schema.ts';
 import {
+  DEFAULT_ROOM_AVAILABILITY_SORT,
   DEFAULT_ROOM_SORT,
   MAX_DURATION_MINUTES,
   MAX_HOURLY_RATE,
@@ -14,6 +17,7 @@ import {
   MIN_DURATION_MINUTES,
   MIN_HOURLY_RATE,
   MIN_ROOM_CAPACITY,
+  ROOM_AVAILABILITY_SORTS,
   ROOM_SORTS,
   ROOM_STATUSES,
 } from './rooms.constants.ts';
@@ -55,6 +59,32 @@ export const listRoomsQuery = paginationQuery
   .strict();
 
 export const maintenanceImpactQuery = z.strictObject({});
+
+const queryInteger = (value: unknown) =>
+  typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
+
+export const roomAvailabilityParameters = {
+  date: calendarDate,
+  guestCount: z.preprocess(
+    queryInteger,
+    z.int().min(MIN_ROOM_CAPACITY).max(MAX_ROOM_CAPACITY),
+  ),
+  sort: z
+    .enum(ROOM_AVAILABILITY_SORTS)
+    .default(DEFAULT_ROOM_AVAILABILITY_SORT),
+};
+
+/** Public availability query; `now` fixes which Asia/Ho_Chi_Minh dates count as past. */
+export function publicRoomAvailabilityQuery(now: Date = new Date()) {
+  const today = vietnamDate(now);
+  return paginationQuery
+    .safeExtend(roomAvailabilityParameters)
+    .strict()
+    .refine((query) => query.date >= today, {
+      path: ['date'],
+      message: 'Date must not be earlier than today.',
+    });
+}
 
 const transferResolution = z
   .object({
@@ -109,5 +139,8 @@ export function parseRoundingMinutesSetting(raw: string): number {
 export type CreateStudyRoomInput = z.infer<typeof createStudyRoom>;
 export type PatchStudyRoomInput = z.infer<typeof patchStudyRoom>;
 export type RoomListQuery = z.infer<typeof listRoomsQuery>;
+export type PublicRoomAvailabilityQuery = z.infer<
+  ReturnType<typeof publicRoomAvailabilityQuery>
+>;
 export type MaintenanceResolutionInput = z.infer<typeof maintenanceResolution>;
 export type EnterMaintenanceInput = z.infer<typeof enterMaintenanceBody>;

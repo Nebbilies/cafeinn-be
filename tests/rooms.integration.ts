@@ -5,6 +5,8 @@ import { type AddressInfo, createServer } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createApp } from '../src/app.ts';
 import { ApiError } from '../src/common/api-error.ts';
+import { MILLISECONDS_PER_DAY } from '../src/common/constants/time.constants.ts';
+import { vietnamDate } from '../src/common/utils/time-interval.ts';
 import { disconnectDatabase, getPrisma } from '../src/database/prisma.ts';
 import { type Transaction, transaction } from '../src/database/transaction.ts';
 import { hashPassword } from '../src/modules/auth/auth-password.ts';
@@ -1813,4 +1815,338 @@ test('study-room availability and interval conflict seam on isolated MySQL', asy
       phone: '0900000204',
     },
   ]);
+});
+
+test('public study-room availability calendar on isolated MySQL', async (context) => {
+  const db = getPrisma();
+  context.after(disconnectDatabase);
+
+  // Two days ahead keeps the requested day in the future whatever the wall clock says.
+  const day = vietnamDate(new Date(Date.now() + 2 * MILLISECONDS_PER_DAY));
+  const at = (time: string) => new Date(`${day}T${time}+07:00`);
+
+  // This scenario asks for a 200-guest party. Earlier scenarios seat at most 8 guests, so the
+  // capacity filter alone isolates these rooms from the shared disposable schema.
+  const guestCount = 200;
+  const addRoom = (code: string, capacity: number, hourlyRate: number) =>
+    db.studyRoom.create({
+      data: {
+        code,
+        name: `${code} Study`,
+        capacity,
+        hourlyRate,
+        minimumDurationMinutes: 60,
+        status: 'ACTIVE',
+      },
+    });
+
+  const addBooking = (
+    roomId: number,
+    status: 'HELD' | 'CHECKED_IN' | 'CANCELLED' | 'NO_SHOW',
+    start: string,
+    end: string,
+  ) =>
+    db.roomBooking.create({
+      data: {
+        roomId,
+        contactName: `Guest ${roomId}`,
+        phone: `09000003${roomId}`,
+        channel: 'ONLINE',
+        guestCount: 2,
+        expectedCheckinAt: at(start),
+        expectedCheckoutAt: at(end),
+        status,
+      },
+    });
+
+  const freeRoom = await addRoom('A301', 200, 50_000);
+  const heldRoom = await addRoom('A302', 220, 70_000);
+  const checkedInRoom = await addRoom('A303', 240, 90_000);
+  const rentalRoom = await addRoom('A304', 250, 30_000);
+  const releasedRoom = await addRoom('A308', 210, 120_000);
+  const smallRoom = await addRoom('A305', 150, 60_000);
+  const maintenanceRoom = await addRoom('A306', 200, 60_000);
+  await db.studyRoom.update({
+    where: { id: maintenanceRoom.id },
+    data: { status: 'MAINTENANCE' },
+  });
+  const deletedRoom = await addRoom('A307', 200, 60_000);
+  await db.studyRoom.update({
+    where: { id: deletedRoom.id },
+    data: { deletedAt: at('00:00:00') },
+  });
+
+  // Adjacent holds: only the two held cells are busy, the boundary cell stays free.
+  await addBooking(heldRoom.id, 'HELD', '09:00:00', '10:00:00');
+  await addBooking(heldRoom.id, 'HELD', '10:00:00', '10:30:00');
+
+  const checkedInBooking = await addBooking(
+    checkedInRoom.id,
+    'CHECKED_IN',
+    '12:00:00',
+    '15:00:00',
+  );
+  await db.roomRental.create({
+    data: {
+      roomBookingId: checkedInBooking.id,
+      roomId: checkedInRoom.id,
+      guestCount: 2,
+      checkedInAt: at('12:00:00'),
+      expectedCheckoutAt: at('14:00:00'),
+      hourlyRate: 90_000,
+      minimumDurationMinutes: 60,
+      roundingMinutes: 15,
+    },
+  });
+
+  await db.roomRental.create({
+    data: {
+      roomId: rentalRoom.id,
+      contactName: 'Walk-in Guest',
+      phone: '0900000304',
+      guestCount: 2,
+      checkedInAt: at('14:00:00'),
+      expectedCheckoutAt: at('15:30:00'),
+      hourlyRate: 30_000,
+      minimumDurationMinutes: 60,
+      roundingMinutes: 15,
+    },
+  });
+
+  // Released stays free their cells: cancelled, no-show, and a completed rental.
+  await addBooking(releasedRoom.id, 'CANCELLED', '09:00:00', '10:00:00');
+  await addBooking(releasedRoom.id, 'NO_SHOW', '11:00:00', '12:00:00');
+  await db.roomRental.create({
+    data: {
+      roomId: releasedRoom.id,
+      contactName: 'Completed Guest',
+      phone: '0900000308',
+      guestCount: 2,
+      checkedInAt: at('13:00:00'),
+      checkedOutAt: at('13:30:00'),
+      expectedCheckoutAt: at('14:00:00'),
+      hourlyRate: 120_000,
+      minimumDurationMinutes: 60,
+      roundingMinutes: 15,
+    },
+  });
+
+  await db.systemSetting.upsert({
+    where: { key: 'rooms.rounding_minutes' },
+    create: { key: 'rooms.rounding_minutes', value: '30' },
+    update: { value: '30' },
+  });
+  await db.systemSetting.upsert({
+    where: { key: `rooms.${heldRoom.id}.rounding_minutes` },
+    create: { key: `rooms.${heldRoom.id}.rounding_minutes`, value: '10' },
+    update: { value: '10' },
+  });
+
+  const base = await serve(createApp(), context);
+  const getAvailability = async (query: string) => {
+    const response = await fetch(
+      `${base}/api/v1/public/rooms/availability?${query}`,
+    );
+    const text = await response.text();
+    return {
+      status: response.status,
+      headers: response.headers,
+      text,
+      body: text ? JSON.parse(text) : null,
+    };
+  };
+  const defaultQuery = `date=${day}&guestCount=${guestCount}`;
+  type AvailabilityRoom = {
+    id: number;
+    code: string;
+    name: string;
+    capacity: number;
+    hourlyRate: number;
+    minimumDurationMinutes: number;
+    roundingMinutes: number;
+    slots: {
+      startTime: string;
+      endTime: string;
+      startsAt: string;
+      endsAt: string;
+      available: boolean;
+    }[];
+    estimate: null;
+  };
+  const busyStartTimes = (room: AvailabilityRoom) =>
+    room.slots.filter((slot) => !slot.available).map((slot) => slot.startTime);
+
+  // --- 1. Envelope, caching, privacy, and the default page ---
+  const calendar = await getAvailability(defaultQuery);
+  assert.equal(calendar.status, 200);
+  assert.equal(calendar.headers.get('cache-control'), 'private, no-store');
+  assert.equal(calendar.body.date, day);
+  assert.equal(calendar.body.timeZone, 'Asia/Ho_Chi_Minh');
+  assert.equal(calendar.body.window, null);
+  assert.match(
+    calendar.body.advisoryNote,
+    /confirmed only when the booking is created/i,
+  );
+  assert.equal(calendar.body.emptyMessage, null);
+  assert.deepEqual(calendar.body.pagination, {
+    page: 1,
+    pageSize: 10,
+    totalItems: 5,
+    totalPages: 1,
+  });
+  const rooms: AvailabilityRoom[] = calendar.body.items;
+  assert.deepEqual(
+    rooms.map((room) => room.code),
+    ['A301', 'A302', 'A303', 'A304', 'A308'],
+  );
+
+  for (const room of rooms) {
+    assert.deepEqual(
+      Object.keys(room).sort((left, right) => left.localeCompare(right)),
+      [
+        'capacity',
+        'code',
+        'estimate',
+        'hourlyRate',
+        'id',
+        'minimumDurationMinutes',
+        'name',
+        'roundingMinutes',
+        'slots',
+      ],
+    );
+    assert.equal(room.estimate, null);
+    assert.equal(room.slots.length, 32);
+    for (let index = 1; index < room.slots.length; index += 1) {
+      assert.equal(room.slots[index]?.startsAt, room.slots[index - 1]?.endsAt);
+    }
+    assert.equal(room.slots[0]?.startTime, '07:00');
+    assert.equal(room.slots[31]?.endTime, '23:00');
+  }
+  // No guest contact detail or stay identifier crosses the anonymous boundary.
+  for (const banned of ['contactName', 'phone', 'email', 'deletedAt', 'bookingId', 'rentalId']) {
+    assert.doesNotMatch(calendar.text, new RegExp(banned));
+  }
+  for (const phone of ['09000003301', '09000003302', '09000003303', '09000003304', '09000003308']) {
+    assert.equal(calendar.text.includes(phone), false, phone);
+  }
+
+  // --- 2. Busy marking across booking and rental states ---
+  const roomsByCode = new Map(rooms.map((room) => [room.code, room]));
+  const roomOf = (code: string) => {
+    const room = roomsByCode.get(code);
+    assert.ok(room, code);
+    return room;
+  };
+  assert.deepEqual(busyStartTimes(roomOf('A301')), []);
+  assert.deepEqual(busyStartTimes(roomOf('A302')), ['09:00', '09:30', '10:00']);
+  assert.deepEqual(busyStartTimes(roomOf('A303')), [
+    '12:00',
+    '12:30',
+    '13:00',
+    '13:30',
+    '14:00',
+    '14:30',
+  ]);
+  assert.deepEqual(busyStartTimes(roomOf('A304')), ['14:00', '14:30', '15:00']);
+  assert.deepEqual(busyStartTimes(roomOf('A308')), []);
+
+  // --- 3. Rounding policy: global setting, per-room override, 15-minute fallback ---
+  assert.equal(roomOf('A301').roundingMinutes, 30);
+  assert.equal(roomOf('A302').roundingMinutes, 10);
+  assert.equal(roomOf('A303').roundingMinutes, 30);
+  await db.systemSetting.delete({ where: { key: 'rooms.rounding_minutes' } });
+  await db.systemSetting.delete({
+    where: { key: `rooms.${heldRoom.id}.rounding_minutes` },
+  });
+  const fallback = await getAvailability(defaultQuery);
+  assert.equal(fallback.status, 200);
+  for (const room of fallback.body.items) {
+    assert.equal(room.roundingMinutes, 15);
+  }
+
+  // --- 4. Sorting and paging share one filter and one snapshot ---
+  const byCapacity = await getAvailability(`${defaultQuery}&sort=capacity.desc`);
+  assert.deepEqual(
+    byCapacity.body.items.map((room: { code: string }) => room.code),
+    ['A304', 'A303', 'A302', 'A308', 'A301'],
+  );
+  const byRate = await getAvailability(`${defaultQuery}&sort=hourlyRate.asc`);
+  assert.deepEqual(
+    byRate.body.items.map((room: { code: string }) => room.code),
+    ['A304', 'A301', 'A302', 'A303', 'A308'],
+  );
+  const byCodeDesc = await getAvailability(`${defaultQuery}&sort=code.desc`);
+  assert.deepEqual(
+    byCodeDesc.body.items.map((room: { code: string }) => room.code),
+    ['A308', 'A304', 'A303', 'A302', 'A301'],
+  );
+
+  const secondPage = await getAvailability(`${defaultQuery}&pageSize=2&page=2`);
+  assert.equal(secondPage.status, 200);
+  assert.deepEqual(
+    secondPage.body.items.map((room: { code: string }) => room.code),
+    ['A303', 'A304'],
+  );
+  assert.deepEqual(secondPage.body.pagination, {
+    page: 2,
+    pageSize: 2,
+    totalItems: 5,
+    totalPages: 3,
+  });
+
+  const pastEnd = await getAvailability(`${defaultQuery}&page=9`);
+  assert.equal(pastEnd.status, 200);
+  assert.deepEqual(pastEnd.body.items, []);
+  assert.deepEqual(pastEnd.body.pagination, {
+    page: 9,
+    pageSize: 10,
+    totalItems: 5,
+    totalPages: 1,
+  });
+  assert.match(pastEnd.body.emptyMessage, /change/i);
+
+  // --- 5. An empty result prompts the caller to adjust filters ---
+  const empty = await getAvailability(`date=${day}&guestCount=255`);
+  assert.equal(empty.status, 200);
+  assert.deepEqual(empty.body.items, []);
+  assert.deepEqual(empty.body.pagination, {
+    page: 1,
+    pageSize: 10,
+    totalItems: 0,
+    totalPages: 0,
+  });
+  assert.match(empty.body.emptyMessage, /change/i);
+
+  // --- 6. An invalid stored rounding policy fails loudly ---
+  await db.systemSetting.create({
+    data: { key: `rooms.${checkedInRoom.id}.rounding_minutes`, value: 'abc' },
+  });
+  const invalidPolicy = await getAvailability(defaultQuery);
+  assert.equal(invalidPolicy.status, 500);
+  assert.equal(invalidPolicy.body.error.code, 'ROOM_POLICY_INVALID');
+  await db.systemSetting.delete({
+    where: { key: `rooms.${checkedInRoom.id}.rounding_minutes` },
+  });
+  assert.equal((await getAvailability(defaultQuery)).status, 200);
+
+  // A usable override still wins over the global value, proving the failure was the stored value.
+  await db.systemSetting.create({
+    data: { key: `rooms.${checkedInRoom.id}.rounding_minutes`, value: '45' },
+  });
+  const overridden = await getAvailability(defaultQuery);
+  assert.equal(
+    overridden.body.items.find((room: { code: string }) => room.code === 'A303')
+      .roundingMinutes,
+    45,
+  );
+
+  // Rooms outside the serviceable set never appear in any page.
+  const allCodes = new Set<string>(
+    overridden.body.items.map((room: { code: string }) => room.code),
+  );
+  for (const code of [smallRoom.code, maintenanceRoom.code, deletedRoom.code]) {
+    assert.equal(allCodes.has(code), false, code);
+  }
+  assert.equal(allCodes.has(freeRoom.code), true);
 });

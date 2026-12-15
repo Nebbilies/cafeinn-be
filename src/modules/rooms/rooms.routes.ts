@@ -6,6 +6,7 @@ import {
   listRoomsQuery,
   maintenanceImpactQuery,
   patchStudyRoom,
+  publicRoomAvailabilityQuery,
   roomId,
 } from './rooms.schema.ts';
 import {
@@ -13,6 +14,7 @@ import {
   deleteRoom,
   enterMaintenance,
   exitMaintenance,
+  listPublicRoomAvailability,
   listRooms,
   previewMaintenanceImpact,
   roomDetail,
@@ -20,6 +22,13 @@ import {
 } from './rooms.service.ts';
 
 export const roomRoutes = Router();
+export const publicRoomRoutes = Router();
+
+publicRoomRoutes.get('/availability', async (req, res) => {
+  res.json(
+    await listPublicRoomAvailability(publicRoomAvailabilityQuery().parse(req.query)),
+  );
+});
 
 roomRoutes.get('/', async (req, res) => {
   res.json(await listRooms(requireToken(req), listRoomsQuery.parse(req.query)));

@@ -1,6 +1,7 @@
 import { Prisma } from '../../generated/prisma/client.ts';
 import { ApiError } from '../../common/api-error.ts';
 import { audit } from '../../common/audit/audit.ts';
+import { pageResult } from '../../common/pagination.ts';
 import { type Transaction, transaction } from '../../database/transaction.ts';
 import { authorize } from '../auth/auth.service.ts';
 import {
@@ -11,9 +12,17 @@ import {
   transferHeldBookingForMaintenance,
 } from '../bookings/bookings.public.ts';
 import {
+  ROOM_AVAILABILITY_ADVISORY_NOTE,
+  ROOM_AVAILABILITY_EMPTY_MESSAGE,
+  ROOM_AVAILABILITY_TIME_ZONE,
   ROOMS_MANAGE_PERMISSION,
   STUDY_ROOM_ENTITY_TYPE,
 } from './rooms.constants.ts';
+import {
+  buildRoomDaySlots,
+  roomDayInterval,
+  type RoomSlot,
+} from './rooms-calendar.ts';
 import {
   type MaintenanceNotificationItem,
   notifyMaintenanceCustomers,
@@ -21,8 +30,10 @@ import {
 import {
   assertRoomCapacity,
   assertRoomServiceable,
+  findRoomAvailability,
   lockRoomContext,
   lockRooms,
+  resolveEffectiveRoundingMinutes,
 } from './rooms.public.ts';
 import {
   createStudyRoomRecord,
@@ -36,6 +47,8 @@ import {
   hasRoomRentalHistory,
   hasUnclosedCheckedInBooking,
   listActiveRoomRentals,
+  listRoomRoundingSettingValues,
+  listServiceableStudyRoomPage,
   listStudyRoomsPage,
   softDeleteStudyRoomRecord,
   studyRoomAuditState,
@@ -49,6 +62,7 @@ import type {
   EnterMaintenanceInput,
   MaintenanceResolutionInput,
   PatchStudyRoomInput,
+  PublicRoomAvailabilityQuery,
   RoomListQuery,
 } from './rooms.schema.ts';
 
@@ -91,6 +105,87 @@ export function roomDetail(token: string, id: number) {
     if (!room) throw new ApiError(404, 'ROOM_NOT_FOUND');
     return studyRoomDto(room);
   });
+}
+
+const NO_ROUNDING_SETTING = { globalValue: null, roomValue: null };
+
+/** One room of the anonymous availability calendar: no contact fields and no stay identifiers. */
+export type PublicRoomAvailabilityItem = {
+  id: number;
+  code: string;
+  name: string;
+  capacity: number;
+  hourlyRate: number;
+  minimumDurationMinutes: number;
+  roundingMinutes: number;
+  slots: RoomSlot[];
+  estimate: null;
+};
+
+export type PublicRoomAvailabilityResponse = {
+  items: PublicRoomAvailabilityItem[];
+  pagination: {
+    page: number;
+    pageSize: number;
+    totalItems: number;
+    totalPages: number;
+  };
+  date: string;
+  timeZone: typeof ROOM_AVAILABILITY_TIME_ZONE;
+  window: null;
+  advisoryNote: string;
+  emptyMessage: string | null;
+};
+
+/**
+ * Reads one page of serviceable study rooms for an anonymous caller and marks each room's full
+ * opening-day grid. Count and page share one RepeatableRead snapshot. Every room reports its whole
+ * 07:00-23:00 day and a `null` estimate, because no time window is requested.
+ */
+export function listPublicRoomAvailability(
+  query: PublicRoomAvailabilityQuery,
+): Promise<PublicRoomAvailabilityResponse> {
+  return transaction(async (tx) => {
+    const now = new Date();
+    const interval = roomDayInterval(query.date);
+    const { rows, totalItems } = await listServiceableStudyRoomPage(tx, query);
+    const roomIds = rows.map((row) => row.id);
+    const [busyRooms, roundingValues] = await Promise.all([
+      findRoomAvailability(tx, {
+        interval,
+        guestCount: query.guestCount,
+        roomIds,
+        now,
+      }),
+      listRoomRoundingSettingValues(tx, roomIds),
+    ]);
+    const busyByRoom = new Map(
+      busyRooms.map((room) => [room.id, room.busyIntervals]),
+    );
+
+    const items: PublicRoomAvailabilityItem[] = rows.map((row) => ({
+      id: row.id,
+      code: row.code,
+      name: row.name,
+      capacity: row.capacity,
+      hourlyRate: row.hourlyRate,
+      minimumDurationMinutes: row.minimumDurationMinutes,
+      roundingMinutes: resolveEffectiveRoundingMinutes(
+        roundingValues.get(row.id) ?? NO_ROUNDING_SETTING,
+      ),
+      slots: buildRoomDaySlots(interval, busyByRoom.get(row.id) ?? []),
+      estimate: null,
+    }));
+
+    return {
+      ...pageResult(items, query, totalItems),
+      date: query.date,
+      timeZone: ROOM_AVAILABILITY_TIME_ZONE,
+      window: null,
+      advisoryNote: ROOM_AVAILABILITY_ADVISORY_NOTE,
+      emptyMessage: items.length === 0 ? ROOM_AVAILABILITY_EMPTY_MESSAGE : null,
+    };
+  }, 'RepeatableRead');
 }
 
 export function createRoom(token: string, input: CreateStudyRoomInput) {

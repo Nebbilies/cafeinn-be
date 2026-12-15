@@ -3,6 +3,7 @@ import {
   paginatedResponse,
   paginationParameters,
 } from '../common/pagination.ts';
+import { calendarDate } from '../common/schemas/calendar-date.schema.ts';
 import {
   MAX_DURATION_MINUTES,
   MAX_HOURLY_RATE,
@@ -11,13 +12,16 @@ import {
   MIN_DURATION_MINUTES,
   MIN_HOURLY_RATE,
   MIN_ROOM_CAPACITY,
+  ROOM_AVAILABILITY_TIME_ZONE,
   ROOM_STATUSES,
   ROOMS_MANAGE_PERMISSION,
 } from '../modules/rooms/rooms.constants.ts';
+import { ROOM_DAY_SLOT_COUNT } from '../modules/rooms/rooms-calendar.ts';
 import {
   createStudyRoom,
   enterMaintenanceBody,
   patchStudyRoom,
+  roomAvailabilityParameters,
   roomListParameters,
 } from '../modules/rooms/rooms.schema.ts';
 
@@ -77,6 +81,39 @@ const enterMaintenanceOutput = z.object({
   ])),
 });
 
+const roomDaySlotOutput = z.object({
+  startTime: z.string(),
+  endTime: z.string(),
+  startsAt: z.iso.datetime(),
+  endsAt: z.iso.datetime(),
+  available: z.boolean(),
+});
+
+const publicRoomAvailabilityOutput = z.object({
+  id: z.int(),
+  code: z.string(),
+  name: z.string(),
+  capacity: z.int().min(MIN_ROOM_CAPACITY).max(MAX_ROOM_CAPACITY),
+  hourlyRate: z.int().min(MIN_HOURLY_RATE).max(MAX_HOURLY_RATE),
+  minimumDurationMinutes: z
+    .int()
+    .min(MIN_DURATION_MINUTES)
+    .max(MAX_DURATION_MINUTES),
+  roundingMinutes: z.int().min(MIN_DURATION_MINUTES).max(MAX_DURATION_MINUTES),
+  slots: z.array(roomDaySlotOutput).length(ROOM_DAY_SLOT_COUNT),
+  estimate: z.null(),
+});
+
+const publicRoomAvailabilityEnvelope = paginatedResponse(
+  publicRoomAvailabilityOutput,
+).extend({
+  date: calendarDate,
+  timeZone: z.literal(ROOM_AVAILABILITY_TIME_ZONE),
+  window: z.null(),
+  advisoryNote: z.string(),
+  emptyMessage: z.string().nullable(),
+});
+
 const error = z.object({
   error: z.object({ code: z.string(), message: z.string() }),
 });
@@ -87,6 +124,14 @@ const roomListQueryDescriptions = {
   search: 'Partial study-room code or name.',
   status: 'Filter by room status (ACTIVE or MAINTENANCE).',
   sort: 'Sort by ID, code, name, or hourly rate. Equal values are ordered by ascending room ID.',
+};
+
+const publicRoomAvailabilityQueryDescriptions = {
+  page: 'One-based page number.',
+  pageSize: 'Number of study rooms per page.',
+  date: 'Opening day (YYYY-MM-DD) in Asia/Ho_Chi_Minh. Past dates are rejected.',
+  guestCount: 'Number of guests the room must seat (1-255).',
+  sort: 'Sort by code, capacity, or hourly rate. Equal values are ordered by ascending room ID.',
 };
 
 function content(schema: z.ZodType, io: 'input' | 'output' = 'output') {
@@ -177,6 +222,11 @@ const exitMaintenanceErrorDescriptions: Record<number, string> = {
   409: 'Room is not in maintenance (ROOM_NOT_IN_MAINTENANCE).',
 };
 
+const publicRoomAvailabilityErrorDescriptions: Record<number, string> = {
+  400: 'Missing, malformed, past, or out-of-range query parameter, or an unknown query parameter (INVALID_INPUT).',
+  500: 'A stored room rounding policy value is invalid (ROOM_POLICY_INVALID).',
+};
+
 const roomErrorExamples: Record<number, { error: { code: string; message: string } }> = {
   400: { error: { code: 'INVALID_INPUT', message: 'INVALID_INPUT' } },
   401: { error: { code: 'SESSION_REQUIRED', message: 'SESSION_REQUIRED' } },
@@ -208,6 +258,35 @@ function errorResponses(
 }
 
 export const roomPaths = {
+  '/api/v1/public/rooms/availability': {
+    get: {
+      tags: ['Rooms'],
+      summary: 'List study-room availability',
+      description:
+        'Returns one page of active study rooms that seat the party for the requested Asia/Ho_Chi_Minh opening day, each with its 32 half-hour availability cells from 07:00 to 23:00. Anonymous callers are allowed, the response is private and must not be stored, and availability is confirmed only when a booking is created.',
+      security: [],
+      parameters: queryParameters(
+        { ...paginationParameters, ...roomAvailabilityParameters },
+        publicRoomAvailabilityQueryDescriptions,
+        ['date', 'guestCount'],
+      ),
+      responses: {
+        '200': {
+          description:
+            'Paginated study-room availability calendar. `emptyMessage` asks the caller to adjust filters when no room matches.',
+          content: content(publicRoomAvailabilityEnvelope),
+        },
+        ...errorResponses([400, 500], publicRoomAvailabilityErrorDescriptions, {
+          500: {
+            error: {
+              code: 'ROOM_POLICY_INVALID',
+              message: 'ROOM_POLICY_INVALID',
+            },
+          },
+        }),
+      },
+    },
+  },
   '/api/v1/rooms': {
     get: {
       tags: ['Rooms'],
