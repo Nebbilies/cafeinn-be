@@ -458,7 +458,9 @@ test("OpenAPI exposes protected program contracts and shared pagination", async 
     ].schema.required.sort(),
     ["input", "selectedDates"],
   );
-  assert.equal(recurring.post.responses[503], undefined);
+  assert.match(recurring.post.responses[503].description, /IMAGE_STORAGE_UNAVAILABLE/);
+  assert.ok(recurring.post.requestBody.content['multipart/form-data']);
+  assert.equal(document.paths['/api/v1/recurring-batches/preview'].post.responses[503], undefined);
   const responseSchema =
     document.paths["/api/v1/recurring-batches/preview"].post.responses[200]
       .content["application/json"].schema;

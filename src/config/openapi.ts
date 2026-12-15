@@ -13,6 +13,7 @@ import { eventSchedulePaths } from "./event-schedules-openapi.ts";
 import { eventBookingSecuritySchemes, eventReservationPaths } from "./event-reservations-openapi.ts";
 import { tablePaths } from "./tables-openapi.ts";
 import { roomPaths } from "./rooms-openapi.ts";
+import { preparationPaths } from "./preparation-queue-openapi.ts";
 
 export const openApiDocument = {
   openapi: "3.0.3",
@@ -68,6 +69,7 @@ export const openApiDocument = {
     ...eventReservationPaths,
     ...tablePaths,
     ...roomPaths,
+    ...preparationPaths,
     "/api/v1/health": {
       get: {
         tags: ["Health"],

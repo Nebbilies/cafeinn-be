@@ -133,6 +133,7 @@ export function addDemoMenu(data: DemoData, { at, meta }: DemoCalendar) {
         description: null,
         unitPrice: 25000 + (id % 8) * 5000,
         status: id === 29 ? "OUT_OF_STOCK" : menuStatus,
+        imageId: null,
         deletedAt: id === 30 ? at(-1) : null,
         ...meta(),
       });

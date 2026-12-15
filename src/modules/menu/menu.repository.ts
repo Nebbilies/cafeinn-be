@@ -3,7 +3,8 @@ import { escapeLike } from '../../common/utils/escape-like.ts';
 import type { Transaction } from '../../database/transaction.ts';
 import { Prisma } from '../../generated/prisma/client.ts';
 import type { z } from 'zod';
-import { maxMenuId, statusAuditDetails, type listCategoriesQuery, type listItemsQuery, type listStatusHistoryQuery } from './menu.schema.ts';
+import { imageUrl } from '../images/images.public.ts';
+import { maxMenuId, statusAuditDetails, type listCategoriesQuery, type listItemsQuery, type listStatusHistoryQuery, type publicMenuQuery } from './menu.schema.ts';
 
 export const menuCategoryFields = {
   id: true,
@@ -24,6 +25,8 @@ export const menuItemFields = {
   category: { select: categoryOptionFields },
   unitPrice: true,
   status: true,
+  imageId: true,
+  image: { select: { url: true } },
   createdAt: true,
   updatedAt: true,
   _count: { select: { orderItems: true } },
@@ -40,8 +43,8 @@ export function menuCategoryDto({ _count, ...fields }: CategoryRow) {
   return { ...fields, code: displayCode(fields.id), itemCount: _count.menuItems };
 }
 
-export function menuItemDto({ _count, ...fields }: ItemRow) {
-  return { ...fields, code: displayCode(fields.id), hasOrderHistory: _count.orderItems > 0 };
+export function menuItemDto({ _count, image, imageId: _imageId, ...fields }: ItemRow) {
+  return { ...fields, code: displayCode(fields.id), imageUrl: image ? imageUrl(image.url, 'menu') : null, hasOrderHistory: _count.orderItems > 0 };
 }
 
 function searchByNameOrCode(search: string | undefined) {
@@ -73,6 +76,33 @@ export function findCategoryOptions(tx: Transaction) {
 }
 
 const liveItems = { deletedAt: null, category: { deletedAt: null } } satisfies Prisma.MenuItemWhereInput;
+const visibleStatuses = ['AVAILABLE', 'OUT_OF_STOCK'] as const;
+
+export function findPublicMenuCategories(tx: Transaction) {
+  return tx.menuCategory.findMany({
+    where: { deletedAt: null, menuItems: { some: { deletedAt: null, status: { in: [...visibleStatuses] } } } },
+    select: categoryOptionFields, orderBy: listOrder('name.asc'),
+  });
+}
+
+export async function findPublicMenuItems(tx: Transaction, query: z.infer<typeof publicMenuQuery>) {
+  const where = {
+    ...liveItems, status: { in: [...visibleStatuses] }, categoryId: query.categoryId,
+    ...(query.search && { name: { contains: escapeLike(query.search) } }),
+  } satisfies Prisma.MenuItemWhereInput;
+  const total = await tx.menuItem.count({ where });
+  const rows = await tx.menuItem.findMany({
+    where, select: { id: true, name: true, category: { select: categoryOptionFields }, unitPrice: true, status: true, image: { select: { url: true } } },
+    orderBy: listOrder('name.asc'), skip: pageOffset(query), take: query.pageSize,
+  });
+  const itemUpdate = await tx.menuItem.aggregate({ _max: { updatedAt: true } });
+  const categoryUpdate = await tx.menuCategory.aggregate({ _max: { updatedAt: true } });
+  const updated = Math.max(itemUpdate._max.updatedAt?.getTime() ?? 0, categoryUpdate._max.updatedAt?.getTime() ?? 0);
+  return {
+    ...pageResult(rows.map(({ image, ...row }) => ({ ...row, code: displayCode(row.id), imageUrl: image ? imageUrl(image.url, 'menu') : null })), query, total),
+    catalogUpdatedAt: updated ? new Date(updated) : null,
+  };
+}
 
 export async function findMenuItems(tx: Transaction, query: z.infer<typeof listItemsQuery>) {
   const where = { ...liveItems, ...searchByNameOrCode(query.search), categoryId: query.categoryId, status: query.status };

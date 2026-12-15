@@ -5,6 +5,7 @@ import { disconnectDatabase, getPrisma } from '../src/database/prisma.ts';
 import { transaction } from '../src/database/transaction.ts';
 import { hashPassword } from '../src/modules/auth/auth-password.ts';
 import { resolveOrderMenuItems } from '../src/modules/menu/menu.public.ts';
+import { cloudinaryStore } from '../src/modules/images/cloudinary-store.ts';
 import { serve } from './support/http-fixture.ts';
 
 function isolatedDatabaseUrl(value: string | undefined) {
@@ -108,6 +109,52 @@ test('menu workflow on isolated MySQL', async (context) => {
     ]);
     assert.equal((await json(await request(`/categories/${coffee.id}`), 200)).itemCount, 2);
     assert.equal((await json(await request(`/categories/${coffee.id}`, 'DELETE'), 409)).error.code, 'MENU_CATEGORY_IN_USE');
+  });
+
+  await context.test('the public menu reads current prices and photos and a losing upload leaves the winning image intact', async (imageTest) => {
+    const dish = await json(await request('/items', 'POST', { name: 'Cacao BL050', categoryId: coffee.id, unitPrice: 45000 }), 201);
+    const imagePath = `${base}/menu/items/${dish.id}/image`;
+    const publicPath = `${base}/public/menu/items?search=Cacao&categoryId=${coffee.id}`;
+    const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+    const removed: string[] = [];
+    let notifySlow!: () => void;
+    let releaseSlow!: () => void;
+    const slowStarted = new Promise<void>((resolve) => { notifySlow = resolve; });
+    const release = new Promise<void>((resolve) => { releaseSlow = resolve; });
+    let slowId: string | undefined;
+    imageTest.mock.method(cloudinaryStore, 'upload', async (publicId: string) => {
+      if (!slowId) {
+        slowId = publicId;
+        notifySlow();
+        await release;
+      }
+      return `https://res.cloudinary.com/test/image/upload/v1/${publicId}.png`;
+    });
+    imageTest.mock.method(cloudinaryStore, 'remove', async (publicId: string) => { removed.push(publicId); });
+    const upload = (cookie: string) => fetch(imagePath, { method: 'PUT', headers: { cookie, 'content-type': 'image/png' }, body: png });
+    assert.equal((await upload(sales)).status, 403);
+    const inFlight = upload(admin);
+    try {
+      await Promise.race([slowStarted, inFlight.then(() => assert.fail('Upload stopped before provider')),
+        new Promise<never>((_resolve, reject) => AbortSignal.timeout(5000).addEventListener('abort', () => reject(new Error('Upload did not reach provider')), { once: true }))]);
+      const winner = await json(await upload(secondAdmin), 200);
+      const published = (await json(await fetch(publicPath), 200)).items;
+      assert.deepEqual(published.map((item: { id: number }) => item.id), [dish.id]);
+      assert.equal(published[0].unitPrice, 45000);
+      assert.equal(published[0].imageUrl, winner.imageUrl);
+      assert.ok(!('hasOrderHistory' in published[0]));
+      releaseSlow();
+      assert.equal((await json(await inFlight, 409)).error.code, 'IMAGE_CHANGED');
+      assert.deepEqual(removed, [slowId]);
+      assert.equal((await json(await fetch(publicPath), 200)).items[0].imageUrl, winner.imageUrl);
+      assert.equal((await json(await request(`/items/${dish.id}/status`, 'PATCH', { status: 'OUT_OF_STOCK' }), 200)).status, 'OUT_OF_STOCK');
+      assert.equal((await json(await fetch(publicPath), 200)).items[0].status, 'OUT_OF_STOCK');
+      assert.equal((await json(await request(`/items/${dish.id}/status`, 'PATCH', { status: 'DISCONTINUED' }), 200)).status, 'DISCONTINUED');
+      assert.deepEqual((await json(await fetch(publicPath), 200)).items, []);
+    } finally {
+      releaseSlow();
+      await inFlight.catch(() => {});
+    }
   });
 
   await context.test('price snapshots survive changes and unavailable items fail server-side', async () => {

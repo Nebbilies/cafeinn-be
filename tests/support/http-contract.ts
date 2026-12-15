@@ -116,7 +116,7 @@ export function openApiStaffOnlyOperations<
       detail as Record<string, StaffProtectedOperation | undefined>
     )[method];
     assert.ok(operation, `${method.toUpperCase()} ${path}`);
-    assert.deepEqual(operation.security, [{ staffCookie: [] }]);
+    assert.deepEqual(operation.security, [{ staffCookie: [] }], `${method.toUpperCase()} ${path}`);
   }
   return detail as TDocument['paths'][string];
 }

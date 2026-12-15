@@ -2,6 +2,9 @@ import { ApiError } from "../../common/api-error.ts";
 import { audit } from "../../common/audit/audit.ts";
 import { transaction } from "../../database/transaction.ts";
 import { authorize } from "../auth/auth.service.ts";
+import type { ImageInput } from "../images/image-input.ts";
+import { resolveCover } from "../images/images.public.ts";
+import { saveWithProgramCover } from "./program-cover.ts";
 import { TIME_ANCHOR_DATE } from "../../common/constants/time.constants.ts";
 import {
   EVENTS_MANAGE_PERMISSION,
@@ -35,8 +38,8 @@ export function preview(token: string, rawInput: BatchInput) {
   });
 }
 
-export function create(token: string, request: CreateBatch) {
-  return transaction(async (tx) => {
+export function create(token: string, request: CreateBatch, image?: ImageInput) {
+  return saveWithProgramCover(token, image, request.input.coverImageUrl, (upload) => transaction(async (tx) => {
     const actor = await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
     const input = normalizeBatch(request.input);
     const selectedRows = selectedOccurrences(input, request.selectedDates);
@@ -48,6 +51,7 @@ export function create(token: string, request: CreateBatch) {
     if (chosen.some((row) => row.conflictProgramIds.length > 0)) {
       throw new ApiError(409, "PREVIEW_STALE");
     }
+    const cover = await resolveCover(tx, input.coverImageUrl, upload);
     const batch = await tx.recurringBatch.create({
       data: {
         fromDate: new Date(input.fromDate),
@@ -65,7 +69,7 @@ export function create(token: string, request: CreateBatch) {
           areaId: input.areaId,
           name: input.name,
           description: input.description,
-          coverImageUrl: input.coverImageUrl,
+          ...cover,
           kind: PROGRAM_KINDS.RECURRING,
           status: PROGRAM_STATUSES.DRAFT,
           startsAt: occurrence.startsAt,
@@ -95,7 +99,7 @@ export function create(token: string, request: CreateBatch) {
       details: result,
     });
     return result;
-  });
+  }));
 }
 
 export function detail(token: string, id: number) {

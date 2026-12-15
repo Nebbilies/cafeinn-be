@@ -33,9 +33,11 @@ import { MAX_SCHEDULE_DRAFT_BODY_BYTES } from "./modules/event-schedules/constan
 import { expensesRoutes } from "./modules/expenses/expenses.routes.ts";
 import { profitReportsRoutes } from "./modules/profit-reports/profit-reports.routes.ts";
 import { menuRoutes } from "./modules/menu/menu.routes.ts";
+import { publicMenuRoutes } from "./modules/menu/public-menu.routes.ts";
 import { serviceAreaRoutes } from "./modules/tables/service-areas.routes.ts";
 import { diningTableRoutes } from "./modules/tables/dining-tables.routes.ts";
 import { roomRoutes } from "./modules/rooms/rooms.routes.ts";
+import { preparationRoutes } from "./modules/preparation-queue/preparation-queue.routes.ts";
 import {
   eventBookingErrorHandler, publicEventBookingRoutes, staffEventBookingRoutes,
 } from "./modules/event-reservations/event-reservations.routes.ts";
@@ -143,6 +145,7 @@ export function createApp({
       "/api/v1/areas",
       "/api/v1/tables",
       "/api/v1/rooms",
+      "/api/v1/preparation-queue",
     ],
     trustedWrites(new Set([staffOrigin])),
   );
@@ -173,9 +176,11 @@ export function createApp({
   app.use("/api/v1/expenses", expensesRoutes);
   app.use("/api/v1/profit-reports", profitReportsRoutes);
   app.use("/api/v1/menu", menuRoutes);
+  app.use("/api/v1/public/menu", publicMenuRoutes);
   app.use("/api/v1/areas", serviceAreaRoutes);
   app.use("/api/v1/tables", diningTableRoutes);
   app.use("/api/v1/rooms", roomRoutes);
+  app.use("/api/v1/preparation-queue", preparationRoutes);
   app.use((_request, response) => {
     response
       .status(404)

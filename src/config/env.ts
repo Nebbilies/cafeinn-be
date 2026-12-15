@@ -25,6 +25,10 @@ const environmentSchema = z.object({
   EVENT_BOOKING_ORIGIN: trustedOriginSchema.optional(),
   PUBLIC_APP_ORIGIN: trustedOriginSchema.optional(),
   DATABASE_URL: databaseUrlSchema.optional(),
+  CLOUDINARY_URL: z.url().refine((value) => {
+    const url = new URL(value);
+    return url.protocol === 'cloudinary:' && !!url.hostname && !!url.username && !!url.password;
+  }).optional(),
 });
 
 export type Environment = z.infer<typeof environmentSchema>;
