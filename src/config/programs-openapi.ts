@@ -56,6 +56,7 @@ const program = z.object({
   startsAt: timestamp,
   endsAt: timestamp,
   status: z.enum(PROGRAM_STATUSES),
+  publicationState: z.enum(["PUBLISHED", "UPDATING", "CANCELLED"]).nullable(),
   recurringBatchId: z.int().nullable(),
   publishedScheduleVersionId: z.int().nullable(),
   createdAt: timestamp,

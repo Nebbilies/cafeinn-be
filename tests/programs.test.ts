@@ -17,6 +17,7 @@ import {
 } from "../src/modules/programs/recurrence.ts";
 import { overlaps, validInterval } from "../src/common/utils/time-interval.ts";
 import { selectedOccurrences } from "../src/modules/programs/recurring-input.ts";
+import { programDto, type StoredProgram } from "../src/modules/programs/programs.repository.ts";
 
 const special = {
   areaId: 2,
@@ -436,6 +437,26 @@ test("malformed or disallowed cover URLs return 400 across program and batch rou
   }
 });
 
+test("staff programs expose the publication state without exposing the disruption timestamp", () => {
+  const startsAt = new Date("2027-03-19T12:30:00Z");
+  const endsAt = new Date("2027-03-19T13:30:00Z");
+  const program: StoredProgram = {
+    id: 1, areaId: 2, kind: "RECURRING", status: "DRAFT",
+    name: "Acoustic", description: "Live acoustic music", revision: 1,
+    startsAt, endsAt, createdAt: startsAt, updatedAt: startsAt,
+    coverImageId: null, coverImageUrl: null, recurringBatchId: null,
+    publishedScheduleVersionId: null, scheduleDisruptedAt: null, specialEvent: null,
+  };
+
+  assert.equal(programDto(program).publicationState, null);
+  assert.equal(programDto({ ...program, status: "PUBLISHED" }).publicationState, "PUBLISHED");
+  const updating = programDto({ ...program, status: "PUBLISHED", scheduleDisruptedAt: startsAt });
+  assert.equal(updating.publicationState, "UPDATING");
+  assert.equal(updating.bookingAllowed, false);
+  assert.equal(Object.hasOwn(updating, "scheduleDisruptedAt"), false);
+  assert.equal(programDto({ ...program, status: "CANCELLED" }).publicationState, "CANCELLED");
+});
+
 test("OpenAPI exposes protected program contracts and shared pagination", async (context) => {
   const base = await serve(createApp(), context);
   const document = await (await fetch(base + "/api-docs.json")).json();
@@ -445,7 +466,16 @@ test("OpenAPI exposes protected program contracts and shared pagination", async 
     collection.post.responses[201].content["application/json"].schema.properties
       .revision,
   );
-  assert.ok(document.paths["/api/v1/programs/{id}"].delete.requestBody);
+  const detail = document.paths["/api/v1/programs/{id}"];
+  assert.ok(detail.delete.requestBody);
+  const listItem = collection.get.responses[200].content["application/json"].schema.properties.items.items;
+  const detailSchema = detail.get.responses[200].content["application/json"].schema;
+  for (const schema of [listItem, detailSchema]) {
+    assert.ok(schema.required.includes("publicationState"));
+    assert.deepEqual(schema.properties.publicationState, {
+      type: "string", enum: ["PUBLISHED", "UPDATING", "CANCELLED"], nullable: true,
+    });
+  }
   assert.equal(
     document.paths["/api/v1/recurring-batches"].post.responses[200],
     undefined,
