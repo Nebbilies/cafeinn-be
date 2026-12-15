@@ -6,6 +6,7 @@ import {
   type SpecialEvent,
 } from "../../generated/prisma/client.ts";
 import type { Transaction } from "../../database/transaction.ts";
+import { publicationStateFor } from "../event-schedules/event-schedules.public.ts";
 import type { ProgramList } from "./programs.schema.ts";
 import { holdUntil } from "./recurrence.ts";
 import { bookingAllowedFor } from "./program-booking-policy.ts";
@@ -31,6 +32,7 @@ export function programDto(row: StoredProgram) {
     startsAt: row.startsAt.toISOString(),
     endsAt: row.endsAt.toISOString(),
     status: row.status,
+    publicationState: row.status === PROGRAM_STATUSES.DRAFT ? null : publicationStateFor(row),
     recurringBatchId: row.recurringBatchId,
     publishedScheduleVersionId: row.publishedScheduleVersionId,
     createdAt: row.createdAt.toISOString(),
