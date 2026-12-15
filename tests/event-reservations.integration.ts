@@ -1,0 +1,432 @@
+import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
+import test from "node:test";
+import mariadb from "mariadb";
+import { createApp } from "../src/app.ts";
+import { createDatabaseOptions } from "../src/database/connection-options.ts";
+import { disconnectDatabase, getPrisma } from "../src/database/prisma.ts";
+import { transaction, type Transaction } from "../src/database/transaction.ts";
+import { hashPassword } from "../src/modules/auth/auth-password.ts";
+import { reconcileEventBookings } from "../src/modules/event-reservations/event-reservation-expiry.service.ts";
+import { bookingCode } from "../src/modules/event-reservations/utils/booking-identity.ts";
+import { dueEventIds } from "../src/modules/event-reservations/event-reservations.repository.ts";
+import { findEventSeatUsage, lockProgramContext } from "../src/modules/programs/programs.public.ts";
+import { serve } from "./support/http-fixture.ts";
+import { isolatedTestDatabaseUrl } from "./support/test-database.ts";
+
+const target = isolatedTestDatabaseUrl(process.env.EVENT_BOOKING_TEST_DATABASE_URL, "EVENT_BOOKING_TEST_DATABASE_URL", "cafeinn_bl052_");
+process.env.DATABASE_URL = target;
+process.env.EVENT_BOOKING_SECRET = "booking-integration-test-only-key";
+
+type HttpResult = { status: number; body: {
+  error: { code: string };
+  challenge: string;
+  accessToken: string;
+  booking: { bookingCode: string; bookingId: number; heldGuestCount: number };
+  deliveryStatus: string;
+  currentTerms: { surchargePerPerson: number; termsToken: string };
+  items: { bookingCode: string; bookingId: number }[];
+  pagination: { totalItems: number };
+  heldGuestCount: number;
+  status: string;
+} };
+
+function lockSignal() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+async function waitAtLock(signal: Promise<void>, worker: Promise<{ status: number }>) {
+  await Promise.race([
+    signal,
+    worker.then(({ status }) => { throw new Error("Request returned " + status + " before reaching the area lock."); }),
+    delay(5000, undefined, { ref: false }).then(() => { throw new Error("Request did not reach the area lock."); }),
+  ]);
+}
+
+async function raceAtAreaLock<T extends { status: number }>(areaId: number, operations: [() => Promise<T>, () => Promise<T>]) {
+  const db = getPrisma();
+  const original = db.$transaction;
+  const blocker = await mariadb.createConnection(createDatabaseOptions(target));
+  const first = lockSignal();
+  const second = lockSignal();
+  const signals = [first, second];
+  const workers: Promise<T>[] = [];
+  let matches = 0;
+  type Work = (tx: Transaction) => Promise<unknown>;
+  const run = original.bind(db) as (work: Work, options?: unknown) => Promise<unknown>;
+  try {
+    await blocker.beginTransaction();
+    await blocker.query("SELECT id FROM service_areas WHERE id = ? FOR UPDATE", [areaId]);
+    db.$transaction = ((work: Work, options?: unknown) => run((tx) => work(new Proxy(tx, {
+      get(object, property, receiver) {
+        if (property !== "$queryRaw") return Reflect.get(object, property, receiver);
+        return (sql: TemplateStringsArray, ...values: unknown[]) => {
+          const result = object.$queryRaw(sql, ...values);
+          if (sql.join("").includes("FROM service_areas") && sql.join("").includes("FOR UPDATE")) signals[matches++]?.resolve();
+          return result;
+        };
+      },
+    })), options)) as typeof db.$transaction;
+    workers.push(operations[0]());
+    await waitAtLock(first.promise, workers[0]);
+    workers.push(operations[1]());
+    await waitAtLock(second.promise, workers[1]);
+    await blocker.commit();
+    return await Promise.all(workers);
+  } finally {
+    db.$transaction = original;
+    try {
+      await blocker.end();
+    } finally {
+      await Promise.allSettled(workers);
+    }
+  }
+}
+
+test("BL-052 reservations use the published program and enforce the shared capacity and lifecycle on MySQL", async (context) => {
+  const db = getPrisma();
+  context.after(disconnectDatabase);
+  assert.equal(await db.program.count(), 0, "Use an empty isolated schema.");
+  assert.equal(await db.employee.count(), 0);
+  const area = await db.serviceArea.create({ data: { name: "Booking venue", kind: "ACOUSTIC", status: "ACTIVE" } });
+  const permission = await db.permission.create({ data: { code: "events.manage" } });
+  const eventRole = await db.role.create({ data: {
+    name: "EVENT_STAFF", rolePermissions: { create: { permissionId: permission.id } },
+  } });
+  const salesRole = await db.role.create({ data: { name: "SALES_STAFF" } });
+  const password = "test-Reservation-052";
+  const passwordHash = await hashPassword(password);
+  const operators = await Promise.all([eventRole, salesRole, eventRole].map((role, index) => db.employee.create({
+    data: { username: role.name + index, fullName: role.name, email: role.name + index + "@example.test", passwordHash, status: "ACTIVE",
+      employeeRoles: { create: { roleId: role.id } } },
+  })));
+
+  const emails: { to: string; subject: string; text: string }[] = [];
+  let failConfirmation = false;
+  const base = await serve(createApp({
+    trustedProxyIp: "127.0.0.1",
+    bookingMailer: async (mail) => {
+      if (failConfirmation && mail.subject.includes("SK-"))
+        throw Object.assign(new Error("Test SMTP refusal"), { code: "ECONNREFUSED" });
+      emails.push(mail);
+    },
+  }), context);
+  const publicRoot = "/api/v1/public/event-bookings";
+  const publicProgram = (id: number) => "/api/v1/public/programs/" + id;
+  const staffBookings = (id: number) => "/api/v1/programs/" + id + "/bookings";
+  let proxyAddress = 1;
+  const senderAddresses = new Map<string, string>();
+
+  async function post(path: string, input: unknown, headers: Record<string, string> = {}): Promise<HttpResult> {
+    const response = await fetch(base + path, {
+      method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(input),
+    });
+    return { status: response.status, body: await response.json() };
+  }
+  function requestOtp(input: { action: "CREATE"; programId: number; booking: { email: string } } | { action: "MANAGE"; email: string }) {
+    const email = input.action === "CREATE" ? input.booking.email : input.email;
+    let address = senderAddresses.get(email);
+    if (!address) {
+      address = "198.51.100." + proxyAddress++;
+      senderAddresses.set(email, address);
+    }
+    return post(publicRoot + "/verification/request", input, { "x-forwarded-for": address });
+  }
+  async function login(identifier: string) {
+    const response = await fetch(base + "/api/v1/auth/login", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ identifier, password }),
+    });
+    assert.equal(response.status, 200);
+    return { cookie: response.headers.get("set-cookie")!.split(";")[0] };
+  }
+  const [staff, sales, secondStaff] = await Promise.all(operators.map((operator) => login(operator.username)));
+  const startsAt = new Date(Date.now() + 24 * 3_600_000);
+  const endsAt = new Date(startsAt.getTime() + 3_600_000);
+  const fixture = async (name: string, capacityLimit = 8, cutoff = startsAt, status: "PUBLISHED" | "DRAFT" = "PUBLISHED") => {
+    const row = await db.program.create({ data: {
+      name, areaId: area.id, kind: "SPECIAL", status, startsAt, endsAt,
+      specialEvent: { create: { capacityLimit, surchargePerPerson: 40_000, holdMinutes: 30,
+        registrationDeadline: startsAt, cancellationDeadline: cutoff } },
+    } });
+    if (status === "PUBLISHED") {
+      const version = await db.scheduleVersion.create({ data: { programId: row.id, version: 1, status: "PUBLISHED" } });
+      await db.program.update({ where: { id: row.id }, data: { publishedScheduleVersionId: version.id } });
+    }
+    return row;
+  };
+
+  async function terms(id: number) {
+    const response = await fetch(base + publicProgram(id) + "/booking-terms");
+    assert.equal(response.status, 200);
+    return response.json();
+  }
+  async function intent(id: number, extra: Record<string, unknown> = {}) {
+    return { contactName: "Guest Representative", phone: "090 123 4567", guestCount: 1, termsToken: (await terms(id)).termsToken, ...extra };
+  }
+  async function codeFor(input: { action: "CREATE"; programId: number; booking: { email: string } } | { action: "MANAGE"; email: string }) {
+    const address = input.action === "CREATE" ? input.booking.email : input.email;
+    const response = await requestOtp(input);
+    assert.equal(response.status, 202, JSON.stringify(response.body));
+    const mail = emails.findLast(({ to, subject }) => to === address.toLowerCase() && subject.includes("xác thực"));
+    assert.ok(mail);
+    assert.doesNotMatch(JSON.stringify(response.body), /"code":/);
+    const code = /\b\d{6}\b/.exec(mail.text)?.[0];
+    assert.ok(code);
+    return { challenge: response.body.challenge, code };
+  }
+  async function getGuestAccess(email: string) {
+    const proof = await codeFor({ action: "MANAGE", email });
+    const response = await post(publicRoot + "/verification/confirm", { email, ...proof });
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    return { authorization: "Bearer " + response.body.accessToken };
+  }
+  function error(result: HttpResult, status: number, code: string) {
+    assert.equal(result.status, status, JSON.stringify(result.body));
+    assert.equal(result.body.error.code, code);
+  }
+  async function addBooking(programId: number, data: { guests: number; arrived?: number; holdUntil?: Date; email?: string; phone?: string }) {
+    const row = await db.eventBooking.create({ data: {
+      specialEventId: programId, guestCount: data.guests, holdUntil: data.holdUntil ?? endsAt,
+      channel: "STAFF_ASSISTED", status: data.arrived ? "PARTIALLY_ARRIVED" : "HELD", contactName: "Fixture Guest",
+      email: data.email, phone: data.phone,
+    } });
+    if (data.arrived) await db.eventAttendance.create({ data: {
+      specialEventId: programId, eventBookingId: row.id, eventCheckIns: { create: { guestCount: data.arrived } },
+    } });
+    return row;
+  }
+
+  await context.test("email OTP scope, single use, SMTP refusal and verified resend", async () => {
+    const event = await fixture("Online OTP");
+    const draft = await fixture("Hidden Draft", 8, startsAt, "DRAFT");
+    const hidden = await fetch(base + publicProgram(draft.id) + "/booking-terms");
+    const missing = await fetch(base + publicProgram(2147483647) + "/booking-terms");
+    assert.equal(hidden.status, 404);
+    assert.equal(missing.status, hidden.status);
+    assert.deepEqual(await missing.json(), await hidden.json());
+    const email = "guest-online@example.test";
+    const booking = { ...await intent(event.id), email };
+    const verification = await codeFor({ action: "CREATE", programId: event.id, booking });
+    const createPath = publicProgram(event.id) + "/bookings";
+    const hiddenCreation = await post(publicProgram(draft.id) + "/bookings", { ...booking, ...verification });
+    error(hiddenCreation, 404, "EVENT_BOOKING_EVENT_NOT_FOUND");
+    assert.deepEqual(await post(publicProgram(2147483647) + "/bookings", { ...booking, ...verification }), hiddenCreation);
+    assert.equal(await db.eventBooking.count({ where: { specialEventId: event.id } }), 0);
+    error(await post(publicRoot + "/verification/confirm", { email, ...verification }), 400, "INVALID_BOOKING_CODE");
+    error(await post(createPath, { ...booking, guestCount: 2, ...verification }), 400, "INVALID_BOOKING_CODE");
+    assert.equal((await db.verificationCode.findFirstOrThrow({ where: { recipientEmail: email } })).failedAttempts, 2);
+    failConfirmation = true;
+    let created: HttpResult;
+    try {
+      created = await post(createPath, { ...booking, ...verification });
+    } finally {
+      failConfirmation = false;
+    }
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    assert.equal(created.body.deliveryStatus, "FAILED");
+    assert.equal(created.body.booking.heldGuestCount, 1);
+    assert.equal((await db.eventBooking.findFirstOrThrow({ where: { specialEventId: event.id } })).phone, "84901234567");
+    const code = created.body.booking.bookingCode;
+    error(await post(createPath, { ...booking, ...verification }), 400, "INVALID_BOOKING_CODE");
+    error(await requestOtp({ action: "MANAGE", email }), 429, "RATE_LIMITED");
+    await db.verificationCode.updateMany({ where: { recipientEmail: email }, data: { createdAt: new Date(Date.now() - 61_000) } });
+    const access = await getGuestAccess(email);
+    const stranger = await getGuestAccess("stranger@example.test");
+    error(await post(publicRoot + "/cancel", { bookingCode: code }, stranger), 404, "EVENT_BOOKING_NOT_FOUND");
+    assert.deepEqual((await post(publicRoot + "/lookup", {}, stranger)).body.items, []);
+    const lookup = await post(publicRoot + "/lookup", {}, access);
+    assert.equal(lookup.body.pagination.totalItems, 1);
+    assert.equal(lookup.body.items[0].bookingCode, code);
+    const resent = await post(publicRoot + "/resend", { bookingCode: code }, access);
+    assert.deepEqual(resent, { status: 200, body: { deliveryStatus: "SENT" } });
+    assert.equal(await db.eventBooking.count({ where: { specialEventId: event.id } }), 1);
+    const cancelled = await post(publicRoot + "/cancel", { bookingCode: code }, access);
+    assert.equal(cancelled.body.status, "CANCELLED");
+    assert.equal(cancelled.body.heldGuestCount, 0);
+    assert.deepEqual((await post(publicRoot + "/cancel", { bookingCode: code }, access)).body, cancelled.body);
+    const records = await db.auditLog.findMany({ where: { entityType: "EventBooking" }, orderBy: { id: "asc" } });
+    assert.deepEqual(records.map((row) => row.action), ["BOOKING_CREATED", "BOOKING_CANCELLED"]);
+    assert.doesNotMatch(JSON.stringify(records.map((row) => row.details)), /guest-online|0901234567/);
+  });
+
+  await context.test("OTP expiry, exhausted attempts and committed issuance cooldown", async () => {
+    const expiredEmail = "expired@example.test";
+    const expired = await codeFor({ action: "MANAGE", email: expiredEmail });
+    await db.verificationCode.updateMany({ where: { recipientEmail: expiredEmail }, data: { expiresAt: new Date(Date.now() - 1000) } });
+    error(await post(publicRoot + "/verification/confirm", { email: expiredEmail, ...expired }), 400, "INVALID_BOOKING_CODE");
+    const limitedEmail = "attempts@example.test";
+    const limited = await codeFor({ action: "MANAGE", email: limitedEmail });
+    await db.verificationCode.updateMany({ where: { recipientEmail: limitedEmail }, data: { failedAttempts: 5 } });
+    error(await post(publicRoot + "/verification/confirm", { email: limitedEmail, ...limited }), 400, "INVALID_BOOKING_CODE");
+    const racedEmail = "cooldown@example.test";
+    const results = await Promise.all([1, 2].map(() => requestOtp({ action: "MANAGE", email: racedEmail })));
+    assert.deepEqual(results.map(({ status }) => status).sort((left, right) => left - right), [202, 429]);
+    assert.equal(await db.verificationCode.count({ where: { recipientEmail: racedEmail } }), 1);
+  });
+
+  await context.test("staff create, legacy contacts, scoped lookup and cancellation after the guest deadline", async () => {
+    const event = await fixture("Staff", 8, new Date(Date.now() - 1000));
+    const another = await fixture("Different event");
+    const legacy = await addBooking(event.id, { guests: 1, email: " Legacy@example.test ", phone: "090-123-4567" });
+    const path = staffBookings(event.id);
+    const request = { ...await intent(event.id), guestConfirmed: true };
+    error(await post(path, request, sales), 403, "FORBIDDEN");
+    error(await post(path, request, staff), 409, "EVENT_BOOKING_DUPLICATE");
+    error(await post(path, { ...request, email: "staff-created@example.test" }, staff), 409, "EVENT_BOOKING_DUPLICATE");
+    const created = await post(path, { ...request, email: "legacy@example.test", phone: "0912345678" }, staff);
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    const byPhone = await post(path + "/lookup", { search: { by: "PHONE", value: "+84(90)123-4567" }, pageSize: 1 }, staff);
+    assert.equal(byPhone.body.pagination.totalItems, 1);
+    assert.equal(byPhone.body.items[0].bookingId, legacy.id);
+    const beyond = await post(path + "/lookup", { search: { by: "PHONE", value: "0901234567" }, page: 3, pageSize: 1 }, staff);
+    assert.deepEqual(beyond.body, { items: [], pagination: { page: 3, pageSize: 1, totalItems: 1, totalPages: 1 } });
+    const access = await getGuestAccess("legacy@example.test");
+    const code = bookingCode(legacy.id);
+    error(await post(publicRoot + "/cancel", { bookingCode: code }, access), 409, "BOOKING_CANCELLATION_CLOSED");
+    error(await post(staffBookings(another.id) + "/cancel", { bookingCode: code, reason: "Request" }, staff), 404, "EVENT_BOOKING_NOT_FOUND");
+    const cancelled = await post(path + "/cancel", { bookingCode: code, reason: "Caller requested cancellation" }, staff);
+    assert.equal(cancelled.body.status, "CANCELLED");
+    const replacement = await post(path, { ...request, email: "LEGACY@example.test" }, staff);
+    assert.equal(replacement.status, 201, JSON.stringify(replacement.body));
+    const audit = await db.auditLog.findFirstOrThrow({ where: { action: "BOOKING_CANCELLED", employeeId: operators[0].id } });
+    assert.deepEqual(audit.entityKey, { id: legacy.id });
+  });
+
+  await context.test("changed terms and failed audit preserve the verified booking attempt", async () => {
+    const event = await fixture("Terms and rollback");
+    const original = { ...await intent(event.id), email: "old-terms@example.test" };
+    const proof = await codeFor({ action: "CREATE", programId: event.id, booking: original });
+    await db.specialEvent.update({ where: { programId: event.id }, data: { surchargePerPerson: 50_000 } });
+    const path = publicProgram(event.id) + "/bookings";
+    const changed = await post(path, { ...original, ...proof });
+    error(changed, 409, "EVENT_BOOKING_TERMS_CHANGED");
+    assert.equal(changed.body.currentTerms.surchargePerPerson, 50_000);
+    assert.notEqual(changed.body.currentTerms.termsToken, original.termsToken);
+    assert.equal(await db.eventBooking.count({ where: { specialEventId: event.id } }), 0);
+
+    const booking = { ...await intent(event.id), email: "rollback@example.test" };
+    const rollbackProof = await codeFor({ action: "CREATE", programId: event.id, booking });
+    const auditCount = await db.auditLog.count({ where: { action: "BOOKING_CREATED" } });
+    const connection = await mariadb.createConnection(createDatabaseOptions(target));
+    let transactionError: unknown;
+    const originalTransaction = db.$transaction;
+    db.$transaction = (async (...args: Parameters<typeof db.$transaction>) => {
+      try {
+        return await originalTransaction.apply(db, args);
+      } catch (cause) {
+        transactionError = cause;
+        throw cause;
+      }
+    }) as typeof db.$transaction;
+    try {
+      await connection.query("CREATE TRIGGER bl052_rollback BEFORE INSERT ON audit_logs FOR EACH ROW BEGIN IF NEW.action = 'BOOKING_CREATED' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'BL052 test rollback'; END IF; END");
+      const failed = await post(path, { ...booking, ...rollbackProof });
+      error(failed, 500, "INTERNAL_ERROR");
+      assert.doesNotMatch(JSON.stringify(failed.body), /BL052 test rollback/);
+      assert.ok(transactionError instanceof Error);
+      assert.match(transactionError.message, /BL052 test rollback/);
+      assert.equal(await db.eventBooking.count({ where: { specialEventId: event.id } }), 0);
+      assert.equal(await db.auditLog.count({ where: { action: "BOOKING_CREATED" } }), auditCount);
+    } finally {
+      db.$transaction = originalTransaction;
+      try {
+        await connection.query("DROP TRIGGER IF EXISTS bl052_rollback");
+      } finally {
+        await connection.end();
+      }
+    }
+    assert.equal((await post(path, { ...booking, ...rollbackProof })).status, 201);
+    assert.equal(await db.eventBooking.count({ where: { specialEventId: event.id } }), 1);
+    assert.equal(await db.auditLog.count({ where: { action: "BOOKING_CREATED" } }), auditCount + 1);
+  });
+
+  await context.test("competing online and assisted writers serialize capacity and customer identity", async () => {
+    async function expectConflict(event: Awaited<ReturnType<typeof fixture>>, phone: string, code: string) {
+      const email = "race-" + event.id + "@example.test";
+      const booking = { ...await intent(event.id), email };
+      const proof = await codeFor({ action: "CREATE", programId: event.id, booking });
+      const staffInput = { ...await intent(event.id, { phone, email: "staff-" + event.id + "@example.test" }), guestConfirmed: true };
+      const results = await raceAtAreaLock(area.id, [
+        () => post(publicProgram(event.id) + "/bookings", { ...booking, ...proof }),
+        () => post(staffBookings(event.id), staffInput, staff),
+      ]);
+      const rejected = results.find((result) => result.status !== 201);
+      assert.ok(rejected);
+      error(rejected, 409, code);
+      assert.equal(await db.eventBooking.count({ where: { specialEventId: event.id } }), 1);
+    }
+    await expectConflict(await fixture("Last place", 1), "0912345678", "EVENT_CAPACITY_EXCEEDED");
+    await expectConflict(await fixture("Duplicate race", 3), "+84 90 123 4567", "EVENT_BOOKING_DUPLICATE");
+  });
+
+  await context.test("partial check-ins survive locked cancellation, expiry and no-show reconciliation", async () => {
+    const event = await fixture("Partial arrival");
+    const holdUntil = new Date(startsAt.getTime() + 30 * 60_000);
+    const partial = await addBooking(event.id, { guests: 5, arrived: 2, holdUntil });
+    const absent = await addBooking(event.id, { guests: 3, holdUntil });
+    const path = staffBookings(event.id);
+    error(await post(path + "/cancel", { bookingCode: bookingCode(partial.id), reason: "Request" }, staff), 409, "BOOKING_ALREADY_CHECKED_IN");
+    const usage = (time: Date) => transaction(async (tx) => (await findEventSeatUsage(tx, [event.id], time)).get(event.id));
+    assert.deepEqual(await usage(new Date(holdUntil.getTime() - 1)), { arrived: 2, held: 6 });
+    assert.deepEqual(await usage(holdUntil), { arrived: 2, held: 0 });
+    const due = (time: Date) => transaction((tx) => dueEventIds(tx, time, event.id - 1));
+    assert.deepEqual(await due(holdUntil), [{ programId: event.id }]);
+    assert.equal(await reconcileEventBookings(event.id, () => holdUntil), 2);
+    assert.equal(await reconcileEventBookings(event.id, () => holdUntil), 0);
+    assert.equal(await reconcileEventBookings(event.id, () => endsAt), 1);
+    assert.equal(await reconcileEventBookings(event.id, () => endsAt), 0);
+    assert.deepEqual(await due(endsAt), []);
+    const states = await db.eventBooking.findMany({ where: { id: { in: [partial.id, absent.id] } }, orderBy: { id: "asc" } });
+    assert.deepEqual(states.map(({ status }) => status), ["HOLD_EXPIRED", "NO_SHOW"]);
+    assert.deepEqual(await usage(endsAt), { arrived: 2, held: 0 });
+    const audit = await db.auditLog.findMany({ where: {
+      action: "BOOKING_HOLD_RELEASED", details: { path: "$.programId", equals: event.id },
+    } });
+    assert.equal(audit.length, 2);
+  });
+
+  await context.test("reservation creation serializes with BL-049 event cancellation", async () => {
+    const event = await fixture("Cancelled during a reservation");
+    const request = { ...await intent(event.id), guestConfirmed: true };
+    const results = await raceAtAreaLock(area.id, [
+      () => post(staffBookings(event.id), request, staff),
+      () => post("/api/v1/programs/" + event.id + "/cancel", { programRevision: event.revision, reason: "Test cancellation" }, secondStaff),
+    ]);
+    assert.equal(results[1].status, 200, JSON.stringify(results[1].body));
+    if (results[0].status !== 201) error(results[0], 409, "EVENT_REGISTRATION_CLOSED");
+    const bookings = await db.eventBooking.findMany({ where: { specialEventId: event.id } });
+    assert.equal(bookings.length, results[0].status === 201 ? 1 : 0);
+    assert.ok(bookings.every(({ status }) => status === "CANCELLED"));
+  });
+
+  await context.test("cancellation and a check-in fixture serialize on the same lock", async () => {
+    const event = await fixture("Cancellation versus first arrival");
+    const booking = await addBooking(event.id, { guests: 3 });
+    const [cancellation, admission] = await raceAtAreaLock<{ status: number }>(area.id, [
+      () => post(staffBookings(event.id) + "/cancel", { bookingCode: bookingCode(booking.id), reason: "Request" }, staff),
+      () => transaction(async (tx) => {
+        await lockProgramContext(tx, event.id);
+        const current = await tx.eventBooking.findUniqueOrThrow({ where: { id: booking.id } });
+        if (current.status !== "HELD") return { status: 409 };
+        await tx.eventAttendance.create({ data: {
+          specialEventId: event.id, eventBookingId: booking.id, eventCheckIns: { create: { guestCount: 1 } },
+        } });
+        await tx.eventBooking.update({ where: { id: booking.id }, data: { status: "PARTIALLY_ARRIVED" } });
+        return { status: 201 };
+      }),
+    ]);
+    const current = await db.eventBooking.findUniqueOrThrow({ where: { id: booking.id }, include: { eventAttendance: true } });
+    if (cancellation.status === 200) {
+      assert.equal(admission.status, 409);
+      assert.equal(current.status, "CANCELLED");
+      assert.equal(current.eventAttendance, null);
+    } else {
+      assert.equal(cancellation.status, 409);
+      assert.equal(admission.status, 201);
+      assert.equal(current.status, "PARTIALLY_ARRIVED");
+      assert.ok(current.eventAttendance);
+    }
+  });
+});

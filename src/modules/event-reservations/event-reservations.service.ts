@@ -1,0 +1,159 @@
+import { ApiError } from "../../common/api-error.ts";
+import { audit } from "../../common/audit/audit.ts";
+import { EVENTS_MANAGE_PERMISSION } from "../../common/constants/permissions.constants.ts";
+import { pageResult } from "../../common/pagination.ts";
+import { transaction, type Transaction } from "../../database/transaction.ts";
+import { authorize } from "../auth/auth.service.ts";
+import { sendMail } from "../notifications/mail.service.ts";
+import { findEventSeatUsage, lockProgramContext, requireProgramExists } from "../programs/programs.public.ts";
+import { consumeBookingCode, creationProof, invalidBookingCode } from "./event-booking-verification.service.ts";
+import { bookingId, normalizeEmail, normalizePhone } from "./utils/booking-identity.ts";
+import { sendConfirmation } from "./utils/booking-confirmation.ts";
+import {
+  arrivedGuestCount, BookingTermsChanged, cancellationBlock, effectiveBookingStatus, holdsPlaces,
+  offeredBookingTerms, publishedBookingProgram,
+} from "./event-reservations.policy.ts";
+import { bookingView, staffBookingView } from "./event-reservations.presenter.ts";
+import { activeBookingPhones, cancelBooking, createBooking, findBooking, findBookingPage, type BookingRow } from "./event-reservations.repository.ts";
+import type { OnlineCreation, StaffCreation, StaffLookup } from "./event-reservations.schema.ts";
+import { bookingTransaction } from "./event-reservations.transaction.ts";
+
+type Actor = { email: string } | { token: string; programId: number };
+type BookingInput = Omit<StaffCreation, "guestConfirmed">;
+type Pagination = { page: number; pageSize: number };
+type Program = Awaited<ReturnType<typeof publishedBookingProgram>>;
+
+export function getBookingTerms(programId: number) {
+  return transaction(async (tx) => {
+    const program = await publishedBookingProgram(tx, programId, "READ");
+    return offeredBookingTerms(tx, program, new Date());
+  }, "RepeatableRead");
+}
+
+async function book(tx: Transaction, program: Program, input: BookingInput, now: Date, employeeId?: number) {
+  const terms = await offeredBookingTerms(tx, program, now);
+  if (input.termsToken !== terms.termsToken) throw new BookingTermsChanged(terms);
+  const contact = { email: normalizeEmail(input.email), phone: normalizePhone(input.phone) };
+  const candidates = await activeBookingPhones(tx, program.id, now);
+  if (contact.phone && candidates.some(({ phone }) => normalizePhone(phone) === contact.phone)) {
+    throw new ApiError(409, "EVENT_BOOKING_DUPLICATE");
+  }
+
+  const seats = (await findEventSeatUsage(tx, [program.id], now)).get(program.id);
+  if (input.guestCount > terms.capacityLimit - (seats?.arrived ?? 0) - (seats?.held ?? 0))
+    throw new ApiError(409, "EVENT_CAPACITY_EXCEEDED");
+
+  const channel = employeeId === undefined ? "ONLINE" : "STAFF_ASSISTED";
+  const booking = await createBooking(tx, {
+    ...contact,
+    specialEventId: program.id,
+    contactName: input.contactName,
+    notes: input.notes || null,
+    channel,
+    guestCount: input.guestCount,
+    holdUntil: new Date(terms.holdUntil),
+    status: "HELD",
+    createdAt: now,
+  });
+  await audit(tx, {
+    employeeId, action: "BOOKING_CREATED", entityType: "EventBooking", entityKey: { id: booking.id },
+    details: {
+      programId: program.id, channel, guestCount: input.guestCount,
+      guestConfirmed: true, surchargePerPerson: terms.surchargePerPerson, holdUntil: terms.holdUntil,
+    },
+  });
+  return booking;
+}
+
+export async function createOnlineBooking(programId: number, input: OnlineCreation, mailer = sendMail) {
+  const result = await bookingTransaction(async (tx) => {
+    const program = await publishedBookingProgram(tx, programId, "WRITE");
+    const now = await consumeBookingCode(tx, creationProof(programId, input), input);
+    if (!now) return null;
+    return { row: await book(tx, program, input, now), now };
+  });
+  if (!result) throw invalidBookingCode();
+  return { booking: bookingView(result.row, result.now), deliveryStatus: await sendConfirmation(result.row, mailer) };
+}
+
+export async function createStaffBooking(token: string, programId: number, input: StaffCreation, mailer = sendMail) {
+  const result = await bookingTransaction(async (tx) => {
+    const staff = await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
+    const program = await publishedBookingProgram(tx, programId, "WRITE");
+    const now = new Date();
+    return { row: await book(tx, program, input, now, staff.id), now };
+  });
+  return { booking: staffBookingView(result.row, result.now), deliveryStatus: await sendConfirmation(result.row, mailer) };
+}
+
+export function lookupOwnBookings(email: string, page: Pagination) {
+  return transaction(async (tx) => {
+    const { rows, total } = await findBookingPage(tx, { by: "EMAIL", value: email }, page);
+    const now = new Date();
+    return pageResult(rows.map((row) => bookingView(row, now)), page, total);
+  }, "RepeatableRead");
+}
+
+export function lookupStaffBookings(token: string, programId: number, input: StaffLookup) {
+  return transaction(async (tx) => {
+    await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
+    await requireProgramExists(tx, programId);
+    const search = input.search;
+    const condition = search.by === "CODE" ? { by: search.by, value: bookingId(search.value) } : {
+      by: search.by, value: search.by === "PHONE" ? normalizePhone(search.value) ?? "" : search.value,
+    };
+    const { rows, total } = await findBookingPage(tx, condition, input, programId);
+    const now = new Date();
+    return pageResult(rows.map((row) => staffBookingView(row, now)), input, total);
+  }, "RepeatableRead");
+}
+
+function requireScopedBooking(row: BookingRow | null, actor: Actor) {
+  if (!row || ("token" in actor ? row.specialEventId !== actor.programId : normalizeEmail(row.email) !== actor.email))
+    throw new ApiError(404, "EVENT_BOOKING_NOT_FOUND");
+  return row;
+}
+
+async function lockedScopedBooking(tx: Transaction, actor: Actor, code: string) {
+  const id = bookingId(code);
+  const staff = "token" in actor ? await authorize(tx, actor.token, EVENTS_MANAGE_PERMISSION) : undefined;
+  const target = requireScopedBooking(await findBooking(tx, id), actor);
+  await lockProgramContext(tx, target.specialEventId);
+  const booking = requireScopedBooking(await findBooking(tx, target.id), actor);
+  return { booking, employeeId: staff?.id, now: new Date() };
+}
+
+export function cancelEventBooking(actor: Actor, code: string, reason?: string) {
+  return bookingTransaction(async (tx) => {
+    const { booking, employeeId, now } = await lockedScopedBooking(tx, actor, code);
+    const staff = employeeId !== undefined;
+    if (booking.status === "CANCELLED") return bookingView(booking, now, staff);
+    const arrived = arrivedGuestCount(booking);
+    const { program, cancellationDeadline } = booking.specialEvent;
+    const status = effectiveBookingStatus(booking, program, now, arrived);
+    const blocked = cancellationBlock(status, Boolean(booking.eventAttendance?.eventCheckIns.length), cancellationDeadline, now, staff);
+    if (blocked) throw new ApiError(409, blocked);
+    const cancelled = await cancelBooking(tx, booking.id);
+    await audit(tx, {
+      employeeId, action: "BOOKING_CANCELLED", entityType: "EventBooking", entityKey: { id: booking.id },
+      details: {
+        programId: booking.specialEventId, source: staff ? "STAFF_ASSISTED" : "ONLINE",
+        reason: reason ?? "CUSTOMER_SELF_CANCELLED", admittedGuestCount: arrived, cancelledGuestCount: booking.guestCount - arrived,
+      },
+    });
+    return bookingView(cancelled, now, staff);
+  });
+}
+
+export async function resendEventConfirmation(actor: Actor, code: string, mailer = sendMail) {
+  const row = await bookingTransaction(async (tx) => {
+    const { booking, now } = await lockedScopedBooking(tx, actor, code);
+    const { program } = booking.specialEvent;
+    if (program.status !== "PUBLISHED" || program.scheduleDisruptedAt ||
+        !holdsPlaces(effectiveBookingStatus(booking, program, now, arrivedGuestCount(booking)))) {
+      throw new ApiError(409, "BOOKING_CONFIRMATION_UNAVAILABLE");
+    }
+    return booking;
+  });
+  return { deliveryStatus: await sendConfirmation(row, mailer) };
+}

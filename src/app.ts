@@ -1,4 +1,4 @@
-import express from "express";
+import express, { type RequestHandler } from "express";
 import { authRoutes } from "./modules/auth/auth.routes.ts";
 import { employees } from "./modules/employees/employees.routes.ts";
 import { artistsRoutes } from "./modules/artists/artists.routes.ts";
@@ -36,18 +36,53 @@ import { menuRoutes } from "./modules/menu/menu.routes.ts";
 import { serviceAreaRoutes } from "./modules/tables/service-areas.routes.ts";
 import { diningTableRoutes } from "./modules/tables/dining-tables.routes.ts";
 import { roomRoutes } from "./modules/rooms/rooms.routes.ts";
+import {
+  eventBookingErrorHandler, publicEventBookingRoutes, staffEventBookingRoutes,
+} from "./modules/event-reservations/event-reservations.routes.ts";
+import type { BookingMailer } from "./modules/event-reservations/event-booking-verification.service.ts";
+import { BOOKING_BODY_LIMIT_BYTES } from "./modules/event-reservations/constants/event-reservations.constants.ts";
 
 const programSchedulePath = "/api/v1/programs/:programId";
+const publicBookingPaths = [
+  "/api/v1/public/event-bookings",
+  "/api/v1/public/programs/:programId/bookings",
+  "/api/v1/public/programs/:programId/booking-terms",
+];
+
+function trustedWrites(origins: ReadonlySet<string>): RequestHandler {
+  return (req, res, next) => {
+    res.set("Cache-Control", "private, no-store");
+    const origin = req.headers.origin;
+    if (
+      !["GET", "HEAD", "OPTIONS"].includes(req.method) &&
+      (origin ? !origins.has(origin) : req.headers["sec-fetch-site"] === "cross-site")
+    ) {
+      return next(new ApiError(403, "ORIGIN_REJECTED", "This request came from an untrusted website."));
+    }
+    next();
+  };
+}
 
 export function createApp({
   corsOrigin = localPortalOrigin,
   trustedProxyIp,
-}: { corsOrigin?: string; trustedProxyIp?: string } = {}) {
+  eventBookingOrigin,
+  bookingMailer,
+}: { corsOrigin?: string; trustedProxyIp?: string; eventBookingOrigin?: string; bookingMailer?: BookingMailer } = {}) {
   const app = express();
   const staffOrigin = corsOrigin === "*" ? localPortalOrigin : corsOrigin;
+  const bookingOrigins = new Set([staffOrigin, eventBookingOrigin ?? staffOrigin]);
   app.disable("x-powered-by");
   if (trustedProxyIp) app.set("trust proxy", trustedProxyIp);
   app.use(helmet());
+  app.use(
+    publicBookingPaths,
+    cors({ origin: (origin, callback) => callback(null, origin && bookingOrigins.has(origin) ? origin : false) }),
+    trustedWrites(bookingOrigins),
+    express.json({ limit: BOOKING_BODY_LIMIT_BYTES }),
+    eventBookingErrorHandler,
+  );
+  app.use("/api/v1/public", publicEventBookingRoutes(bookingMailer));
   app.use(
     cors((request, callback) => {
       const origin = request.headers.origin;
@@ -92,26 +127,10 @@ export function createApp({
       "/api/v1/tables",
       "/api/v1/rooms",
     ],
-    (req, res, next) => {
-      res.set("Cache-Control", "private, no-store");
-      if (
-        !["GET", "HEAD", "OPTIONS"].includes(req.method) &&
-        ((req.headers.origin && req.headers.origin !== staffOrigin) ||
-          (!req.headers.origin &&
-            req.headers["sec-fetch-site"] === "cross-site"))
-      ) {
-        return next(
-          new ApiError(
-            403,
-            "ORIGIN_REJECTED",
-            "This request came from an untrusted website.",
-          ),
-        );
-      }
-      next();
-    },
+    trustedWrites(new Set([staffOrigin])),
   );
   app.put(programSchedulePath + saveScheduleDraftPath, express.json({ limit: MAX_SCHEDULE_DRAFT_BODY_BYTES }));
+  app.use(programSchedulePath + "/bookings", express.json({ limit: BOOKING_BODY_LIMIT_BYTES }), eventBookingErrorHandler);
   app.use(express.json({ limit: "1mb" }));
   app.use("/api/v1/auth", authRoutes(staffOrigin.startsWith("https://")));
   app.use("/api/v1/employees", employees);
@@ -125,6 +144,7 @@ export function createApp({
     invitationStaffErrorHandler,
   );
   app.use(programSchedulePath, scheduleRoutes, scheduleErrorHandler);
+  app.use(programSchedulePath + "/bookings", staffEventBookingRoutes(bookingMailer));
   app.use(
     "/api/v1/public/programs",
     publicScheduleRoutes,

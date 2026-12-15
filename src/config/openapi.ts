@@ -10,6 +10,7 @@ import { operationalMetricPaths } from "./operational-metrics-openapi.ts";
 import { menuPaths } from "./menu-openapi.ts";
 import { eventInvitationPaths } from "./event-invitations-openapi.ts";
 import { eventSchedulePaths } from "./event-schedules-openapi.ts";
+import { eventBookingSecuritySchemes, eventReservationPaths } from "./event-reservations-openapi.ts";
 import { tablePaths } from "./tables-openapi.ts";
 import { roomPaths } from "./rooms-openapi.ts";
 
@@ -48,6 +49,7 @@ export const openApiDocument = {
   components: {
     securitySchemes: {
       staffCookie: { type: "apiKey", in: "cookie", name: "cafeinn_session" },
+      ...eventBookingSecuritySchemes,
     },
   },
   paths: {
@@ -63,6 +65,7 @@ export const openApiDocument = {
     ...menuPaths,
     ...eventInvitationPaths,
     ...eventSchedulePaths,
+    ...eventReservationPaths,
     ...tablePaths,
     ...roomPaths,
     "/api/v1/health": {

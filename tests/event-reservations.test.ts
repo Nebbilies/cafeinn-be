@@ -1,0 +1,80 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createApp } from "../src/app.ts";
+import { Prisma } from "../src/generated/prisma/client.ts";
+import { isMysqlLockConflict } from "../src/database/mysql-lock-conflict.ts";
+import { bookingCode, normalizePhone } from "../src/modules/event-reservations/utils/booking-identity.ts";
+import { cancellationBlock } from "../src/modules/event-reservations/event-reservations.policy.ts";
+import { bookingCodeInput, guestLookup } from "../src/modules/event-reservations/event-reservations.schema.ts";
+import { expectForeignOriginRejected, expectInvalidBodies, expectStaffSessionRequired, openApiStaffOnlyOperations } from "./support/http-contract.ts";
+import { serve } from "./support/http-fixture.ts";
+
+test("MySQL lock retries recognize the driver adapter error and reject unrelated failures", () => {
+  const prismaError = (code: string, meta?: Record<string, unknown>) =>
+    new Prisma.PrismaClientKnownRequestError("MySQL test error", { code, clientVersion: "test", meta });
+  const rawError = (originalCode: string) => prismaError("P2010", {
+    driverAdapterError: { cause: { originalCode } },
+  });
+
+  assert.equal(isMysqlLockConflict(rawError("1205")), true);
+  assert.equal(isMysqlLockConflict(rawError("1213")), true);
+  assert.equal(isMysqlLockConflict(prismaError("P2034")), true);
+  assert.equal(isMysqlLockConflict(rawError("1064")), false);
+  assert.equal(isMysqlLockConflict(prismaError("P2010")), false);
+});
+
+test("event booking references and phone normalization follow the agreed formats", () => {
+  assert.equal(bookingCode(123), "SK-000123");
+  assert.equal(bookingCode(1234567), "SK-1234567");
+  for (const rejected of ["SK-000000", "SK-01", "sk-000123", "SK-0123456", "SK-2147483648"]) {
+    assert.equal(bookingCodeInput.safeParse(rejected).success, false, rejected);
+  }
+  assert.equal(normalizePhone("(+84) 90.123-4567"), "84901234567");
+  assert.equal(normalizePhone("0901234567"), "84901234567");
+  assert.equal(normalizePhone("0084 901-234-567"), "84901234567");
+  assert.equal(normalizePhone(null), null);
+  assert.equal(guestLookup.safeParse({ page: 2147483647, pageSize: 50 }).success, false);
+});
+
+test("guest cancellation closes exactly at the cutoff while staff can still cancel a hold with no arrivals", () => {
+  const cutoff = new Date("2030-04-06T12:00:00Z");
+  assert.equal(cancellationBlock("HELD", false, cutoff, new Date(cutoff.getTime() - 1), false), null);
+  assert.equal(cancellationBlock("HELD", false, cutoff, cutoff, false), "BOOKING_CANCELLATION_CLOSED");
+  assert.equal(cancellationBlock("HELD", false, cutoff, cutoff, true), null);
+  assert.equal(cancellationBlock("HELD", true, cutoff, cutoff, true), "BOOKING_ALREADY_CHECKED_IN");
+  assert.equal(cancellationBlock("HOLD_EXPIRED", false, cutoff, cutoff, true), "BOOKING_HOLD_UNAVAILABLE");
+});
+
+test("event booking routes enforce origin, guest access, strict input, staff session and OpenAPI", async (context) => {
+  const guestOrigin = "https://booking.example.test";
+  const base = await serve(createApp({ eventBookingOrigin: guestOrigin }), context);
+  const staff = "/api/v1/programs/12/bookings";
+  const publicRoot = "/api/v1/public/event-bookings";
+  const guestCreate = "/api/v1/public/programs/12/bookings";
+  const staffCases = ["", "/lookup", "/cancel", "/resend"].map((suffix) => ["POST", staff + suffix] as const);
+  await expectStaffSessionRequired(base, staffCases, "Sign in as staff to manage event bookings.");
+  await expectForeignOriginRejected(base, [
+    ...staffCases, ["POST", guestCreate], ["POST", publicRoot + "/verification/request"],
+    ["POST", publicRoot + "/lookup"], ["POST", publicRoot + "/cancel"], ["POST", publicRoot + "/resend"],
+  ]);
+  await expectInvalidBodies(base, "POST", publicRoot + "/verification/request", [
+    { action: "MANAGE", email: "invalid" }, { action: "MANAGE", email: "guest@example.test", programId: 12 },
+    { action: "CREATE", email: "guest@example.test" },
+  ]);
+  await expectInvalidBodies(base, "POST", guestCreate, [{}, { code: "000000", guestCount: 1 }]);
+  const response = await fetch(base + publicRoot + "/lookup", { method: "POST", headers: { Origin: guestOrigin } });
+  assert.equal(response.status, 401);
+  assert.equal(response.headers.get("access-control-allow-origin"), guestOrigin);
+  assert.equal(response.headers.get("cache-control"), "private, no-store");
+  assert.equal((await response.json()).error.code, "BOOKING_ACCESS_REQUIRED");
+  assert.equal((await fetch(base + "/api/v1/public/programs/0/booking-terms")).status, 400);
+
+  const docs = await (await fetch(base + "/api-docs.json")).json();
+  const staffOperation = openApiStaffOnlyOperations(docs, "/api/v1/programs/{programId}/bookings", ["post"]).post;
+  const guestOperation = docs.paths[publicRoot + "/cancel"].post;
+  assert.deepEqual(guestOperation.security, [{ eventBookingBearer: [] }]);
+  assert.ok(staffOperation.responses["201"].content["application/json"].schema);
+  assert.ok(staffOperation.responses["409"].content["application/json"].schema);
+  assert.deepEqual(docs.paths["/api/v1/public/programs/{programId}/booking-terms"].get.security, []);
+  assert.equal((await fetch(base + "/api-docs/")).status, 200);
+});
