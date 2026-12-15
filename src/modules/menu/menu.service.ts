@@ -3,6 +3,8 @@ import { ApiError } from '../../common/api-error.ts';
 import { audit } from '../../common/audit/audit.ts';
 import { transaction, type Transaction } from '../../database/transaction.ts';
 import { authorize } from '../auth/auth.service.ts';
+import type { ImageInput } from '../images/image-input.ts';
+import { registerImage, retireImage, withImageUpload } from '../images/images.public.ts';
 import {
   findCategoryOptions,
   findMenuCategories,
@@ -173,7 +175,45 @@ export function deleteItem(token: string, id: number) {
     const before = await requireItem(tx, id);
     if (before._count.orderItems > 0) throw new ApiError(409, 'MENU_ITEM_IN_USE');
     const deletedAt = new Date();
-    await tx.menuItem.update({ where: { id }, data: { deletedAt } });
+    await tx.menuItem.update({ where: { id }, data: { deletedAt, imageId: null } });
     await audit(tx, { employeeId: actor.id, action: 'RECORD_SOFT_DELETED', entityType: 'menu_item', entityKey: { id }, details: { before: { deletedAt: null }, after: { deletedAt: deletedAt.toISOString() } } });
+    return before.imageId;
+  }).then(retireImage);
+}
+
+export async function uploadItemImage(token: string, id: number, input: ImageInput) {
+  const previous = await transaction(async (tx) => {
+    await authorize(tx, token, manage);
+    return (await requireItem(tx, id)).imageId;
   });
+  const result = await withImageUpload(input, (image) => transaction(async (tx) => {
+    const actor = await authorize(tx, token, manage);
+    await lockMenuItems(tx, [id]);
+    const before = await requireItem(tx, id);
+    if (before.imageId !== previous) throw new ApiError(409, 'IMAGE_CHANGED');
+    const asset = await registerImage(tx, image);
+    const saved = await tx.menuItem.update({ where: { id }, data: { imageId: asset.id }, select: menuItemFields });
+    await audit(tx, { employeeId: actor.id, action: 'RECORD_UPDATED', entityType: 'menu_item', entityKey: { id }, details: {
+      field: 'image', before: { imageId: before.imageId }, after: { imageId: asset.id },
+    } });
+    return menuItemDto(saved);
+  }));
+  await retireImage(previous);
+  return result;
+}
+
+export async function removeItemImage(token: string, id: number) {
+  const { previous, result } = await transaction(async (tx) => {
+    const actor = await authorize(tx, token, manage);
+    await lockMenuItems(tx, [id]);
+    const before = await requireItem(tx, id);
+    if (before.imageId === null) return { previous: null, result: menuItemDto(before) };
+    const saved = await tx.menuItem.update({ where: { id }, data: { imageId: null }, select: menuItemFields });
+    await audit(tx, { employeeId: actor.id, action: 'RECORD_UPDATED', entityType: 'menu_item', entityKey: { id }, details: {
+      field: 'image', before: { imageId: before.imageId }, after: { imageId: null },
+    } });
+    return { previous: before.imageId, result: menuItemDto(saved) };
+  });
+  await retireImage(previous);
+  return result;
 }

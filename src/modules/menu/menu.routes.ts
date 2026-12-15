@@ -1,7 +1,8 @@
 import { Router } from 'express';
 import { requireToken } from '../auth/auth-cookie.ts';
+import { imageBody, readImageBody } from '../images/image-input.ts';
 import { createCategory, createItem, listCategoriesQuery, listItemsQuery, listStatusHistoryQuery, menuId, patchCategory, patchItem, patchItemStatus } from './menu.schema.ts';
-import { addCategory, addItem, changeItemStatus, deleteCategory, deleteItem, editCategory, editItem, getCategory, getItem, getItemStatusHistory, listCategories, listCategoryOptions, listItems } from './menu.service.ts';
+import { addCategory, addItem, changeItemStatus, deleteCategory, deleteItem, editCategory, editItem, getCategory, getItem, getItemStatusHistory, listCategories, listCategoryOptions, listItems, removeItemImage, uploadItemImage } from './menu.service.ts';
 
 export const menuRoutes = Router();
 
@@ -46,4 +47,10 @@ menuRoutes.patch('/items/:id/status', async (req, res) => {
 });
 menuRoutes.get('/items/:id/status-history', async (req, res) => {
   res.json(await getItemStatusHistory(requireToken(req), menuId.parse(req.params.id), listStatusHistoryQuery.parse(req.query)));
+});
+menuRoutes.put('/items/:id/image', readImageBody, async (req, res) => {
+  res.json(await uploadItemImage(requireToken(req), menuId.parse(req.params.id), imageBody(req)));
+});
+menuRoutes.delete('/items/:id/image', async (req, res) => {
+  res.json(await removeItemImage(requireToken(req), menuId.parse(req.params.id)));
 });

@@ -56,9 +56,9 @@ export function findVersion(tx: Transaction, programId: number, id: number) {
 }
 export type StoredVersion = NonNullable<Awaited<ReturnType<typeof findVersion>>>;
 
-export function insertDraft(tx: Transaction, programId: number, version: number, snapshot: Snapshot, reason?: string) {
+export function insertDraft(tx: Transaction, programId: number, version: number, snapshot: Snapshot, coverImageId: number | null, reason?: string) {
   return tx.scheduleVersion.create({
-    data: { programId, version, snapshot, status: "DRAFT", ...(reason && { reason }) },
+    data: { programId, version, snapshot, coverImageId, status: "DRAFT", ...(reason && { reason }) },
   });
 }
 
@@ -116,8 +116,8 @@ export function setVersionStatus(tx: Transaction, id: number, status: ScheduleVe
   return tx.scheduleVersion.update({ where: { id }, data: { status } });
 }
 
-export function saveVersionSnapshot(tx: Transaction, id: number, snapshot: Snapshot) {
-  return tx.scheduleVersion.update({ where: { id }, data: { snapshot } });
+export function saveVersionSnapshot(tx: Transaction, id: number, snapshot: Snapshot, coverImageId: number | null) {
+  return tx.scheduleVersion.update({ where: { id }, data: { snapshot, coverImageId } });
 }
 
 export function freezeAssignments(tx: Transaction, versionId: number) {
@@ -150,11 +150,11 @@ export function supersedePriorVersions(tx: Transaction, programId: number, versi
   });
 }
 
-export function applyProgramPublication(tx: Transaction, programId: number, versionId: number, candidate: Snapshot["program"]) {
+export function applyProgramPublication(tx: Transaction, programId: number, versionId: number, candidate: Snapshot["program"], coverImageId: number | null) {
   return tx.program.update({
     where: { id: programId },
     data: {
-      name: candidate.name, description: candidate.description, coverImageUrl: candidate.coverImageUrl ?? null,
+      name: candidate.name, description: candidate.description, coverImageUrl: candidate.coverImageUrl ?? null, coverImageId,
       startsAt: new Date(candidate.startsAt), endsAt: new Date(candidate.endsAt), areaId: candidate.areaId,
       status: "PUBLISHED", publishedScheduleVersionId: versionId, scheduleDisruptedAt: null,
     },

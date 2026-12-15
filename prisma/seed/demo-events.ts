@@ -47,7 +47,7 @@ export function addPublicLookupPrograms(data: DemoData, { at, meta }: DemoCalend
     const startsAt = at(day, 16);
     const endsAt = at(day, 18);
     data.program.push({
-      id, areaId: 2, name, description: "Demo acoustic program", coverImageUrl: null,
+      id, areaId: 2, name, description: "Demo acoustic program", coverImageUrl: null, coverImageId: null,
       revision: 1, kind, startsAt, endsAt, status, recurringBatchId: null,
       publishedScheduleVersionId: status === "DRAFT" ? null : id, ...meta(at(-2)),
     });
@@ -59,7 +59,7 @@ export function addPublicLookupPrograms(data: DemoData, { at, meta }: DemoCalend
       });
     }
     if (status !== "DRAFT") {
-      data.scheduleVersion.push({ id, programId: id, version: 1, reason: "Demo publication", status: "PUBLISHED", ...meta(at(-2)) });
+      data.scheduleVersion.push({ id, programId: id, version: 1, reason: "Demo publication", status: "PUBLISHED", coverImageId: null, ...meta(at(-2)) });
       data.scheduleSlot.push({
         id: data.scheduleSlot.length + 1, scheduleVersionId: id, startsAt, endsAt,
         kind: "PERFORMANCE", stage: "Main stage", ...meta(at(-2)),
@@ -83,6 +83,7 @@ function addDemoProgram(
     name: `${i < 6 ? "Special acoustic" : "Weekly acoustic"} ${id}`,
     description: "Demo live music program",
     coverImageUrl: null,
+    coverImageId: null,
     revision: 1,
     kind: i < 6 ? "SPECIAL" : "RECURRING",
     startsAt: at(day, startHour),
@@ -109,6 +110,7 @@ function addDemoProgram(
     version: 1,
     reason: "Initial published schedule",
     status: "PUBLISHED",
+    coverImageId: null,
     ...meta(at(Math.min(day - 3, -2))),
   });
   addDemoScheduleSlots(data, calendar, day, i, startHour);
