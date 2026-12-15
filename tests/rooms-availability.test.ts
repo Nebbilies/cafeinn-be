@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createApp } from '../src/app.ts';
+import { MILLISECONDS_PER_DAY } from '../src/common/constants/time.constants.ts';
 import { vietnamDate } from '../src/common/utils/time-interval.ts';
 import {
   ROOM_DAY_SLOT_COUNT,
+  ROOM_SLOT_TIME_PATTERN,
   buildRoomDaySlots,
+  estimateRoomPrice,
   roomDayInterval,
 } from '../src/modules/rooms/rooms-calendar.ts';
 import { ROOM_AVAILABILITY_SORTS } from '../src/modules/rooms/rooms.constants.ts';
+import { publicRoomAvailabilityQuery } from '../src/modules/rooms/rooms.schema.ts';
 import {
   expectInvalidQueries,
   openApiParameters,
@@ -62,6 +66,120 @@ test('a cell is unavailable only when an effective busy interval intersects it',
   );
 });
 
+test('the availability window is optional, paired, aligned, ordered, inside opening hours, and not in the past today', () => {
+  const now = new Date('2027-01-15T12:10:00+07:00');
+  const parse = (overrides: Record<string, string>) =>
+    publicRoomAvailabilityQuery(now).safeParse({
+      date: '2027-01-15',
+      guestCount: '2',
+      ...overrides,
+    });
+
+  assert.equal(parse({}).success, true);
+  assert.equal(parse({ startTime: '12:30', endTime: '13:00' }).success, true);
+  assert.equal(parse({ startTime: '12:00', endTime: '12:30' }).success, false);
+  const invalidWindows: Record<string, string>[] = [
+    { startTime: '09:00' },
+    { endTime: '09:30' },
+    { startTime: '09:15', endTime: '09:45' },
+    { startTime: '06:59', endTime: '07:30' },
+    { startTime: '07:00', endTime: '23:01' },
+    { startTime: '06:30', endTime: '07:00' },
+    { startTime: '22:30', endTime: '23:30' },
+    { startTime: '10:00', endTime: '10:00' },
+    { startTime: '10:30', endTime: '10:00' },
+  ];
+  for (const overrides of invalidWindows) {
+    assert.equal(parse(overrides).success, false, JSON.stringify(overrides));
+  }
+
+  // After closing time every window of today has already started, while tomorrow may open at 07:00.
+  const afterClosing = new Date('2027-01-15T23:30:00+07:00');
+  const parseAfterClosing = (date: string, overrides: Record<string, string>) =>
+    publicRoomAvailabilityQuery(afterClosing).safeParse({
+      date,
+      guestCount: '2',
+      ...overrides,
+    });
+  assert.equal(
+    parseAfterClosing('2027-01-15', { startTime: '22:30', endTime: '23:00' })
+      .success,
+    false,
+  );
+  assert.equal(
+    parseAfterClosing('2027-01-16', { startTime: '07:00', endTime: '07:30' })
+      .success,
+    true,
+  );
+});
+
+test('the estimate bills the longer of the window and the minimum duration, rounded up', () => {
+  // A 30-minute window is raised to the 60-minute minimum.
+  assert.deepEqual(
+    estimateRoomPrice({
+      hourlyRate: 60_000,
+      minimumDurationMinutes: 60,
+      roundingMinutes: 15,
+      durationMinutes: 30,
+    }),
+    {
+      amount: 60_000,
+      billableMinutes: 60,
+      roundingMinutes: 15,
+      minimumDurationMinutes: 60,
+      estimated: true,
+    },
+  );
+  // 90 minutes is already an exact multiple of the rounding step.
+  assert.deepEqual(
+    estimateRoomPrice({
+      hourlyRate: 40_000,
+      minimumDurationMinutes: 30,
+      roundingMinutes: 30,
+      durationMinutes: 90,
+    }),
+    {
+      amount: 60_000,
+      billableMinutes: 90,
+      roundingMinutes: 30,
+      minimumDurationMinutes: 30,
+      estimated: true,
+    },
+  );
+  // 65 minutes rounds up to the next 30-minute step.
+  assert.deepEqual(
+    estimateRoomPrice({
+      hourlyRate: 50_000,
+      minimumDurationMinutes: 10,
+      roundingMinutes: 30,
+      durationMinutes: 65,
+    }),
+    {
+      amount: 75_000,
+      billableMinutes: 90,
+      roundingMinutes: 30,
+      minimumDurationMinutes: 10,
+      estimated: true,
+    },
+  );
+  // A free room still bills zero.
+  assert.deepEqual(
+    estimateRoomPrice({
+      hourlyRate: 0,
+      minimumDurationMinutes: 60,
+      roundingMinutes: 15,
+      durationMinutes: 30,
+    }),
+    {
+      amount: 0,
+      billableMinutes: 60,
+      roundingMinutes: 15,
+      minimumDurationMinutes: 60,
+      estimated: true,
+    },
+  );
+});
+
 test('public availability serves anonymous callers and always sets private no-store', async (context) => {
   const base = await serve(createApp(), context);
 
@@ -80,6 +198,14 @@ test('public availability serves anonymous callers and always sets private no-st
   assert.notEqual(wellFormed.status, 403);
   const body = await wellFormed.json();
   assert.notEqual(body.error?.code, 'SESSION_REQUIRED');
+
+  // Tomorrow keeps a well-formed window valid whatever the wall clock says.
+  const tomorrow = vietnamDate(new Date(Date.now() + MILLISECONDS_PER_DAY));
+  const windowed = await fetch(
+    `${base}${AVAILABILITY_PATH}?date=${tomorrow}&guestCount=2&startTime=09:00&endTime=10:00`,
+  );
+  assert.notEqual(windowed.status, 400);
+  assert.equal(windowed.headers.get('cache-control'), 'private, no-store');
 });
 
 test('public availability rejects missing, past, malformed, and unknown query parameters', async (context) => {
@@ -101,6 +227,14 @@ test('public availability rejects missing, past, malformed, and unknown query pa
     `${valid}&sort=name.asc`,
     `${valid}&sort=id.asc`,
     `${valid}&unknown=1`,
+    `${valid}&startTime=09:00`,
+    `${valid}&endTime=09:30`,
+    `${valid}&startTime=09:15&endTime=09:45`,
+    `${valid}&startTime=06:59&endTime=07:30`,
+    `${valid}&startTime=07:00&endTime=23:01`,
+    `${valid}&startTime=22:30&endTime=23:30`,
+    `${valid}&startTime=10:00&endTime=10:00`,
+    `${valid}&startTime=10:30&endTime=10:00`,
   ]);
 });
 
@@ -114,10 +248,12 @@ test('OpenAPI documents the public availability calendar without staff security'
   const parameters = openApiParameters(operation);
   assert.deepEqual(sortedKeys(parameters), [
     'date',
+    'endTime',
     'guestCount',
     'page',
     'pageSize',
     'sort',
+    'startTime',
   ]);
   assert.equal(parameters.page?.default, 1);
   assert.equal(parameters.pageSize?.default, 10);
@@ -129,6 +265,10 @@ test('OpenAPI documents the public availability calendar without staff security'
     minimum: 1,
     maximum: 255,
   });
+  for (const name of ['startTime', 'endTime']) {
+    assert.equal(parameters[name]?.type, 'string');
+    assert.equal(parameters[name]?.pattern, ROOM_SLOT_TIME_PATTERN.source);
+  }
   const required = operation.parameters
     .filter((parameter: { required?: boolean }) => parameter.required)
     .map((parameter: { name: string }) => parameter.name)
@@ -160,4 +300,27 @@ test('OpenAPI documents the public availability calendar without staff security'
   const slots = schema.properties.items.items.properties.slots;
   assert.equal(slots.minItems, ROOM_DAY_SLOT_COUNT);
   assert.equal(slots.maxItems, ROOM_DAY_SLOT_COUNT);
+
+  const window = schema.properties.window;
+  assert.equal(window.nullable, true);
+  assert.equal(window.type, 'object');
+  assert.deepEqual(sortedKeys(window.properties), [
+    'endsAt',
+    'endTime',
+    'startsAt',
+    'startTime',
+  ]);
+  assert.deepEqual(window.required, ['startTime', 'endTime', 'startsAt', 'endsAt']);
+
+  const estimate = schema.properties.items.items.properties.estimate;
+  assert.equal(estimate.nullable, true);
+  assert.equal(estimate.type, 'object');
+  assert.deepEqual(sortedKeys(estimate.properties), [
+    'amount',
+    'billableMinutes',
+    'estimated',
+    'minimumDurationMinutes',
+    'roundingMinutes',
+  ]);
+  assert.deepEqual(estimate.properties.estimated.enum, [true]);
 });

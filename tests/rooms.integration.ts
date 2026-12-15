@@ -1956,6 +1956,13 @@ test('public study-room availability calendar on isolated MySQL', async (context
     };
   };
   const defaultQuery = `date=${day}&guestCount=${guestCount}`;
+  type AvailabilityEstimate = {
+    amount: number;
+    billableMinutes: number;
+    roundingMinutes: number;
+    minimumDurationMinutes: number;
+    estimated: true;
+  } | null;
   type AvailabilityRoom = {
     id: number;
     code: string;
@@ -1971,7 +1978,7 @@ test('public study-room availability calendar on isolated MySQL', async (context
       endsAt: string;
       available: boolean;
     }[];
-    estimate: null;
+    estimate: AvailabilityEstimate;
   };
   const busyStartTimes = (room: AvailabilityRoom) =>
     room.slots.filter((slot) => !slot.available).map((slot) => slot.startTime);
@@ -2149,4 +2156,143 @@ test('public study-room availability calendar on isolated MySQL', async (context
     assert.equal(allCodes.has(code), false, code);
   }
   assert.equal(allCodes.has(freeRoom.code), true);
+
+  // --- 7. A time window excludes conflicts before paging and estimates the price ---
+  const adjacentWindowRoom = await addRoom('A309', 255, 40_000);
+  await addBooking(adjacentWindowRoom.id, 'HELD', '09:00:00', '10:00:00');
+  await addBooking(adjacentWindowRoom.id, 'HELD', '11:00:00', '12:00:00');
+  // A CHECKED_IN booking whose linked rental already checked out no longer blocks its window.
+  const closedWindowBooking = await addBooking(
+    releasedRoom.id,
+    'CHECKED_IN',
+    '15:00:00',
+    '17:00:00',
+  );
+  await db.roomRental.create({
+    data: {
+      roomBookingId: closedWindowBooking.id,
+      roomId: releasedRoom.id,
+      guestCount: 2,
+      checkedInAt: at('15:00:00'),
+      checkedOutAt: at('15:30:00'),
+      expectedCheckoutAt: at('17:00:00'),
+      hourlyRate: 120_000,
+      minimumDurationMinutes: 60,
+      roundingMinutes: 15,
+    },
+  });
+
+  const windowQuery = (startTime: string, endTime: string, extra = '') =>
+    getAvailability(
+      `date=${day}&guestCount=${guestCount}&startTime=${startTime}&endTime=${endTime}${extra}`,
+    );
+  const windowCodes = (body: { items: { code: string }[] }) =>
+    body.items.map((room) => room.code);
+
+  // The envelope echoes the window, keeps the full day grid, and adds an estimate.
+  const heldWindow = await windowQuery('09:30', '10:00');
+  assert.equal(heldWindow.status, 200);
+  assert.deepEqual(heldWindow.body.window, {
+    startTime: '09:30',
+    endTime: '10:00',
+    startsAt: at('09:30').toISOString(),
+    endsAt: at('10:00').toISOString(),
+  });
+  for (const room of heldWindow.body.items as AvailabilityRoom[]) {
+    assert.equal(room.slots.length, 32);
+    assert.notEqual(room.estimate, null);
+  }
+
+  // HELD, active CHECKED_IN, and active rental rooms are excluded; released stays are not.
+  assert.equal(windowCodes(heldWindow.body).includes('A302'), false);
+  assert.equal(
+    windowCodes((await windowQuery('12:00', '12:30')).body).includes('A303'),
+    false,
+  );
+  assert.equal(
+    windowCodes((await windowQuery('14:30', '15:00')).body).includes('A304'),
+    false,
+  );
+  assert.equal(
+    windowCodes((await windowQuery('15:00', '16:00')).body).includes('A308'),
+    true,
+  );
+  assert.equal(
+    windowCodes((await windowQuery('09:00', '10:00')).body).includes('A308'),
+    true,
+  );
+  // Adjacent bookings leave the window between them free.
+  assert.equal(
+    windowCodes((await windowQuery('10:00', '11:00')).body).includes('A309'),
+    true,
+  );
+
+  // Paging sees only rooms free across the window, so the conflicting A303 shifts no page.
+  const windowPage = await windowQuery('12:00', '12:30', '&pageSize=2&page=2');
+  assert.deepEqual(windowPage.body.pagination, {
+    page: 2,
+    pageSize: 2,
+    totalItems: 5,
+    totalPages: 3,
+  });
+  assert.deepEqual(windowCodes(windowPage.body), ['A304', 'A308']);
+
+  // Persisted per-room rounding overrides the global value in the estimate.
+  await db.systemSetting.upsert({
+    where: { key: 'rooms.rounding_minutes' },
+    create: { key: 'rooms.rounding_minutes', value: '30' },
+    update: { value: '30' },
+  });
+  await db.systemSetting.upsert({
+    where: { key: `rooms.${freeRoom.id}.rounding_minutes` },
+    create: { key: `rooms.${freeRoom.id}.rounding_minutes`, value: '45' },
+    update: { value: '45' },
+  });
+  const estimated = await windowQuery('10:30', '11:30');
+  const estimatedRoom = (code: string) =>
+    (estimated.body.items as AvailabilityRoom[]).find(
+      (room) => room.code === code,
+    );
+  assert.deepEqual(estimatedRoom('A301')?.estimate, {
+    amount: 75_000,
+    billableMinutes: 90,
+    roundingMinutes: 45,
+    minimumDurationMinutes: 60,
+    estimated: true,
+  });
+  assert.deepEqual(estimatedRoom('A302')?.estimate, {
+    amount: 70_000,
+    billableMinutes: 60,
+    roundingMinutes: 30,
+    minimumDurationMinutes: 60,
+    estimated: true,
+  });
+
+  // Every room busy across the window leaves an empty page with a prompt to change filters.
+  await Promise.all(
+    [
+      freeRoom,
+      heldRoom,
+      checkedInRoom,
+      rentalRoom,
+      releasedRoom,
+      adjacentWindowRoom,
+    ].map((room) => addBooking(room.id, 'HELD', '21:00:00', '21:30:00')),
+  );
+  const emptyWindow = await windowQuery('21:00', '21:30');
+  assert.equal(emptyWindow.status, 200);
+  assert.deepEqual(emptyWindow.body.items, []);
+  assert.deepEqual(emptyWindow.body.pagination, {
+    page: 1,
+    pageSize: 10,
+    totalItems: 0,
+    totalPages: 0,
+  });
+  assert.match(emptyWindow.body.emptyMessage, /change/i);
+  assert.deepEqual(emptyWindow.body.window, {
+    startTime: '21:00',
+    endTime: '21:30',
+    startsAt: at('21:00').toISOString(),
+    endsAt: at('21:30').toISOString(),
+  });
 });

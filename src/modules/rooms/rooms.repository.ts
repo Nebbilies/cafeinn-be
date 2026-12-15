@@ -197,6 +197,8 @@ export type ServiceableRoomPageQuery = {
   sort: RoomAvailabilitySort;
   page: number;
   pageSize: number;
+  /** Rooms already known to conflict with the requested window, excluded before counting. */
+  excludeRoomIds?: readonly number[];
 };
 
 export function serviceableRoomOrderBy(
@@ -223,7 +225,11 @@ export async function listServiceableStudyRoomPage(
   tx: Transaction,
   query: ServiceableRoomPageQuery,
 ): Promise<{ rows: StudyRoomRecord[]; totalItems: number }> {
-  const where = serviceableStudyRoomWhere(query.guestCount);
+  const excluded = query.excludeRoomIds ?? [];
+  const where = serviceableStudyRoomWhere(
+    query.guestCount,
+    excluded.length === 0 ? {} : { id: { notIn: [...excluded] } },
+  );
   const totalItems = await tx.studyRoom.count({ where });
   const skip = pageOffset(query);
   const rows =
@@ -574,6 +580,17 @@ export async function listRoomBusyIntervalRows(
         (left.bookingId ?? left.rentalId ?? 0) -
           (right.bookingId ?? right.rentalId ?? 0),
     );
+}
+
+/** Room IDs with any effective busy interval intersecting `[interval.start, interval.end)`. */
+export async function listConflictingRoomIds(
+  tx: Transaction,
+  roomIds: readonly number[],
+  interval: TimeWindow,
+  now: Date,
+): Promise<number[]> {
+  const rows = await listRoomBusyIntervalRows(tx, roomIds, interval, now);
+  return [...new Set(rows.map((row) => row.roomId))];
 }
 
 /**

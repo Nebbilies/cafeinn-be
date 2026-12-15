@@ -1,11 +1,18 @@
 import { z } from 'zod';
 import { ApiError } from '../../common/api-error.ts';
+import { VIETNAM_OFFSET } from '../../common/constants/time.constants.ts';
 import { paginationQuery } from '../../common/pagination.ts';
 import { calendarDate } from '../../common/schemas/calendar-date.schema.ts';
 import { positiveIntId } from '../../common/schemas/positive-int-id.schema.ts';
 import { resourceIdValue } from '../../common/schemas/resource-id.schema.ts';
 import { vietnamDate } from '../../common/utils/time-interval.ts';
 import { maintenanceCancellationReason } from '../bookings/bookings.schema.ts';
+import {
+  ROOM_CLOSING_MINUTES,
+  ROOM_OPENING_MINUTES,
+  ROOM_SLOT_TIME_PATTERN,
+  roomClockMinutes,
+} from './rooms-calendar.ts';
 import {
   DEFAULT_ROOM_AVAILABILITY_SORT,
   DEFAULT_ROOM_SORT,
@@ -69,12 +76,18 @@ export const roomAvailabilityParameters = {
     queryInteger,
     z.int().min(MIN_ROOM_CAPACITY).max(MAX_ROOM_CAPACITY),
   ),
+  startTime: z.string().regex(ROOM_SLOT_TIME_PATTERN).optional(),
+  endTime: z.string().regex(ROOM_SLOT_TIME_PATTERN).optional(),
   sort: z
     .enum(ROOM_AVAILABILITY_SORTS)
     .default(DEFAULT_ROOM_AVAILABILITY_SORT),
 };
 
-/** Public availability query; `now` fixes which Asia/Ho_Chi_Minh dates count as past. */
+/**
+ * Public availability query; `now` fixes which Asia/Ho_Chi_Minh dates count as past and whether
+ * today's window start has already passed. A window is both times or neither, aligned to
+ * half-hours, inside `07:00 <= start < end <= 23:00`, and never starting before `now` today.
+ */
 export function publicRoomAvailabilityQuery(now: Date = new Date()) {
   const today = vietnamDate(now);
   return paginationQuery
@@ -83,6 +96,44 @@ export function publicRoomAvailabilityQuery(now: Date = new Date()) {
     .refine((query) => query.date >= today, {
       path: ['date'],
       message: 'Date must not be earlier than today.',
+    })
+    .superRefine((query, context) => {
+      const { startTime, endTime } = query;
+      if (startTime === undefined && endTime === undefined) return;
+      if (startTime === undefined || endTime === undefined) {
+        context.addIssue({
+          code: 'custom',
+          path: ['startTime'],
+          message: 'startTime and endTime must be supplied together.',
+        });
+        return;
+      }
+      const start = roomClockMinutes(startTime);
+      const end = roomClockMinutes(endTime);
+      if (
+        start === null ||
+        end === null ||
+        start < ROOM_OPENING_MINUTES ||
+        end > ROOM_CLOSING_MINUTES ||
+        start >= end
+      ) {
+        context.addIssue({
+          code: 'custom',
+          path: ['startTime'],
+          message: 'Window must satisfy 07:00 <= startTime < endTime <= 23:00.',
+        });
+        return;
+      }
+      if (
+        query.date === today &&
+        new Date(`${query.date}T${startTime}:00${VIETNAM_OFFSET}`) < now
+      ) {
+        context.addIssue({
+          code: 'custom',
+          path: ['startTime'],
+          message: 'Window start time has already passed today.',
+        });
+      }
     });
 }
 

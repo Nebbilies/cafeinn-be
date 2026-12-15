@@ -89,6 +89,24 @@ const roomDaySlotOutput = z.object({
   available: z.boolean(),
 });
 
+const roomAvailabilityWindowOutput = z.object({
+  startTime: z.string(),
+  endTime: z.string(),
+  startsAt: z.iso.datetime(),
+  endsAt: z.iso.datetime(),
+});
+
+const roomEstimateOutput = z.object({
+  amount: z.int().min(0),
+  billableMinutes: z.int().min(0),
+  roundingMinutes: z.int().min(MIN_DURATION_MINUTES).max(MAX_DURATION_MINUTES),
+  minimumDurationMinutes: z
+    .int()
+    .min(MIN_DURATION_MINUTES)
+    .max(MAX_DURATION_MINUTES),
+  estimated: z.literal(true),
+});
+
 const publicRoomAvailabilityOutput = z.object({
   id: z.int(),
   code: z.string(),
@@ -101,7 +119,7 @@ const publicRoomAvailabilityOutput = z.object({
     .max(MAX_DURATION_MINUTES),
   roundingMinutes: z.int().min(MIN_DURATION_MINUTES).max(MAX_DURATION_MINUTES),
   slots: z.array(roomDaySlotOutput).length(ROOM_DAY_SLOT_COUNT),
-  estimate: z.null(),
+  estimate: roomEstimateOutput.nullable(),
 });
 
 const publicRoomAvailabilityEnvelope = paginatedResponse(
@@ -109,7 +127,7 @@ const publicRoomAvailabilityEnvelope = paginatedResponse(
 ).extend({
   date: calendarDate,
   timeZone: z.literal(ROOM_AVAILABILITY_TIME_ZONE),
-  window: z.null(),
+  window: roomAvailabilityWindowOutput.nullable(),
   advisoryNote: z.string(),
   emptyMessage: z.string().nullable(),
 });
@@ -131,6 +149,10 @@ const publicRoomAvailabilityQueryDescriptions = {
   pageSize: 'Number of study rooms per page.',
   date: 'Opening day (YYYY-MM-DD) in Asia/Ho_Chi_Minh. Past dates are rejected.',
   guestCount: 'Number of guests the room must seat (1-255).',
+  startTime:
+    'Optional window start (HH:MM) in Asia/Ho_Chi_Minh. Supply both times or neither, align to :00 or :30, and keep 07:00 <= start < end <= 23:00. Today it must not be in the past.',
+  endTime:
+    'Optional window end (HH:MM) in Asia/Ho_Chi_Minh. Supply both times or neither, align to :00 or :30, and keep 07:00 <= start < end <= 23:00.',
   sort: 'Sort by code, capacity, or hourly rate. Equal values are ordered by ascending room ID.',
 };
 
@@ -223,7 +245,7 @@ const exitMaintenanceErrorDescriptions: Record<number, string> = {
 };
 
 const publicRoomAvailabilityErrorDescriptions: Record<number, string> = {
-  400: 'Missing, malformed, past, or out-of-range query parameter, or an unknown query parameter (INVALID_INPUT).',
+  400: 'Missing, malformed, past, partial, unaligned, reversed, out-of-hours, or out-of-range query parameter, or an unknown query parameter (INVALID_INPUT).',
   500: 'A stored room rounding policy value is invalid (ROOM_POLICY_INVALID).',
 };
 

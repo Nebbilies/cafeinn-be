@@ -1,6 +1,7 @@
 import { Prisma } from '../../generated/prisma/client.ts';
 import { ApiError } from '../../common/api-error.ts';
 import { audit } from '../../common/audit/audit.ts';
+import { MILLISECONDS_PER_MINUTE } from '../../common/constants/time.constants.ts';
 import { pageResult } from '../../common/pagination.ts';
 import { type Transaction, transaction } from '../../database/transaction.ts';
 import { authorize } from '../auth/auth.service.ts';
@@ -20,7 +21,10 @@ import {
 } from './rooms.constants.ts';
 import {
   buildRoomDaySlots,
+  estimateRoomPrice,
   roomDayInterval,
+  roomWindowInterval,
+  type RoomEstimate,
   type RoomSlot,
 } from './rooms-calendar.ts';
 import {
@@ -47,8 +51,10 @@ import {
   hasRoomRentalHistory,
   hasUnclosedCheckedInBooking,
   listActiveRoomRentals,
+  listConflictingRoomIds,
   listRoomRoundingSettingValues,
   listServiceableStudyRoomPage,
+  listServiceableStudyRooms,
   listStudyRoomsPage,
   softDeleteStudyRoomRecord,
   studyRoomAuditState,
@@ -109,6 +115,14 @@ export function roomDetail(token: string, id: number) {
 
 const NO_ROUNDING_SETTING = { globalValue: null, roomValue: null };
 
+/** The requested half-open window, echoed with its instants on the fixed business offset. */
+export type RoomAvailabilityWindow = {
+  startTime: string;
+  endTime: string;
+  startsAt: string;
+  endsAt: string;
+};
+
 /** One room of the anonymous availability calendar: no contact fields and no stay identifiers. */
 export type PublicRoomAvailabilityItem = {
   id: number;
@@ -119,7 +133,7 @@ export type PublicRoomAvailabilityItem = {
   minimumDurationMinutes: number;
   roundingMinutes: number;
   slots: RoomSlot[];
-  estimate: null;
+  estimate: RoomEstimate | null;
 };
 
 export type PublicRoomAvailabilityResponse = {
@@ -132,27 +146,66 @@ export type PublicRoomAvailabilityResponse = {
   };
   date: string;
   timeZone: typeof ROOM_AVAILABILITY_TIME_ZONE;
-  window: null;
+  window: RoomAvailabilityWindow | null;
   advisoryNote: string;
   emptyMessage: string | null;
 };
 
+function requestedAvailabilityWindow(query: PublicRoomAvailabilityQuery) {
+  if (query.startTime === undefined || query.endTime === undefined) return null;
+  const interval = roomWindowInterval(
+    query.date,
+    query.startTime,
+    query.endTime,
+  );
+  return {
+    startTime: query.startTime,
+    endTime: query.endTime,
+    interval,
+    durationMinutes:
+      (interval.end.getTime() - interval.start.getTime()) /
+      MILLISECONDS_PER_MINUTE,
+  };
+}
+
 /**
  * Reads one page of serviceable study rooms for an anonymous caller and marks each room's full
- * opening-day grid. Count and page share one RepeatableRead snapshot. Every room reports its whole
- * 07:00-23:00 day and a `null` estimate, because no time window is requested.
+ * opening-day grid. Count and page share one RepeatableRead snapshot. A requested time window
+ * first excludes rooms with any effective conflict in it, so paging sees only rooms free across
+ * the window; those rooms also carry an advisory price estimate.
  */
 export function listPublicRoomAvailability(
   query: PublicRoomAvailabilityQuery,
 ): Promise<PublicRoomAvailabilityResponse> {
   return transaction(async (tx) => {
     const now = new Date();
-    const interval = roomDayInterval(query.date);
-    const { rows, totalItems } = await listServiceableStudyRoomPage(tx, query);
+    const dayInterval = roomDayInterval(query.date);
+    const requestedWindow = requestedAvailabilityWindow(query);
+
+    let excludeRoomIds: number[] = [];
+    if (requestedWindow !== null) {
+      const serviceable = await listServiceableStudyRooms(tx, {
+        guestCount: query.guestCount,
+      });
+      excludeRoomIds = await listConflictingRoomIds(
+        tx,
+        serviceable.map((room) => room.id),
+        requestedWindow.interval,
+        now,
+      );
+    }
+
+    const { rows, totalItems } = await listServiceableStudyRoomPage(tx, {
+      guestCount: query.guestCount,
+      sort: query.sort,
+      page: query.page,
+      pageSize: query.pageSize,
+      excludeRoomIds,
+    });
     const roomIds = rows.map((row) => row.id);
     const [busyRooms, roundingValues] = await Promise.all([
       findRoomAvailability(tx, {
-        interval,
+        interval: dayInterval,
         guestCount: query.guestCount,
         roomIds,
         now,
@@ -163,25 +216,44 @@ export function listPublicRoomAvailability(
       busyRooms.map((room) => [room.id, room.busyIntervals]),
     );
 
-    const items: PublicRoomAvailabilityItem[] = rows.map((row) => ({
-      id: row.id,
-      code: row.code,
-      name: row.name,
-      capacity: row.capacity,
-      hourlyRate: row.hourlyRate,
-      minimumDurationMinutes: row.minimumDurationMinutes,
-      roundingMinutes: resolveEffectiveRoundingMinutes(
+    const items: PublicRoomAvailabilityItem[] = rows.map((row) => {
+      const roundingMinutes = resolveEffectiveRoundingMinutes(
         roundingValues.get(row.id) ?? NO_ROUNDING_SETTING,
-      ),
-      slots: buildRoomDaySlots(interval, busyByRoom.get(row.id) ?? []),
-      estimate: null,
-    }));
+      );
+      return {
+        id: row.id,
+        code: row.code,
+        name: row.name,
+        capacity: row.capacity,
+        hourlyRate: row.hourlyRate,
+        minimumDurationMinutes: row.minimumDurationMinutes,
+        roundingMinutes,
+        slots: buildRoomDaySlots(dayInterval, busyByRoom.get(row.id) ?? []),
+        estimate:
+          requestedWindow === null
+            ? null
+            : estimateRoomPrice({
+                hourlyRate: row.hourlyRate,
+                minimumDurationMinutes: row.minimumDurationMinutes,
+                roundingMinutes,
+                durationMinutes: requestedWindow.durationMinutes,
+              }),
+      };
+    });
 
     return {
       ...pageResult(items, query, totalItems),
       date: query.date,
       timeZone: ROOM_AVAILABILITY_TIME_ZONE,
-      window: null,
+      window:
+        requestedWindow === null
+          ? null
+          : {
+              startTime: requestedWindow.startTime,
+              endTime: requestedWindow.endTime,
+              startsAt: requestedWindow.interval.start.toISOString(),
+              endsAt: requestedWindow.interval.end.toISOString(),
+            },
       advisoryNote: ROOM_AVAILABILITY_ADVISORY_NOTE,
       emptyMessage: items.length === 0 ? ROOM_AVAILABILITY_EMPTY_MESSAGE : null,
     };
