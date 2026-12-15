@@ -17,6 +17,7 @@ try {
       publicPerMinute: environment.ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT_PER_MINUTE,
       staffPerMinute: environment.ROOM_AVAILABILITY_STAFF_RATE_LIMIT_PER_MINUTE,
     },
+    roomBookingHorizonDays: environment.ROOM_BOOKING_HORIZON_DAYS,
   }).listen(environment.PORT, () => {
     logger.info({ port: environment.PORT }, 'API listening');
     if (environment.DATABASE_URL) stopScheduleNotifications = startScheduleNotificationWorker(() => {

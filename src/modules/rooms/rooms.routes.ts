@@ -29,10 +29,16 @@ export interface RoomAvailabilityRateLimits {
   staffPerMinute: number;
 }
 
+/** Availability route settings: per-minute budgets plus the published booking horizon. */
+export interface RoomAvailabilitySettings extends RoomAvailabilityRateLimits {
+  bookingHorizonDays: number;
+}
+
 export function createRoomRoutes({
   publicPerMinute,
   staffPerMinute,
-}: RoomAvailabilityRateLimits) {
+  bookingHorizonDays,
+}: RoomAvailabilitySettings) {
   const roomRoutes = Router();
   const publicRoomRoutes = Router();
 
@@ -41,7 +47,10 @@ export function createRoomRoutes({
     rateLimit(publicPerMinute),
     async (req, res) => {
       res.json(
-        await listPublicRoomAvailability(roomAvailabilityQuery().parse(req.query)),
+        await listPublicRoomAvailability(
+          roomAvailabilityQuery().parse(req.query),
+          bookingHorizonDays,
+        ),
       );
     },
   );
@@ -58,7 +67,8 @@ export function createRoomRoutes({
       res.json(
         await listStaffRoomAvailability(
           requireToken(req),
-          roomAvailabilityQuery().parse(req.query),
+          roomAvailabilityQuery({ allowPast: true }).parse(req.query),
+          bookingHorizonDays,
         ),
       );
     },

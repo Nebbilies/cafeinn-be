@@ -18,6 +18,19 @@ export const DEFAULT_ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT = 60;
 export const DEFAULT_ROOM_AVAILABILITY_STAFF_RATE_LIMIT = 240;
 const perMinuteLimitSchema = z.coerce.number().int().min(1);
 
+/**
+ * Study-room availability publishes the booking horizon so callers can bound a date picker:
+ * today through `ROOM_BOOKING_HORIZON_DAYS - 1` days ahead in Asia/Ho_Chi_Minh.
+ */
+export const DEFAULT_ROOM_BOOKING_HORIZON_DAYS = 7;
+export const MIN_ROOM_BOOKING_HORIZON_DAYS = 1;
+export const MAX_ROOM_BOOKING_HORIZON_DAYS = 365;
+const bookingHorizonDaysSchema = z.coerce
+  .number()
+  .int()
+  .min(MIN_ROOM_BOOKING_HORIZON_DAYS)
+  .max(MAX_ROOM_BOOKING_HORIZON_DAYS);
+
 const environmentSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().min(1).max(65535).default(4000),
@@ -35,6 +48,9 @@ const environmentSchema = z.object({
   ),
   ROOM_AVAILABILITY_STAFF_RATE_LIMIT_PER_MINUTE: perMinuteLimitSchema.default(
     DEFAULT_ROOM_AVAILABILITY_STAFF_RATE_LIMIT,
+  ),
+  ROOM_BOOKING_HORIZON_DAYS: bookingHorizonDaysSchema.default(
+    DEFAULT_ROOM_BOOKING_HORIZON_DAYS,
   ),
   DATABASE_URL: databaseUrlSchema.optional(),
   CLOUDINARY_URL: z.url().refine((value) => {

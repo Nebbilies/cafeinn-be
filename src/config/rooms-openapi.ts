@@ -5,6 +5,7 @@ import {
 } from '../common/pagination.ts';
 import { calendarDate } from '../common/schemas/calendar-date.schema.ts';
 import {
+  BOOKING_CODE_PATTERN,
   MAX_DURATION_MINUTES,
   MAX_HOURLY_RATE,
   MAX_ROOM_AMENITIES_LENGTH,
@@ -14,10 +15,16 @@ import {
   MIN_HOURLY_RATE,
   MIN_ROOM_CAPACITY,
   ROOM_AVAILABILITY_TIME_ZONE,
+  ROOM_BUSY_INTERVAL_STATUSES,
   ROOM_STATUSES,
   ROOMS_MANAGE_PERMISSION,
 } from '../modules/rooms/rooms.constants.ts';
-import { ROOM_DAY_SLOT_COUNT } from '../modules/rooms/rooms-calendar.ts';
+import {
+  ROOM_DAY_END_TIME,
+  ROOM_DAY_SLOT_COUNT,
+  ROOM_DAY_START_TIME,
+  ROOM_SLOT_MINUTES,
+} from '../modules/rooms/rooms-calendar.ts';
 import {
   createStudyRoom,
   enterMaintenanceBody,
@@ -127,7 +134,13 @@ const publicRoomAvailabilityOutput = z.object({
 
 const staffRoomBusyIntervalOutput = z.object({
   kind: z.enum(['BOOKING', 'RENTAL']),
+  status: z.enum(ROOM_BUSY_INTERVAL_STATUSES),
   bookingId: z.int().optional(),
+  bookingCode: z
+    .string()
+    .regex(BOOKING_CODE_PATTERN)
+    .optional()
+    .describe('Counter-readable stay reference of `bookingId`, for example `DP007`.'),
   rentalId: z.int().optional(),
   startsAt: z.iso.datetime(),
   endsAt: z.iso.datetime(),
@@ -139,9 +152,18 @@ const staffRoomAvailabilityOutput = publicRoomAvailabilityOutput.extend({
   busyIntervals: z.array(staffRoomBusyIntervalOutput),
 });
 
+const roomBookingWindowOutput = z.object({
+  firstDate: calendarDate,
+  lastDate: calendarDate,
+});
+
 const roomAvailabilityEnvelopeFields = {
   date: calendarDate,
   timeZone: z.literal(ROOM_AVAILABILITY_TIME_ZONE),
+  opensAt: z.literal(ROOM_DAY_START_TIME),
+  closesAt: z.literal(ROOM_DAY_END_TIME),
+  slotMinutes: z.literal(ROOM_SLOT_MINUTES),
+  bookingWindow: roomBookingWindowOutput,
   window: roomAvailabilityWindowOutput.nullable(),
   advisoryNote: z.string(),
   emptyMessage: z.string().nullable(),
@@ -179,6 +201,14 @@ const roomAvailabilityQueryDescriptions = {
   amenities:
     'Optional comma-separated amenity terms. Each term is trimmed and non-empty, at most 10 terms of at most 50 characters are accepted, and repeated terms match once. A room matches only when its amenities contain every term, case-insensitively; a room without amenities never matches.',
   sort: 'Sort by code, capacity, or hourly rate. Equal values are ordered by ascending room ID.',
+};
+
+/** The staff calendar also reviews past opening days and past window starts. */
+const staffRoomAvailabilityQueryDescriptions = {
+  ...roomAvailabilityQueryDescriptions,
+  date: 'Opening day (YYYY-MM-DD) in Asia/Ho_Chi_Minh. Past dates are allowed for staff review.',
+  startTime:
+    'Optional window start (HH:MM) in Asia/Ho_Chi_Minh. Supply both times or neither, align to :00 or :30, and keep 07:00 <= start < end <= 23:00. Past start times are allowed for staff review.',
 };
 
 function content(schema: z.ZodType, io: 'input' | 'output' = 'output') {
@@ -277,6 +307,7 @@ const publicRoomAvailabilityErrorDescriptions: Record<number, string> = {
 
 const staffRoomAvailabilityErrorDescriptions: Record<number, string> = {
   ...publicRoomAvailabilityErrorDescriptions,
+  400: 'Missing, malformed, partial, unaligned, reversed, out-of-hours, or out-of-range query parameter, or an unknown query parameter (INVALID_INPUT).',
   401: 'Authentication session required or expired (SESSION_REQUIRED).',
   403: `Missing ${ROOMS_MANAGE_PERMISSION} or sales.manage permission (FORBIDDEN).`,
   429: 'Too many staff availability reads from this caller within the current minute (RATE_LIMITED).',
@@ -319,7 +350,7 @@ export const roomPaths = {
       tags: ['Rooms'],
       summary: 'List study-room availability',
       description:
-        'Returns one page of active study rooms that seat the party for the requested Asia/Ho_Chi_Minh opening day, each with its 32 half-hour availability cells from 07:00 to 23:00. Anonymous callers are allowed, the response is private and must not be stored, and availability is confirmed only when a booking is created. Requests are rate-limited per caller address and return 429 RATE_LIMITED once the anonymous budget for the current minute is exhausted.',
+        'Returns one page of active study rooms that seat the party for the requested Asia/Ho_Chi_Minh opening day, each with its 32 half-hour availability cells from 07:00 to 23:00. The envelope echoes the opening hours (`opensAt`, `closesAt`), the slot width in minutes (`slotMinutes`), and the booking horizon (`bookingWindow`) as Asia/Ho_Chi_Minh dates from today through the last bookable day. Anonymous callers are allowed, the response is private and must not be stored, and availability is confirmed only when a booking is created. Occupant contacts and booking or rental identifiers never appear. Requests are rate-limited per caller address and return 429 RATE_LIMITED once the anonymous budget for the current minute is exhausted.',
       security: [],
       parameters: queryParameters(
         { ...paginationParameters, ...roomAvailabilityParameters },
@@ -347,17 +378,17 @@ export const roomPaths = {
     get: {
       tags: ['Rooms'],
       summary: 'List study-room availability for staff',
-      description: `Returns the same availability calendar as the public lookup for counter and assisted-booking use: one page of active study rooms that seat the party for the requested Asia/Ho_Chi_Minh opening day, each with its 32 half-hour cells from 07:00 to 23:00. Requires ${ROOMS_MANAGE_PERMISSION} or sales.manage. Each room adds \`busyIntervals\` with the occupying HELD or CHECKED_IN bookings and active rentals, their representative contact name and phone, and the stay identifier, ordered by start time then stay ID. Walk-in rentals without their own contact fall back to the linked booking contact. The response is private and must not be stored, and availability is confirmed only when a booking is created. Requests are rate-limited per caller address on a separate staff budget and return 429 RATE_LIMITED once the budget for the current minute is exhausted.`,
+      description: `Returns the same availability calendar as the public lookup for counter and assisted-booking use: one page of active study rooms that seat the party for the requested Asia/Ho_Chi_Minh opening day, each with its 32 half-hour cells from 07:00 to 23:00, plus the same opening hours, slot width, and booking horizon in the envelope. Past opening days and past window starts are accepted for review. Requires ${ROOMS_MANAGE_PERMISSION} or sales.manage. Each room adds \`busyIntervals\` with the occupying stays: held bookings, checked-in stays, and active rentals. Each interval carries \`status\` (HELD or IN_USE); a stay that came from a booking also carries \`bookingId\` with its counter-readable \`bookingCode\` (DP plus the zero-padded booking ID). Intervals are ordered by start time then stay ID. A checked-in booking with an active rental appears once, as the rental. Walk-in rentals without their own contact fall back to the linked booking contact. The response is private and must not be stored, and availability is confirmed only when a booking is created. Requests are rate-limited per caller address on a separate staff budget and return 429 RATE_LIMITED once the budget for the current minute is exhausted.`,
       security: [{ staffCookie: [] }],
       parameters: queryParameters(
         { ...paginationParameters, ...roomAvailabilityParameters },
-        roomAvailabilityQueryDescriptions,
+        staffRoomAvailabilityQueryDescriptions,
         ['date', 'guestCount'],
       ),
       responses: {
         '200': {
           description:
-            'Paginated study-room availability calendar with occupying stays and their representative contacts. `emptyMessage` asks the caller to adjust filters when no room matches.',
+            'Paginated study-room availability calendar with occupying stays, their `status`, and their representative contacts. `emptyMessage` asks the caller to adjust filters when no room matches.',
           content: content(staffRoomAvailabilityEnvelope),
         },
         ...errorResponses([400, 401, 403, 429, 500], staffRoomAvailabilityErrorDescriptions, {

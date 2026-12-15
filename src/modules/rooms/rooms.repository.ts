@@ -6,6 +6,7 @@ import {
   GLOBAL_ROUNDING_SETTING_KEY,
   roomRoundingSettingKey,
   type RoomAvailabilitySort,
+  type RoomBusyIntervalStatus,
   type StudyRoomSort,
   type StudyRoomStatusValue,
 } from './rooms.constants.ts';
@@ -505,6 +506,7 @@ export async function hasUnclosedCheckedInBooking(
 /** One effective busy interval of a room, before contact redaction. */
 export type RoomBusyIntervalRow = {
   kind: 'BOOKING' | 'RENTAL';
+  status: RoomBusyIntervalStatus;
   roomId: number;
   bookingId: number | null;
   rentalId: number | null;
@@ -523,8 +525,10 @@ function overlapsWindow(
 
 /**
  * Reads the effective busy intervals intersecting `[interval.start, interval.end)` for the
- * requested rooms: HELD and unclosed CHECKED_IN bookings, and active rentals. Adjacent
- * intervals do not intersect, and cancelled, no-show, and completed stays do not block.
+ * requested rooms: HELD bookings, CHECKED_IN bookings that never opened a rental, and active
+ * rentals. A CHECKED_IN booking with a rental is represented by that rental alone, so its stay
+ * blocks once instead of twice. Adjacent intervals do not intersect, and cancelled, no-show, and
+ * completed stays do not block.
  */
 export async function listRoomBusyIntervalRows(
   tx: Transaction,
@@ -540,17 +544,12 @@ export async function listRoomBusyIntervalRows(
       roomId: { in: ids },
       expectedCheckinAt: { lt: interval.end },
       expectedCheckoutAt: { gt: interval.start },
-      OR: [
-        { status: 'HELD' },
-        {
-          status: 'CHECKED_IN',
-          roomRentals: { none: { checkedOutAt: { not: null } } },
-        },
-      ],
+      OR: [{ status: 'HELD' }, { status: 'CHECKED_IN', roomRentals: { none: {} } }],
     },
     select: {
       id: true,
       roomId: true,
+      status: true,
       contactName: true,
       phone: true,
       expectedCheckinAt: true,
@@ -567,6 +566,7 @@ export async function listRoomBusyIntervalRows(
     select: {
       id: true,
       roomId: true,
+      roomBookingId: true,
       contactName: true,
       phone: true,
       checkedInAt: true,
@@ -578,6 +578,9 @@ export async function listRoomBusyIntervalRows(
   const rows: RoomBusyIntervalRow[] = [
     ...bookings.map((booking) => ({
       kind: 'BOOKING' as const,
+      // A hold is not in the room yet; a checked-in booking without a rental already occupies it.
+      status:
+        booking.status === 'HELD' ? ('HELD' as const) : ('IN_USE' as const),
       roomId: booking.roomId,
       bookingId: booking.id,
       rentalId: null,
@@ -589,8 +592,9 @@ export async function listRoomBusyIntervalRows(
     // An overrunning rental stays busy until the reference instant without blocking later slots.
     ...rentals.map((rental) => ({
       kind: 'RENTAL' as const,
+      status: 'IN_USE' as const,
       roomId: rental.roomId,
-      bookingId: null,
+      bookingId: rental.roomBookingId,
       rentalId: rental.id,
       startsAt: rental.checkedInAt,
       endsAt:

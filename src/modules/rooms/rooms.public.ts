@@ -3,6 +3,7 @@ import type { Transaction } from '../../database/transaction.ts';
 import type { TimeWindow } from '../../common/utils/time-interval.ts';
 import {
   DEFAULT_ROUNDING_MINUTES,
+  type RoomBusyIntervalStatus,
   type StudyRoomStatusValue,
 } from './rooms.constants.ts';
 import {
@@ -127,6 +128,7 @@ export type RoomBusyInterval = {
 
 /** A room's effective busy interval for staff views, carrying the occupant's representative contact. */
 export type RoomBusyIntervalContact = RoomBusyInterval & {
+  status: RoomBusyIntervalStatus;
   bookingId?: number;
   rentalId?: number;
   contactName: string | null;
@@ -169,6 +171,7 @@ function toBusyIntervalContact(
 ): RoomBusyIntervalContact {
   return {
     kind: row.kind,
+    status: row.status,
     startsAt: row.startsAt,
     endsAt: row.endsAt,
     ...(row.bookingId === null ? {} : { bookingId: row.bookingId }),

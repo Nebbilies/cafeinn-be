@@ -117,18 +117,28 @@ export const roomAvailabilityParameters = {
     .default(DEFAULT_ROOM_AVAILABILITY_SORT),
 };
 
+export type RoomAvailabilityQueryOptions = {
+  /** Fixes which Asia/Ho_Chi_Minh dates count as past and whether today's window start has passed. */
+  now?: Date;
+  /** Staff calendars review past days; the anonymous calendar only looks forward. */
+  allowPast?: boolean;
+};
+
 /**
- * Availability query shared by the anonymous and staff calendars; `now` fixes which
- * Asia/Ho_Chi_Minh dates count as past and whether today's window start has already passed.
- * A window is both times or neither, aligned to half-hours, inside `07:00 <= start < end <= 23:00`,
- * and never starting before `now` today.
+ * Availability query shared by the anonymous and staff calendars. `now` fixes which
+ * Asia/Ho_Chi_Minh dates count as past and whether today's window start has already passed, and
+ * `allowPast` drops both past checks for staff review. A window is both times or neither, aligned
+ * to half-hours, inside `07:00 <= start < end <= 23:00`, and never starting before `now` today.
  */
-export function roomAvailabilityQuery(now: Date = new Date()) {
+export function roomAvailabilityQuery({
+  now = new Date(),
+  allowPast = false,
+}: RoomAvailabilityQueryOptions = {}) {
   const today = vietnamDate(now);
   return paginationQuery
     .safeExtend(roomAvailabilityParameters)
     .strict()
-    .refine((query) => query.date >= today, {
+    .refine((query) => allowPast || query.date >= today, {
       path: ['date'],
       message: 'Date must not be earlier than today.',
     })
@@ -159,6 +169,7 @@ export function roomAvailabilityQuery(now: Date = new Date()) {
         });
         return;
       }
+      if (allowPast) return;
       if (
         query.date === today &&
         new Date(`${query.date}T${startTime}:00${VIETNAM_OFFSET}`) < now

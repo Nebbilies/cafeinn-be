@@ -1,9 +1,10 @@
 import {
+  MILLISECONDS_PER_DAY,
   MILLISECONDS_PER_MINUTE,
   VIETNAM_OFFSET,
   VIETNAM_OFFSET_MS,
 } from '../../common/constants/time.constants.ts';
-import { overlaps, type TimeWindow } from '../../common/utils/time-interval.ts';
+import { overlaps, vietnamDate, type TimeWindow } from '../../common/utils/time-interval.ts';
 
 export const ROOM_DAY_START_TIME = '07:00';
 export const ROOM_DAY_END_TIME = '23:00';
@@ -90,6 +91,16 @@ function businessClockTime(instant: Date): string {
   return new Date(instant.getTime() + VIETNAM_OFFSET_MS)
     .toISOString()
     .slice(11, 16);
+}
+
+/** Asia/Ho_Chi_Minh calendar date `days` after `date`; a negative offset walks backwards. */
+export function addVietnamDays(date: string, days: number): string {
+  return vietnamDate(
+    new Date(
+      Date.parse(`${date}T00:00:00${VIETNAM_OFFSET}`) +
+        days * MILLISECONDS_PER_DAY,
+    ),
+  );
 }
 
 /**

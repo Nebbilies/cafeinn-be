@@ -160,6 +160,26 @@ async function withDroppingSmtp<T>(
   }
 }
 
+/**
+ * Checks the envelope fields both availability calendars publish: the opening hours, the slot
+ * width, and the booking horizon from today through six days ahead by default.
+ */
+function expectAvailabilityDayEnvelope(body: {
+  opensAt: string;
+  closesAt: string;
+  slotMinutes: number;
+  bookingWindow: { firstDate: string; lastDate: string };
+}) {
+  assert.equal(body.opensAt, '07:00');
+  assert.equal(body.closesAt, '23:00');
+  assert.equal(body.slotMinutes, 30);
+  const now = Date.now();
+  assert.deepEqual(body.bookingWindow, {
+    firstDate: vietnamDate(new Date(now)),
+    lastDate: vietnamDate(new Date(now + 6 * MILLISECONDS_PER_DAY)),
+  });
+}
+
 test('study-room directory, pricing seam, booking maintenance seam, and maintenance lifecycle on isolated MySQL', async (context) => {
   const db = getPrisma();
   context.after(disconnectDatabase);
@@ -1630,8 +1650,8 @@ test('study-room availability and interval conflict seam on isolated MySQL', asy
     checkedInAt: vn('09:00:00'),
     expectedCheckoutAt: vn('13:00:00'),
   });
+  // The active rental represents the checked-in stay, so the stay blocks once, not twice.
   assert.deepEqual(busyCells(await availability(checkedInRoom.id, window('09:00:00', '13:00:00'))), [
-    ['BOOKING', vn('09:00:00').toISOString(), vn('13:00:00').toISOString()],
     ['RENTAL', vn('09:00:00').toISOString(), vn('13:00:00').toISOString()],
   ]);
   assert.equal(await conflict(checkedInRoom.id, window('12:00:00', '13:00:00')), true);
@@ -1814,7 +1834,6 @@ test('study-room availability and interval conflict seam on isolated MySQL', asy
   );
   assert.equal(redacted.length, 1);
   assert.deepEqual(redacted[0]?.busyIntervals, [
-    { kind: 'BOOKING', startsAt: vn('09:00:00'), endsAt: vn('13:00:00') },
     { kind: 'RENTAL', startsAt: vn('09:00:00'), endsAt: vn('13:00:00') },
   ]);
   for (const busy of redacted[0]?.busyIntervals ?? []) {
@@ -1835,17 +1854,11 @@ test('study-room availability and interval conflict seam on isolated MySQL', asy
   );
   assert.deepEqual(withContacts[0]?.busyIntervals, [
     {
-      kind: 'BOOKING',
+      kind: 'RENTAL',
+      status: 'IN_USE',
       startsAt: vn('09:00:00'),
       endsAt: vn('13:00:00'),
       bookingId: checkedInBooking.id,
-      contactName: 'Checked In Guest',
-      phone: '0900000204',
-    },
-    {
-      kind: 'RENTAL',
-      startsAt: vn('09:00:00'),
-      endsAt: vn('13:00:00'),
       rentalId: checkedInRental.id,
       contactName: 'Checked In Guest',
       phone: '0900000204',
@@ -2065,7 +2078,9 @@ test('staff study-room availability with representative contacts on isolated MyS
 
   type BusyInterval = {
     kind: 'BOOKING' | 'RENTAL';
+    status: 'HELD' | 'IN_USE';
     bookingId?: number;
+    bookingCode?: string;
     rentalId?: number;
     startsAt: string;
     endsAt: string;
@@ -2089,6 +2104,9 @@ test('staff study-room availability with representative contacts on isolated MyS
     assert.ok(room, code);
     return room;
   };
+  /** Counter-readable stay reference published beside a booking ID. */
+  const stayCode = (bookingId: number) =>
+    `DP${String(bookingId).padStart(3, '0')}`;
   const defaultQuery = `date=${day}&guestCount=${guestCount}`;
 
   // --- 1. Session and any-of authorization ---
@@ -2127,6 +2145,7 @@ test('staff study-room availability with representative contacts on isolated MyS
   });
   assert.equal(admin.body.window, null);
   assert.equal(admin.body.timeZone, 'Asia/Ho_Chi_Minh');
+  expectAvailabilityDayEnvelope(admin.body);
   assert.match(admin.body.advisoryNote, /confirmed only when the booking is created/i);
   assert.equal(admin.body.emptyMessage, null);
   for (const room of admin.body.items as AvailabilityItem[]) {
@@ -2168,7 +2187,7 @@ test('staff study-room availability with representative contacts on isolated MyS
     assert.deepEqual(staffRoom, publicRoom, publicRoom.code);
     assert.ok(busyIntervals !== undefined);
   }
-  for (const banned of ['busyIntervals', 'contactName', 'phone', 'bookingId', 'rentalId']) {
+  for (const banned of ['busyIntervals', 'contactName', 'phone', 'bookingId', 'bookingCode', 'rentalId']) {
     assert.equal(JSON.stringify(publicCalendar.body).includes(banned), false, banned);
   }
 
@@ -2177,7 +2196,9 @@ test('staff study-room availability with representative contacts on isolated MyS
   assert.deepEqual(roomOf(admin.body.items, 'S402').busyIntervals, [
     {
       kind: 'BOOKING',
+      status: 'HELD',
       bookingId: heldBooking.id,
+      bookingCode: stayCode(heldBooking.id),
       startsAt: at('09:00:00').toISOString(),
       endsAt: at('10:00:00').toISOString(),
       contactName: 'Held Contact',
@@ -2185,35 +2206,26 @@ test('staff study-room availability with representative contacts on isolated MyS
     },
   ]);
 
-  // A linked rental without its own walk-in contact falls back to the booking contact.
-  const checkedInIntervals = roomOf(admin.body.items, 'S403').busyIntervals ?? [];
-  assert.equal(checkedInIntervals.length, 2);
-  const checkedInBookingInterval = checkedInIntervals.find(
-    (busy) => busy.bookingId === checkedInBooking.id,
-  );
-  const checkedInRentalInterval = checkedInIntervals.find(
-    (busy) => busy.rentalId === linkedRental.id,
-  );
-  assert.deepEqual(checkedInBookingInterval, {
-    kind: 'BOOKING',
-    bookingId: checkedInBooking.id,
-    startsAt: at('12:00:00').toISOString(),
-    endsAt: at('15:00:00').toISOString(),
-    contactName: 'Booking Contact',
-    phone: '0900000403',
-  });
-  assert.deepEqual(checkedInRentalInterval, {
-    kind: 'RENTAL',
-    rentalId: linkedRental.id,
-    startsAt: at('12:00:00').toISOString(),
-    endsAt: at('14:00:00').toISOString(),
-    contactName: 'Booking Contact',
-    phone: '0900000403',
-  });
+  // A checked-in stay with an active rental appears once, as the rental that represents it,
+  // which inherits the booking reference and falls back to the booking contact.
+  assert.deepEqual(roomOf(admin.body.items, 'S403').busyIntervals, [
+    {
+      kind: 'RENTAL',
+      status: 'IN_USE',
+      bookingId: checkedInBooking.id,
+      bookingCode: stayCode(checkedInBooking.id),
+      rentalId: linkedRental.id,
+      startsAt: at('12:00:00').toISOString(),
+      endsAt: at('14:00:00').toISOString(),
+      contactName: 'Booking Contact',
+      phone: '0900000403',
+    },
+  ]);
 
   assert.deepEqual(roomOf(admin.body.items, 'S404').busyIntervals, [
     {
       kind: 'RENTAL',
+      status: 'IN_USE',
       rentalId: walkInRental.id,
       startsAt: at('14:00:00').toISOString(),
       endsAt: at('15:30:00').toISOString(),
@@ -2286,6 +2298,35 @@ test('staff study-room availability with representative contacts on isolated MyS
     totalItems: 6,
     totalPages: 1,
   });
+
+  // --- 6. Staff review reaches past opening days that the anonymous calendar rejects ---
+  const pastDay = '2020-01-01';
+  const pastQuery = `date=${pastDay}&guestCount=${guestCount}&startTime=09:00&endTime=10:00`;
+  const publicPast = await getPublicAvailability(pastQuery);
+  assert.equal(publicPast.status, 400);
+  assert.equal(publicPast.body.error.code, 'INVALID_INPUT');
+
+  const staffPast = await getStaffAvailability(pastQuery, adminSession.cookie);
+  assert.equal(staffPast.status, 200);
+  assert.equal(staffPast.body.date, pastDay);
+  assert.deepEqual(staffPast.body.window, {
+    startTime: '09:00',
+    endTime: '10:00',
+    startsAt: new Date(`${pastDay}T09:00:00+07:00`).toISOString(),
+    endsAt: new Date(`${pastDay}T10:00:00+07:00`).toISOString(),
+  });
+  // No stay overlaps that past day, so every serviceable room stays available.
+  assert.deepEqual(windowCodes(staffPast.body), [
+    'S401',
+    'S402',
+    'S403',
+    'S404',
+    'S405',
+    'S409',
+  ]);
+  for (const room of staffPast.body.items as AvailabilityItem[]) {
+    assert.ok(room.slots.every((slot) => slot.available), room.code);
+  }
 
   // No room outside the serviceable set ever appears, and every earlier room stays excluded.
   const allCodes = new Set(windowCodes(admin.body));
@@ -2467,6 +2508,7 @@ test('public study-room availability calendar on isolated MySQL', async (context
   assert.equal(calendar.headers.get('cache-control'), 'private, no-store');
   assert.equal(calendar.body.date, day);
   assert.equal(calendar.body.timeZone, 'Asia/Ho_Chi_Minh');
+  expectAvailabilityDayEnvelope(calendar.body);
   assert.equal(calendar.body.window, null);
   assert.match(
     calendar.body.advisoryNote,
@@ -2510,7 +2552,7 @@ test('public study-room availability calendar on isolated MySQL', async (context
     assert.equal(room.slots[31]?.endTime, '23:00');
   }
   // No guest contact detail or stay identifier crosses the anonymous boundary.
-  for (const banned of ['contactName', 'phone', 'email', 'deletedAt', 'bookingId', 'rentalId']) {
+  for (const banned of ['contactName', 'phone', 'email', 'deletedAt', 'bookingId', 'bookingCode', 'rentalId']) {
     assert.doesNotMatch(calendar.text, new RegExp(banned));
   }
   // Every seeded contact value, including the walk-in and completed-rental phones, stays absent.
@@ -2533,13 +2575,13 @@ test('public study-room availability calendar on isolated MySQL', async (context
   };
   assert.deepEqual(busyStartTimes(roomOf('A301')), []);
   assert.deepEqual(busyStartTimes(roomOf('A302')), ['09:00', '09:30', '10:00']);
+  // The checked-in stay blocks once, through the live rental that planned checkout at 14:00,
+  // rather than through both the rental and the booking's original 15:00 plan.
   assert.deepEqual(busyStartTimes(roomOf('A303')), [
     '12:00',
     '12:30',
     '13:00',
     '13:30',
-    '14:00',
-    '14:30',
   ]);
   assert.deepEqual(busyStartTimes(roomOf('A304')), ['14:00', '14:30', '15:00']);
   assert.deepEqual(busyStartTimes(roomOf('A308')), []);

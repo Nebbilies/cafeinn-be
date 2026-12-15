@@ -15,6 +15,7 @@ import { errorHandler } from "./common/middleware/error-handler.ts";
 import {
   DEFAULT_ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT,
   DEFAULT_ROOM_AVAILABILITY_STAFF_RATE_LIMIT,
+  DEFAULT_ROOM_BOOKING_HORIZON_DAYS,
   localPortalOrigin,
 } from "./config/env.ts";
 import {
@@ -56,12 +57,17 @@ export function createApp({
   corsOrigin = localPortalOrigin,
   trustedProxyIp,
   roomAvailabilityRateLimits = defaultRoomAvailabilityRateLimits,
+  roomBookingHorizonDays = DEFAULT_ROOM_BOOKING_HORIZON_DAYS,
 }: {
   corsOrigin?: string;
   trustedProxyIp?: string;
   roomAvailabilityRateLimits?: RoomAvailabilityRateLimits;
+  roomBookingHorizonDays?: number;
 } = {}) {
-  const { roomRoutes, publicRoomRoutes } = createRoomRoutes(roomAvailabilityRateLimits);
+  const { roomRoutes, publicRoomRoutes } = createRoomRoutes({
+    ...roomAvailabilityRateLimits,
+    bookingHorizonDays: roomBookingHorizonDays,
+  });
   const app = express();
   const staffOrigin = corsOrigin === "*" ? localPortalOrigin : corsOrigin;
   app.disable("x-powered-by");

@@ -6,16 +6,27 @@ import { vietnamDate } from '../src/common/utils/time-interval.ts';
 import {
   DEFAULT_ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT,
   DEFAULT_ROOM_AVAILABILITY_STAFF_RATE_LIMIT,
+  DEFAULT_ROOM_BOOKING_HORIZON_DAYS,
+  MAX_ROOM_BOOKING_HORIZON_DAYS,
+  MIN_ROOM_BOOKING_HORIZON_DAYS,
   readEnvironment,
 } from '../src/config/env.ts';
 import {
+  ROOM_DAY_END_TIME,
   ROOM_DAY_SLOT_COUNT,
+  ROOM_DAY_START_TIME,
+  ROOM_SLOT_MINUTES,
   ROOM_SLOT_TIME_PATTERN,
+  addVietnamDays,
   buildRoomDaySlots,
   estimateRoomPrice,
   roomDayInterval,
 } from '../src/modules/rooms/rooms-calendar.ts';
-import { ROOM_AVAILABILITY_SORTS } from '../src/modules/rooms/rooms.constants.ts';
+import {
+  BOOKING_CODE_PATTERN,
+  ROOM_AVAILABILITY_SORTS,
+  ROOM_BUSY_INTERVAL_STATUSES,
+} from '../src/modules/rooms/rooms.constants.ts';
 import { roomAvailabilityQuery } from '../src/modules/rooms/rooms.schema.ts';
 import {
   expectInvalidQueries,
@@ -42,10 +53,14 @@ const AVAILABILITY_PARAMETER_NAMES = [
 const REQUIRED_AVAILABILITY_PARAMETERS = ['date', 'guestCount'];
 const AVAILABILITY_ENVELOPE_PROPERTIES = [
   'advisoryNote',
+  'bookingWindow',
+  'closesAt',
   'date',
   'emptyMessage',
   'items',
+  'opensAt',
   'pagination',
+  'slotMinutes',
   'timeZone',
   'window',
 ];
@@ -96,6 +111,14 @@ test('the room day is 32 half-hour cells from 07:00 to 23:00 in Asia/Ho_Chi_Minh
   }
 });
 
+test('business calendar dates advance by whole days across month, leap-day, and year ends', () => {
+  assert.equal(addVietnamDays('2027-01-15', 6), '2027-01-21');
+  assert.equal(addVietnamDays('2027-01-31', 1), '2027-02-01');
+  assert.equal(addVietnamDays('2027-12-31', 1), '2028-01-01');
+  assert.equal(addVietnamDays('2028-02-28', 1), '2028-02-29');
+  assert.equal(addVietnamDays('2027-01-01', -1), '2026-12-31');
+});
+
 test('a cell is unavailable only when an effective busy interval intersects it', () => {
   const interval = roomDayInterval('2027-01-15');
   const at = (time: string) => new Date(`2027-01-15T${time}+07:00`);
@@ -115,7 +138,7 @@ test('a cell is unavailable only when an effective busy interval intersects it',
 test('the availability window is optional, paired, aligned, ordered, inside opening hours, and not in the past today', () => {
   const now = new Date('2027-01-15T12:10:00+07:00');
   const parse = (overrides: Record<string, string>) =>
-    roomAvailabilityQuery(now).safeParse({
+    roomAvailabilityQuery({ now }).safeParse({
       date: '2027-01-15',
       guestCount: '2',
       ...overrides,
@@ -142,7 +165,7 @@ test('the availability window is optional, paired, aligned, ordered, inside open
   // After closing time every window of today has already started, while tomorrow may open at 07:00.
   const afterClosing = new Date('2027-01-15T23:30:00+07:00');
   const parseAfterClosing = (date: string, overrides: Record<string, string>) =>
-    roomAvailabilityQuery(afterClosing).safeParse({
+    roomAvailabilityQuery({ now: afterClosing }).safeParse({
       date,
       guestCount: '2',
       ...overrides,
@@ -159,10 +182,53 @@ test('the availability window is optional, paired, aligned, ordered, inside open
   );
 });
 
+test('the staff calendar accepts past opening days and past window starts', () => {
+  const now = new Date('2027-01-15T12:10:00+07:00');
+  const parse = (allowPast: boolean, overrides: Record<string, string>) =>
+    roomAvailabilityQuery({ now, allowPast }).safeParse({
+      date: '2027-01-14',
+      guestCount: '2',
+      ...overrides,
+    });
+
+  // The anonymous calendar only looks forward from today.
+  assert.equal(parse(false, {}).success, false);
+  assert.equal(parse(true, {}).success, true);
+  // Yesterday's window is reviewable even though it has already passed.
+  assert.equal(
+    parse(true, { startTime: '09:00', endTime: '10:00' }).success,
+    true,
+  );
+  // So is a window of today that already started.
+  assert.equal(
+    roomAvailabilityQuery({ now, allowPast: true }).safeParse({
+      date: '2027-01-15',
+      guestCount: '2',
+      startTime: '07:00',
+      endTime: '07:30',
+    }).success,
+    true,
+  );
+  // Every other calendar rule still applies.
+  const stillInvalid: Record<string, string>[] = [
+    { startTime: '09:00' },
+    { startTime: '09:15', endTime: '09:45' },
+    { startTime: '10:30', endTime: '10:00' },
+    { startTime: '22:30', endTime: '23:30' },
+    { startTime: '07:00', endTime: '23:01' },
+    { startTime: '06:30', endTime: '07:00' },
+    { guestCount: '0' },
+    { unknown: '1' },
+  ];
+  for (const overrides of stillInvalid) {
+    assert.equal(parse(true, overrides).success, false, JSON.stringify(overrides));
+  }
+});
+
 test('the amenities filter is optional, comma-separated, trimmed, non-empty, bounded, and deduplicated', () => {
   const now = new Date('2027-01-15T12:10:00+07:00');
   const parse = (amenities?: string) =>
-    roomAvailabilityQuery(now).safeParse({
+    roomAvailabilityQuery({ now }).safeParse({
       date: '2027-01-15',
       guestCount: '2',
       ...(amenities === undefined ? {} : { amenities }),
@@ -297,7 +363,8 @@ test('public availability serves anonymous callers and always sets private no-st
 
 /**
  * Query strings both availability calendars reject before touching storage. The anonymous
- * calendar runs the shared list plus the extra cases it alone exercises.
+ * calendar runs the shared list plus the extra cases it alone exercises, which include the past
+ * dates only it rejects.
  */
 function invalidAvailabilityQueries(today: string) {
   const valid = `date=${today}&guestCount=2`;
@@ -305,7 +372,6 @@ function invalidAvailabilityQueries(today: string) {
     shared: [
       'guestCount=2',
       `date=${today}`,
-      'date=2020-01-01&guestCount=2',
       'date=not-a-date&guestCount=2',
       `date=${today}&guestCount=0`,
       `date=${today}&guestCount=256`,
@@ -322,6 +388,8 @@ function invalidAvailabilityQueries(today: string) {
       `${valid}&startTime=10:30&endTime=10:00`,
     ],
     anonymousExtras: [
+      // An opening day before today is a review-only query for staff.
+      'date=2020-01-01&guestCount=2',
       // An impossible calendar day, a non-numeric guest count, and an order key the calendar refuses.
       'date=2027-02-30&guestCount=2',
       `date=${today}&guestCount=abc`,
@@ -368,6 +436,22 @@ test('staff availability validates its query before storage access', async (cont
   await expectInvalidQueries(base, STAFF_AVAILABILITY_PATH, shared, VALID_COOKIE);
 });
 
+test('staff availability accepts the past opening days the anonymous calendar rejects', async (context) => {
+  const base = await serve(createApp(), context);
+  const pastQuery = 'date=2020-01-01&guestCount=2&startTime=09:00&endTime=10:00';
+
+  const anonymous = await fetch(`${base}${AVAILABILITY_PATH}?${pastQuery}`);
+  assert.equal(anonymous.status, 400);
+  assert.equal((await anonymous.json()).error.code, 'INVALID_INPUT');
+
+  // The staff query clears validation; storage access comes next and fails without a database.
+  const staff = await fetch(`${base}${STAFF_AVAILABILITY_PATH}?${pastQuery}`, {
+    headers: { cookie: VALID_COOKIE },
+  });
+  assert.notEqual(staff.status, 400);
+  assert.notEqual((await staff.json()).error?.code, 'INVALID_INPUT');
+});
+
 type OpenApiSchema = {
   type?: string;
   nullable?: boolean;
@@ -375,6 +459,7 @@ type OpenApiSchema = {
   minimum?: number;
   maximum?: number;
   pattern?: string;
+  format?: string;
   minItems?: number;
   maxItems?: number;
   enum?: unknown[];
@@ -503,6 +588,7 @@ test('OpenAPI documents staff availability with staff cookie security and contac
   const busyInterval = item.properties?.busyIntervals?.items;
   assert.ok(busyInterval, 'busyIntervals');
   assert.deepEqual(sortedKeys(busyInterval.properties ?? {}), [
+    'bookingCode',
     'bookingId',
     'contactName',
     'endsAt',
@@ -510,13 +596,31 @@ test('OpenAPI documents staff availability with staff cookie security and contac
     'phone',
     'rentalId',
     'startsAt',
+    'status',
   ]);
   assert.deepEqual(propertyOf(busyInterval, 'kind').enum, ['BOOKING', 'RENTAL']);
+  assert.deepEqual(
+    propertyOf(busyInterval, 'status').enum,
+    [...ROOM_BUSY_INTERVAL_STATUSES],
+  );
+  assert.equal(
+    propertyOf(busyInterval, 'bookingCode').pattern,
+    BOOKING_CODE_PATTERN.source,
+  );
 
-  // The anonymous calendar stays free of stays, contacts, and identifiers.
+  // The anonymous calendar stays free of stays, statuses, contacts, and identifiers.
   const publicItem = expectAvailabilityEnvelope(publicOperation).item;
-  assert.equal(publicItem.properties?.busyIntervals, undefined);
-  assert.equal(publicItem.properties?.contactName, undefined);
+  for (const banned of [
+    'bookingCode',
+    'bookingId',
+    'busyIntervals',
+    'contactName',
+    'phone',
+    'rentalId',
+    'status',
+  ]) {
+    assert.equal(publicItem.properties?.[banned], undefined, banned);
+  }
 });
 
 test('OpenAPI documents the public availability calendar without staff security', async (context) => {
@@ -550,6 +654,19 @@ test('OpenAPI documents the public availability calendar without staff security'
   const slots = propertyOf(item, 'slots');
   assert.equal(slots.minItems, ROOM_DAY_SLOT_COUNT);
   assert.equal(slots.maxItems, ROOM_DAY_SLOT_COUNT);
+
+  // The envelope publishes the opening hours, the slot width, and the booking horizon.
+  assert.deepEqual(propertyOf(schema, 'opensAt').enum, [ROOM_DAY_START_TIME]);
+  assert.deepEqual(propertyOf(schema, 'closesAt').enum, [ROOM_DAY_END_TIME]);
+  assert.deepEqual(propertyOf(schema, 'slotMinutes').enum, [ROOM_SLOT_MINUTES]);
+  const bookingWindow = propertyOf(schema, 'bookingWindow');
+  assert.deepEqual(sortedKeys(bookingWindow.properties ?? {}), [
+    'firstDate',
+    'lastDate',
+  ]);
+  assert.deepEqual(bookingWindow.required, ['firstDate', 'lastDate']);
+  assert.equal(propertyOf(bookingWindow, 'firstDate').format, 'date');
+  assert.equal(propertyOf(bookingWindow, 'lastDate').format, 'date');
 
   const window = propertyOf(schema, 'window');
   assert.equal(window.nullable, true);
@@ -642,6 +759,34 @@ test('availability rate-limit budgets default to a stricter public budget and re
       }),
     /ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT_PER_MINUTE/,
   );
+});
+
+test('the booking horizon defaults to seven days and rejects out-of-range values', () => {
+  assert.equal(DEFAULT_ROOM_BOOKING_HORIZON_DAYS, 7);
+  assert.equal(
+    readEnvironment({}).ROOM_BOOKING_HORIZON_DAYS,
+    DEFAULT_ROOM_BOOKING_HORIZON_DAYS,
+  );
+  const horizon = (value: string) =>
+    readEnvironment({ ROOM_BOOKING_HORIZON_DAYS: value })
+      .ROOM_BOOKING_HORIZON_DAYS;
+  assert.equal(horizon(String(MIN_ROOM_BOOKING_HORIZON_DAYS)), 1);
+  assert.equal(horizon(String(MAX_ROOM_BOOKING_HORIZON_DAYS)), 365);
+  assert.equal(horizon('30'), 30);
+
+  for (const value of [
+    String(MIN_ROOM_BOOKING_HORIZON_DAYS - 1),
+    String(MAX_ROOM_BOOKING_HORIZON_DAYS + 1),
+    '1.5',
+    'abc',
+    '',
+  ]) {
+    assert.throws(
+      () => readEnvironment({ ROOM_BOOKING_HORIZON_DAYS: value }),
+      /ROOM_BOOKING_HORIZON_DAYS/,
+      value,
+    );
+  }
 });
 
 test('public and staff availability enforce independent per-minute budgets', async (context) => {

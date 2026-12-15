@@ -42,6 +42,22 @@ export const ROOM_AVAILABILITY_SORTS = [
 export type RoomAvailabilitySort = (typeof ROOM_AVAILABILITY_SORTS)[number];
 export const DEFAULT_ROOM_AVAILABILITY_SORT: RoomAvailabilitySort = 'code.asc';
 
+/**
+ * Whether an occupying stay is still held for its guest or already sitting in the room.
+ * Staff calendars show it so the counter can tell an expected arrival from an active stay.
+ */
+export const ROOM_BUSY_INTERVAL_STATUSES = ['HELD', 'IN_USE'] as const;
+export type RoomBusyIntervalStatus = (typeof ROOM_BUSY_INTERVAL_STATUSES)[number];
+
+/** Counter-readable stay reference, for example `DP007` for booking 7. */
+export const BOOKING_CODE_PREFIX = 'DP';
+export const BOOKING_CODE_MIN_DIGITS = 3;
+export const BOOKING_CODE_PATTERN = /^DP\d{3,}$/;
+
+export function bookingCodeFor(bookingId: number): string {
+  return BOOKING_CODE_PREFIX + String(bookingId).padStart(BOOKING_CODE_MIN_DIGITS, '0');
+}
+
 export const ROOM_AVAILABILITY_TIME_ZONE = 'Asia/Ho_Chi_Minh';
 export const ROOM_AVAILABILITY_ADVISORY_NOTE =
   'Availability is advisory: a study room is confirmed only when the booking is created.';

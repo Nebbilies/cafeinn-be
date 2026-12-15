@@ -2,7 +2,7 @@ import { Prisma } from '../../generated/prisma/client.ts';
 import { ApiError } from '../../common/api-error.ts';
 import { audit } from '../../common/audit/audit.ts';
 import { MILLISECONDS_PER_MINUTE } from '../../common/constants/time.constants.ts';
-import { type TimeWindow } from '../../common/utils/time-interval.ts';
+import { vietnamDate, type TimeWindow } from '../../common/utils/time-interval.ts';
 import { pageResult } from '../../common/pagination.ts';
 import { type Transaction, transaction } from '../../database/transaction.ts';
 import { authorize, authorizeAnyOf } from '../auth/auth.service.ts';
@@ -14,18 +14,24 @@ import {
   transferHeldBookingForMaintenance,
 } from '../bookings/bookings.public.ts';
 import {
+  bookingCodeFor,
   ROOM_AVAILABILITY_ADVISORY_NOTE,
   ROOM_AVAILABILITY_EMPTY_MESSAGE,
   ROOM_AVAILABILITY_PERMISSIONS,
   ROOM_AVAILABILITY_TIME_ZONE,
   ROOMS_MANAGE_PERMISSION,
   STUDY_ROOM_ENTITY_TYPE,
+  type RoomBusyIntervalStatus,
 } from './rooms.constants.ts';
 import {
+  addVietnamDays,
   buildRoomDaySlots,
   estimateRoomPrice,
   roomDayInterval,
   roomWindowInterval,
+  ROOM_DAY_END_TIME,
+  ROOM_DAY_START_TIME,
+  ROOM_SLOT_MINUTES,
   type RoomEstimate,
   type RoomSlot,
 } from './rooms-calendar.ts';
@@ -150,7 +156,9 @@ export type PublicRoomAvailabilityItem = RoomAvailabilityRoomFields;
 /** An occupying stay as the assisted-booking screen sees it, with the occupant's representative contact. */
 export type StaffRoomBusyInterval = {
   kind: RoomBusyIntervalKind;
+  status: RoomBusyIntervalStatus;
   bookingId?: number;
+  bookingCode?: string;
   rentalId?: number;
   startsAt: string;
   endsAt: string;
@@ -160,6 +168,12 @@ export type StaffRoomBusyInterval = {
 
 export type StaffRoomAvailabilityItem = RoomAvailabilityRoomFields & {
   busyIntervals: StaffRoomBusyInterval[];
+};
+
+/** The Asia/Ho_Chi_Minh dates the booking rules currently accept, today first. */
+export type RoomBookingWindow = {
+  firstDate: string;
+  lastDate: string;
 };
 
 type RoomAvailabilityEnvelope<Item> = {
@@ -172,6 +186,10 @@ type RoomAvailabilityEnvelope<Item> = {
   };
   date: string;
   timeZone: typeof ROOM_AVAILABILITY_TIME_ZONE;
+  opensAt: typeof ROOM_DAY_START_TIME;
+  closesAt: typeof ROOM_DAY_END_TIME;
+  slotMinutes: typeof ROOM_SLOT_MINUTES;
+  bookingWindow: RoomBookingWindow;
   window: RoomAvailabilityWindow | null;
   advisoryNote: string;
   emptyMessage: string | null;
@@ -298,25 +316,33 @@ function availabilityRoomFields(
 
 function availabilityEnvelope<Item>(
   query: RoomAvailabilityQueryInput,
-  requestedWindow: RequestedAvailabilityWindow | null,
-  items: Item[],
-  totalItems: number,
+  page: AvailabilityPage<Item>,
+  bookingHorizonDays: number,
 ): RoomAvailabilityEnvelope<Item> {
+  const firstDate = vietnamDate(page.now);
   return {
-    ...pageResult(items, query, totalItems),
+    ...pageResult(page.items, query, page.totalItems),
     date: query.date,
     timeZone: ROOM_AVAILABILITY_TIME_ZONE,
+    opensAt: ROOM_DAY_START_TIME,
+    closesAt: ROOM_DAY_END_TIME,
+    slotMinutes: ROOM_SLOT_MINUTES,
+    bookingWindow: {
+      firstDate,
+      lastDate: addVietnamDays(firstDate, bookingHorizonDays - 1),
+    },
     window:
-      requestedWindow === null
+      page.requestedWindow === null
         ? null
         : {
-            startTime: requestedWindow.startTime,
-            endTime: requestedWindow.endTime,
-            startsAt: requestedWindow.interval.start.toISOString(),
-            endsAt: requestedWindow.interval.end.toISOString(),
+            startTime: page.requestedWindow.startTime,
+            endTime: page.requestedWindow.endTime,
+            startsAt: page.requestedWindow.interval.start.toISOString(),
+            endsAt: page.requestedWindow.interval.end.toISOString(),
           },
     advisoryNote: ROOM_AVAILABILITY_ADVISORY_NOTE,
-    emptyMessage: items.length === 0 ? ROOM_AVAILABILITY_EMPTY_MESSAGE : null,
+    emptyMessage:
+      page.items.length === 0 ? ROOM_AVAILABILITY_EMPTY_MESSAGE : null,
   };
 }
 
@@ -324,6 +350,7 @@ type AvailabilityPage<Item> = {
   items: Item[];
   requestedWindow: RequestedAvailabilityWindow | null;
   totalItems: number;
+  now: Date;
 };
 
 /** The busy-interval lookup both calendars issue, before adding contact visibility. */
@@ -383,6 +410,7 @@ async function availabilityPageItems<Interval extends RoomBusyInterval, Item>(
     items,
     requestedWindow: base.requestedWindow,
     totalItems: base.totalItems,
+    now: base.now,
   };
 }
 
@@ -392,6 +420,7 @@ async function availabilityPageItems<Interval extends RoomBusyInterval, Item>(
  */
 export function listPublicRoomAvailability(
   query: RoomAvailabilityQueryInput,
+  bookingHorizonDays: number,
 ): Promise<PublicRoomAvailabilityResponse> {
   return transaction(async (tx) => {
     const page = await availabilityPageItems(
@@ -400,12 +429,7 @@ export function listPublicRoomAvailability(
       (base) => findRoomAvailability(tx, availabilityBusyQuery(query, base)),
       (fields) => fields,
     );
-    return availabilityEnvelope(
-      query,
-      page.requestedWindow,
-      page.items,
-      page.totalItems,
-    );
+    return availabilityEnvelope(query, page, bookingHorizonDays);
   }, 'RepeatableRead');
 }
 
@@ -424,7 +448,13 @@ function staffBusyIntervals(
     )
     .map((busy) => ({
       kind: busy.kind,
-      ...(busy.bookingId === undefined ? {} : { bookingId: busy.bookingId }),
+      status: busy.status,
+      ...(busy.bookingId === undefined
+        ? {}
+        : {
+            bookingId: busy.bookingId,
+            bookingCode: bookingCodeFor(busy.bookingId),
+          }),
       ...(busy.rentalId === undefined ? {} : { rentalId: busy.rentalId }),
       startsAt: busy.startsAt.toISOString(),
       endsAt: busy.endsAt.toISOString(),
@@ -441,6 +471,7 @@ function staffBusyIntervals(
 export function listStaffRoomAvailability(
   token: string,
   query: RoomAvailabilityQueryInput,
+  bookingHorizonDays: number,
 ): Promise<StaffRoomAvailabilityResponse> {
   return transaction(async (tx) => {
     await authorizeAnyOf(tx, token, ROOM_AVAILABILITY_PERMISSIONS);
@@ -457,12 +488,7 @@ export function listStaffRoomAvailability(
         busyIntervals: staffBusyIntervals(busyIntervals),
       }),
     );
-    return availabilityEnvelope(
-      query,
-      page.requestedWindow,
-      page.items,
-      page.totalItems,
-    );
+    return availabilityEnvelope(query, page, bookingHorizonDays);
   }, 'RepeatableRead');
 }
 
