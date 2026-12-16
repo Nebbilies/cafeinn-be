@@ -67,6 +67,18 @@ export function findRoomBookingForMaintenance(
   });
 }
 
+/** Reads the requested bookings in ascending ID order after the caller locked them. */
+export function findRoomBookingsForMaintenance(
+  tx: Transaction,
+  ids: readonly number[],
+): Promise<MaintenanceBookingRow[]> {
+  return tx.roomBooking.findMany({
+    where: { id: { in: [...ids] } },
+    orderBy: { id: 'asc' },
+    select: maintenanceBookingSelect,
+  });
+}
+
 export function updateRoomBookingRoomRecord(
   tx: Transaction,
   id: number,
@@ -86,6 +98,18 @@ export function cancelRoomBookingRecord(
   return tx.roomBooking.update({
     where: { id },
     data: { status: 'CANCELLED' },
+    select: maintenanceBookingSelect,
+  });
+}
+
+/** Persists a released hold after its deadline; the caller re-checks the deadline under its lock. */
+export function noShowRoomBookingRecord(
+  tx: Transaction,
+  id: number,
+): Promise<MaintenanceBookingRow> {
+  return tx.roomBooking.update({
+    where: { id },
+    data: { status: 'NO_SHOW' },
     select: maintenanceBookingSelect,
   });
 }

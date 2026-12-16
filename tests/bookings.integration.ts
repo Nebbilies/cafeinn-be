@@ -11,9 +11,12 @@ import { type Transaction, transaction } from '../src/database/transaction.ts';
 import { hashPassword } from '../src/modules/auth/auth-password.ts';
 import {
   bookingCodeFor,
+  BOOKING_HOLD_GRACE_SETTING_KEY,
   type RoomBookingStatusValue,
 } from '../src/modules/bookings/bookings.constants.ts';
 import { bookingIdentityLockName } from '../src/modules/bookings/bookings.identity-locks.ts';
+import { hasRoomIntervalConflict } from '../src/modules/rooms/rooms.public.ts';
+import { releaseDueHeldBookings } from '../src/modules/bookings/bookings.public.ts';
 import {
   isRowLockOn,
   login,
@@ -942,4 +945,351 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
     false,
     'the page rows must come from the same snapshot as the count',
   );
+
+  // --- 15. Staff cancellation: mandatory reason, freed interval, audit, idempotence ---
+  const roomCancel = await createRoom('R215', 4, 60_000, 30);
+  const roomRefuse = await createRoom('R216', 4, 60_000, 30);
+  const roomGraceInside = await createRoom('R217', 4, 60_000, 30);
+  const roomDue = await createRoom('R218', 4, 60_000, 30);
+  const roomConfigured = await createRoom('R219', 4, 60_000, 30);
+
+  const readBooking = (cookie: string, id: number) =>
+    requestJson(base, 'GET', `/api/v1/bookings/${id}`, cookie);
+  const cancelStaffBooking = (cookie: string, id: number, body: unknown) =>
+    requestJson(base, 'POST', `/api/v1/bookings/${id}/cancel`, cookie, body);
+  const markStaffNoShow = (cookie: string, id: number) =>
+    requestJson(base, 'POST', `/api/v1/bookings/${id}/no-show`, cookie);
+  /** Audit rows that belong to exactly this booking, not to any other row of the same action. */
+  const auditsFor = async (
+    action: 'BOOKING_CANCELLED' | 'BOOKING_HOLD_RELEASED',
+    bookingId: number,
+  ) => {
+    const rows = await db.auditLog.findMany({
+      where: { action, entityType: 'room_bookings' },
+      orderBy: { id: 'asc' },
+    });
+    return rows.filter(
+      (row) => (row.entityKey as { id?: number } | null)?.id === bookingId,
+    );
+  };
+
+  const cancellable = await book(
+    salesSession.cookie,
+    bookingBody(roomCancel.id, { startTime: '09:00', endTime: '10:00' }, { phone: '0900000040' }),
+  );
+  assert.equal(cancellable.status, 201, JSON.stringify(cancellable.body));
+  assert.deepEqual(
+    (await readBooking(salesSession.cookie, cancellable.body.id)).body.allowedActions,
+    ['CANCEL'],
+  );
+
+  const missingCancel = await cancelStaffBooking(salesSession.cookie, 999_999, {
+    reason: 'Not here',
+  });
+  assert.equal(missingCancel.status, 404);
+  assert.equal(missingCancel.body.error.code, 'BOOKING_NOT_FOUND');
+  const missingNoShow = await markStaffNoShow(salesSession.cookie, 999_999);
+  assert.equal(missingNoShow.status, 404);
+  assert.equal(missingNoShow.body.error.code, 'BOOKING_NOT_FOUND');
+
+  const forbiddenCancel = await cancelStaffBooking(
+    floorSession.cookie,
+    cancellable.body.id,
+    { reason: 'Guest called to cancel' },
+  );
+  assert.equal(forbiddenCancel.status, 403);
+  assert.equal(forbiddenCancel.body.error.code, 'FORBIDDEN');
+
+  const reasonlessCancel = await cancelStaffBooking(
+    salesSession.cookie,
+    cancellable.body.id,
+    {},
+  );
+  assert.equal(reasonlessCancel.status, 400);
+  assert.equal(reasonlessCancel.body.error.code, 'INVALID_INPUT');
+  const blankReasonCancel = await cancelStaffBooking(
+    salesSession.cookie,
+    cancellable.body.id,
+    { reason: '   ' },
+  );
+  assert.equal(blankReasonCancel.status, 400);
+  assert.equal(blankReasonCancel.body.error.code, 'INVALID_INPUT');
+  assert.equal(
+    (await db.roomBooking.findUniqueOrThrow({ where: { id: cancellable.body.id } })).status,
+    'HELD',
+    'a rejected cancellation leaves the hold untouched',
+  );
+
+  const cancelled = await cancelStaffBooking(salesSession.cookie, cancellable.body.id, {
+    reason: '  Guest called to cancel  ',
+  });
+  assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
+  assert.equal(cancelled.body.status, 'CANCELLED');
+  assert.equal(cancelled.body.bookingCode, bookingCodeFor(cancellable.body.id));
+  assert.deepEqual(cancelled.body.allowedActions, []);
+
+  const cancelAudits = await auditsFor('BOOKING_CANCELLED', cancellable.body.id);
+  assert.equal(cancelAudits.length, 1);
+  assert.equal(cancelAudits[0].employeeId, sales.id);
+  const cancelDetails = cancelAudits[0].details as {
+    before?: unknown;
+    after?: unknown;
+    reason?: string;
+  } | null;
+  assert.deepEqual(cancelDetails?.before, { status: 'HELD' });
+  assert.deepEqual(cancelDetails?.after, { status: 'CANCELLED' });
+  assert.equal(cancelDetails?.reason, 'Guest called to cancel');
+
+  // The released interval accepts another guest immediately.
+  const rebooked = await book(
+    secondSalesSession.cookie,
+    bookingBody(roomCancel.id, { startTime: '09:00', endTime: '10:00' }, { phone: '0900000041' }),
+  );
+  assert.equal(rebooked.status, 201, JSON.stringify(rebooked.body));
+
+  // A repeated cancellation answers with the already-cancelled booking and writes no second audit.
+  const repeatedCancel = await cancelStaffBooking(
+    salesSession.cookie,
+    cancellable.body.id,
+    { reason: 'Second attempt' },
+  );
+  assert.equal(repeatedCancel.status, 200, JSON.stringify(repeatedCancel.body));
+  assert.equal(repeatedCancel.body.status, 'CANCELLED');
+  assert.equal((await auditsFor('BOOKING_CANCELLED', cancellable.body.id)).length, 1);
+  const cancelledNoShow = await markStaffNoShow(salesSession.cookie, cancellable.body.id);
+  assert.equal(cancelledNoShow.status, 409);
+  assert.equal(cancelledNoShow.body.error.code, 'BOOKING_NOT_CANCELLABLE');
+
+  // --- 16. Checked-in stays and their active rental are never touched by either action ---
+  const checkedInBooking = await db.roomBooking.create({
+    data: {
+      roomId: roomRefuse.id,
+      contactName: 'Checked In Guest',
+      phone: '84900000050',
+      guestCount: 2,
+      channel: 'STAFF_ASSISTED',
+      status: 'CHECKED_IN',
+      expectedCheckinAt: vietnamInstant(tomorrow, '10:00'),
+      expectedCheckoutAt: vietnamInstant(tomorrow, '11:00'),
+    },
+  });
+  const activeRental = await db.roomRental.create({
+    data: {
+      roomId: roomRefuse.id,
+      roomBookingId: checkedInBooking.id,
+      contactName: 'Checked In Guest',
+      phone: '84900000050',
+      guestCount: 2,
+      checkedInAt: vietnamInstant(tomorrow, '10:00'),
+      expectedCheckoutAt: vietnamInstant(tomorrow, '11:00'),
+      hourlyRate: 60_000,
+      minimumDurationMinutes: 30,
+      roundingMinutes: 15,
+    },
+  });
+  assert.deepEqual(
+    (await readBooking(salesSession.cookie, checkedInBooking.id)).body.allowedActions,
+    [],
+  );
+  for (const refused of [
+    await cancelStaffBooking(salesSession.cookie, checkedInBooking.id, {
+      reason: 'Too late',
+    }),
+    await markStaffNoShow(salesSession.cookie, checkedInBooking.id),
+  ]) {
+    assert.equal(refused.status, 409);
+    assert.equal(refused.body.error.code, 'BOOKING_NOT_CANCELLABLE');
+  }
+  assert.equal(
+    (await db.roomBooking.findUniqueOrThrow({ where: { id: checkedInBooking.id } })).status,
+    'CHECKED_IN',
+  );
+  assert.equal(
+    (await db.roomRental.findUniqueOrThrow({ where: { id: activeRental.id } })).checkedOutAt,
+    null,
+  );
+  assert.equal((await auditsFor('BOOKING_HOLD_RELEASED', checkedInBooking.id)).length, 0);
+
+  // --- 17. No-show is refused inside the configured hold grace ---
+  const insideGraceHold = await seedCalendarBooking(db, {
+    roomId: roomGraceInside.id,
+    startsAt: new Date(Date.now() - 10 * 60_000),
+    endsAt: new Date(Date.now() + 50 * 60_000),
+    status: 'HELD',
+    phone: '84900000060',
+    contactName: 'Inside Grace Guest',
+  });
+  assert.deepEqual(
+    (await readBooking(salesSession.cookie, insideGraceHold.id)).body.allowedActions,
+    ['CANCEL'],
+  );
+  const earlyNoShow = await markStaffNoShow(salesSession.cookie, insideGraceHold.id);
+  assert.equal(earlyNoShow.status, 409);
+  assert.equal(earlyNoShow.body.error.code, 'BOOKING_NOT_CANCELLABLE');
+  assert.equal(
+    (await db.roomBooking.findUniqueOrThrow({ where: { id: insideGraceHold.id } })).status,
+    'HELD',
+  );
+  assert.equal((await auditsFor('BOOKING_HOLD_RELEASED', insideGraceHold.id)).length, 0);
+
+  // --- 18. Past the hold deadline the booking becomes NO_SHOW with one release audit ---
+  const dueStart = new Date(Date.now() - 2 * 60 * 60_000);
+  const dueEnd = new Date(Date.now() - 60 * 60_000);
+  const dueHold = await seedCalendarBooking(db, {
+    roomId: roomDue.id,
+    startsAt: dueStart,
+    endsAt: dueEnd,
+    status: 'HELD',
+    phone: '84900000061',
+    contactName: 'Due Hold Guest',
+  });
+  assert.deepEqual(
+    (await readBooking(salesSession.cookie, dueHold.id)).body.allowedActions,
+    ['CANCEL', 'MARK_NO_SHOW'],
+  );
+  const forbiddenNoShow = await markStaffNoShow(floorSession.cookie, dueHold.id);
+  assert.equal(forbiddenNoShow.status, 403);
+  assert.equal(forbiddenNoShow.body.error.code, 'FORBIDDEN');
+
+  const released = await markStaffNoShow(salesSession.cookie, dueHold.id);
+  assert.equal(released.status, 200, JSON.stringify(released.body));
+  assert.equal(released.body.status, 'NO_SHOW');
+  assert.deepEqual(released.body.allowedActions, []);
+  assert.equal(
+    (await db.roomBooking.findUniqueOrThrow({ where: { id: dueHold.id } })).status,
+    'NO_SHOW',
+  );
+  const releaseAudits = await auditsFor('BOOKING_HOLD_RELEASED', dueHold.id);
+  assert.equal(releaseAudits.length, 1);
+  assert.equal(releaseAudits[0].employeeId, sales.id);
+  const releaseDetails = releaseAudits[0].details as {
+    before?: unknown;
+    after?: unknown;
+    holdGraceMinutes?: number;
+  } | null;
+  assert.deepEqual(releaseDetails?.before, { status: 'HELD' });
+  assert.deepEqual(releaseDetails?.after, { status: 'NO_SHOW' });
+  assert.equal(releaseDetails?.holdGraceMinutes, 45);
+  // The hold already stopped blocking at the deadline; the release persists that as NO_SHOW so
+  // no later booking can revive it, and the interval stays free.
+  assert.equal(
+    await transaction((tx) =>
+      hasRoomIntervalConflict(tx, roomDue.id, { start: dueStart, end: dueEnd }, new Date()),
+    ),
+    false,
+  );
+  const secondNoShow = await markStaffNoShow(salesSession.cookie, dueHold.id);
+  assert.equal(secondNoShow.status, 409);
+  assert.equal(secondNoShow.body.error.code, 'BOOKING_NOT_CANCELLABLE');
+  assert.equal((await auditsFor('BOOKING_HOLD_RELEASED', dueHold.id)).length, 1);
+
+  // --- 19. The deadline guard reads the configured hold grace, not a fixed duration ---
+  const configuredStart = new Date(Date.now() - 50 * 60_000);
+  const configuredHold = await seedCalendarBooking(db, {
+    roomId: roomConfigured.id,
+    startsAt: configuredStart,
+    endsAt: new Date(configuredStart.getTime() + 60 * 60_000),
+    status: 'HELD',
+    phone: '84900000062',
+    contactName: 'Configured Grace Guest',
+  });
+  // The default grace is 45 minutes, so this start is already past the deadline.
+  assert.deepEqual(
+    (await readBooking(salesSession.cookie, configuredHold.id)).body.allowedActions,
+    ['CANCEL', 'MARK_NO_SHOW'],
+  );
+  await db.systemSetting.upsert({
+    where: { key: BOOKING_HOLD_GRACE_SETTING_KEY },
+    create: { key: BOOKING_HOLD_GRACE_SETTING_KEY, value: '120' },
+    update: { value: '120' },
+  });
+  try {
+    assert.deepEqual(
+      (await readBooking(salesSession.cookie, configuredHold.id)).body.allowedActions,
+      ['CANCEL'],
+    );
+    const graceRefused = await markStaffNoShow(salesSession.cookie, configuredHold.id);
+    assert.equal(graceRefused.status, 409);
+    assert.equal(graceRefused.body.error.code, 'BOOKING_NOT_CANCELLABLE');
+    assert.equal(
+      (await db.roomBooking.findUniqueOrThrow({ where: { id: configuredHold.id } })).status,
+      'HELD',
+    );
+  } finally {
+    await db.systemSetting.delete({ where: { key: BOOKING_HOLD_GRACE_SETTING_KEY } });
+  }
+  const graceReleased = await markStaffNoShow(salesSession.cookie, configuredHold.id);
+  assert.equal(graceReleased.status, 200, JSON.stringify(graceReleased.body));
+  assert.equal(graceReleased.body.status, 'NO_SHOW');
+  assert.equal((await auditsFor('BOOKING_HOLD_RELEASED', configuredHold.id)).length, 1);
+
+  // --- 20. The reusable batch release serves the ticket 08 sweep: one audit per release, no
+  // second effect on a rerun, and no touch of a hold inside grace or a checked-in stay ---
+  const roomBatch = await createRoom('R220', 4, 60_000, 30);
+  const batchStart = new Date(Date.now() - 3 * 60 * 60_000);
+  const batchBooking = (phone: string, startsAt: Date, status: RoomBookingStatusValue) =>
+    seedCalendarBooking(db, {
+      roomId: roomBatch.id,
+      startsAt,
+      endsAt: new Date(startsAt.getTime() + 60 * 60_000),
+      status,
+      phone,
+      contactName: `Batch ${phone}`,
+    });
+  const firstDue = await batchBooking('84900000070', batchStart, 'HELD');
+  const secondDue = await batchBooking('84900000071', batchStart, 'HELD');
+  const batchInsideGrace = await batchBooking(
+    '84900000072',
+    new Date(Date.now() - 10 * 60_000),
+    'HELD',
+  );
+  const batchCheckedIn = await batchBooking('84900000073', batchStart, 'CHECKED_IN');
+  const batchIds = [
+    firstDue.id,
+    secondDue.id,
+    batchInsideGrace.id,
+    batchCheckedIn.id,
+  ];
+
+  const firstSweep = await transaction((tx) =>
+    releaseDueHeldBookings(tx, { bookingIds: batchIds }),
+  );
+  assert.deepEqual(
+    firstSweep.map(({ booking, applied }) => [booking.id, applied]),
+    [
+      [firstDue.id, true],
+      [secondDue.id, true],
+      [batchInsideGrace.id, false],
+      [batchCheckedIn.id, false],
+    ],
+  );
+  const storedBatch = await db.roomBooking.findMany({
+    where: { id: { in: batchIds } },
+    orderBy: { id: 'asc' },
+    select: { id: true, status: true },
+  });
+  assert.deepEqual(
+    storedBatch.map(({ id, status }) => [id, status]),
+    [
+      [firstDue.id, 'NO_SHOW'],
+      [secondDue.id, 'NO_SHOW'],
+      [batchInsideGrace.id, 'HELD'],
+      [batchCheckedIn.id, 'CHECKED_IN'],
+    ],
+  );
+  assert.equal((await auditsFor('BOOKING_HOLD_RELEASED', firstDue.id)).length, 1);
+  assert.equal((await auditsFor('BOOKING_HOLD_RELEASED', secondDue.id)).length, 1);
+  assert.equal((await auditsFor('BOOKING_HOLD_RELEASED', batchInsideGrace.id)).length, 0);
+  assert.equal((await auditsFor('BOOKING_HOLD_RELEASED', batchCheckedIn.id)).length, 0);
+
+  // A second sweep run applies nothing and adds no audit row.
+  const secondSweep = await transaction((tx) =>
+    releaseDueHeldBookings(tx, { bookingIds: batchIds }),
+  );
+  assert.deepEqual(
+    secondSweep.map(({ applied }) => applied),
+    [false, false, false, false],
+  );
+  assert.equal((await auditsFor('BOOKING_HOLD_RELEASED', firstDue.id)).length, 1);
+  assert.equal((await auditsFor('BOOKING_HOLD_RELEASED', secondDue.id)).length, 1);
 });

@@ -10,7 +10,7 @@ import {
   type MaintenanceBookingRow,
   updateRoomBookingRoomRecord,
 } from './bookings.repository.ts';
-import { maintenanceCancellationReason } from './bookings.schema.ts';
+import { bookingCancellationReason } from './bookings.schema.ts';
 
 export {
   holdCutoff,
@@ -24,6 +24,13 @@ export {
   type CreatedRoomBooking,
   type RoomBookingCreation,
 } from './bookings.creation.ts';
+
+export {
+  cancelHeldBooking,
+  releaseDueHeldBooking,
+  releaseDueHeldBookings,
+  type BookingTransition,
+} from './bookings.lifecycle.ts';
 
 export type HeldBookingMaintenanceSummary = {
   id: number;
@@ -110,7 +117,7 @@ export async function cancelHeldBookingForMaintenance(
     actorId: number;
   },
 ): Promise<HeldBookingMaintenanceSummary> {
-  const reason = maintenanceCancellationReason.parse(input.reason);
+  const reason = bookingCancellationReason.parse(input.reason);
   const booking = await findRoomBookingForMaintenance(tx, input.bookingId);
   if (booking?.status !== 'HELD') {
     throw new ApiError(409, 'BOOKING_NOT_RESOLVABLE');

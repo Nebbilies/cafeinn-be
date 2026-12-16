@@ -1,17 +1,29 @@
 import type { RoomBookingStatus } from '../../generated/prisma/enums.ts';
 import {
   bookingCodeFor,
+  type BookingStaffAction,
   ROOM_BOOKING_ESTIMATE_NOTE,
   type RoomBookingChannel,
 } from './bookings.constants.ts';
 import type { CreatedRoomBooking } from './bookings.creation.ts';
+import { allowedBookingActions } from './bookings.policy.ts';
 import type { RoomBookingCalendarRow } from './bookings.repository.ts';
 import type { RoomEstimate } from '../rooms/rooms.public.ts';
 
 /**
+ * The instant and the configured hold grace that decide the staff actions of one view. Passing them
+ * in keeps every row of one response on the same clock and the same policy read.
+ */
+export type BookingViewClock = {
+  now: Date;
+  holdGraceMinutes: number;
+};
+
+/**
  * One booking as the staff calendar shows it: the representative contact, the room it occupies,
- * and its stay. This shape is only served behind `rooms.manage` or `sales.manage`; no public
- * response reuses it, because it carries the guest's name, phone, and email.
+ * its stay, and the actions the server would accept. This shape is only served behind
+ * `rooms.manage` or `sales.manage`; no public response reuses it, because it carries the guest's
+ * name, phone, and email.
  */
 export type RoomBookingCalendarView = {
   id: number;
@@ -25,6 +37,7 @@ export type RoomBookingCalendarView = {
   guestCount: number;
   channel: RoomBookingChannel;
   status: RoomBookingStatus;
+  allowedActions: BookingStaffAction[];
   expectedCheckinAt: string;
   expectedCheckoutAt: string;
   createdAt: string;
@@ -32,6 +45,7 @@ export type RoomBookingCalendarView = {
 
 export function roomBookingCalendarView(
   booking: RoomBookingCalendarRow,
+  clock: BookingViewClock,
 ): RoomBookingCalendarView {
   return {
     id: booking.id,
@@ -45,6 +59,11 @@ export function roomBookingCalendarView(
     guestCount: booking.guestCount,
     channel: booking.channel,
     status: booking.status,
+    allowedActions: allowedBookingActions(
+      booking,
+      clock.now,
+      clock.holdGraceMinutes,
+    ),
     expectedCheckinAt: booking.expectedCheckinAt.toISOString(),
     expectedCheckoutAt: booking.expectedCheckoutAt.toISOString(),
     createdAt: booking.createdAt.toISOString(),
@@ -60,13 +79,12 @@ export type RoomBookingView = RoomBookingCalendarView & {
   estimateNote: string;
 };
 
-export function roomBookingView({
-  booking,
-  room,
-  estimate,
-}: CreatedRoomBooking): RoomBookingView {
+export function roomBookingView(
+  { booking, room, estimate }: CreatedRoomBooking,
+  clock: BookingViewClock,
+): RoomBookingView {
   return {
-    ...roomBookingCalendarView({ ...booking, room }),
+    ...roomBookingCalendarView({ ...booking, room }, clock),
     estimate,
     estimateNote: ROOM_BOOKING_ESTIMATE_NOTE,
   };

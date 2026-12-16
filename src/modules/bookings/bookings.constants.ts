@@ -23,6 +23,13 @@ export const MAX_BOOKING_EMAIL_LENGTH = 100;
 export const MAX_BOOKING_PHONE_INPUT_LENGTH = 32;
 
 /**
+ * Actions the staff calendar may offer for one booking. The server derives them from the booking's
+ * stored status and the configured hold grace; the frontend never computes eligibility itself.
+ */
+export const BOOKING_STAFF_ACTIONS = ['CANCEL', 'MARK_NO_SHOW'] as const;
+export type BookingStaffAction = (typeof BOOKING_STAFF_ACTIONS)[number];
+
+/**
  * Assisted booking serves the counter and sales desk: either the room grant or the sales grant
  * is enough to create a booking for a guest.
  */

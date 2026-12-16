@@ -3,6 +3,7 @@ import { MAX_SIGNED_INT } from '../common/constants/database-limits.constants.ts
 import { paginatedResponse, paginationParameters } from '../common/pagination.ts';
 import {
   BOOKING_CODE_PATTERN,
+  BOOKING_STAFF_ACTIONS,
   MAX_BOOKING_CONTACT_NAME_LENGTH,
   MAX_BOOKING_EMAIL_LENGTH,
   MAX_BOOKING_GUEST_COUNT,
@@ -27,6 +28,7 @@ import type { RoomBookingView } from '../modules/bookings/bookings.presenter.ts'
 import {
   roomBookingListParameters,
   staffAssistedBooking,
+  staffBookingCancellation,
 } from '../modules/bookings/bookings.schema.ts';
 import { roomEstimateOutput } from './rooms-openapi.ts';
 import { errorResponses, jsonContent } from './openapi-helpers.ts';
@@ -47,6 +49,11 @@ const bookingCalendarOutput = z.object({
   guestCount: z.int().min(1).max(MAX_BOOKING_GUEST_COUNT),
   channel: z.enum(ROOM_BOOKING_CHANNELS),
   status: z.enum(ROOM_BOOKING_STATUSES),
+  allowedActions: z
+    .array(z.enum(BOOKING_STAFF_ACTIONS))
+    .describe(
+      'Staff actions the server would accept right now. `CANCEL` needs a HELD booking; `MARK_NO_SHOW` needs a HELD booking whose start plus the configured hold grace has elapsed. The frontend never derives eligibility itself.',
+    ),
   expectedCheckinAt: z.iso.datetime(),
   expectedCheckoutAt: z.iso.datetime(),
   createdAt: z.iso.datetime(),
@@ -141,6 +148,15 @@ const bookingCreateErrorDescriptions: Record<number, string> = {
   500: 'A stored booking policy value (BOOKING_POLICY_INVALID) or room rounding policy value (ROOM_POLICY_INVALID) is invalid.',
 };
 
+const bookingActionErrorDescriptions: Record<number, string> = {
+  400: 'Invalid booking identifier or request body (INVALID_INPUT).',
+  401: 'Authentication session required or expired (SESSION_REQUIRED).',
+  403: 'Origin rejected, or the staff account holds neither rooms.manage nor sales.manage (FORBIDDEN).',
+  404: 'Booking not found (BOOKING_NOT_FOUND).',
+  409: 'The booking cannot take this action now (BOOKING_NOT_CANCELLABLE): it is checked in or otherwise settled, or it is still inside its configured hold grace.',
+  500: 'A stored booking policy value is invalid (BOOKING_POLICY_INVALID).',
+};
+
 export const bookingPaths = {
   '/api/v1/public/room-bookings/verification': {
     post: {
@@ -206,7 +222,7 @@ export const bookingPaths = {
       tags: ['Bookings'],
       summary: 'List study-room bookings for staff',
       description:
-        'Returns the internal study-room calendar one page at a time, ordered by booked start ascending with the booking ID as the unique tie-breaker. Filters compose before paging: `roomId` narrows to one room, `status` to one lifecycle state, and `fromDate`/`toDate` keep the bookings whose stay overlaps those Asia/Ho_Chi_Minh opening days. Each date boundary is optional and an open-ended range is valid. The count and the page rows are read in one RepeatableRead transaction, so `totalItems` and the page always come from the same snapshot, and a page past the end returns empty `items` with the actual filtered totals. The response carries each booking\'s representative name, phone, and email because it is served only to callers holding rooms.manage or sales.manage; no public endpoint reuses this shape. Requires rooms.manage or sales.manage.',
+        'Returns the internal study-room calendar one page at a time, ordered by booked start ascending with the booking ID as the unique tie-breaker. Filters compose before paging: `roomId` narrows to one room, `status` to one lifecycle state, and `fromDate`/`toDate` keep the bookings whose stay overlaps those Asia/Ho_Chi_Minh opening days. Each date boundary is optional and an open-ended range is valid. The count and the page rows are read in one RepeatableRead transaction, so `totalItems` and the page always come from the same snapshot, and a page past the end returns empty `items` with the actual filtered totals. Each item also carries `allowedActions`, the staff actions the server would accept right now under the configured hold grace. The response carries each booking\'s representative name, phone, and email because it is served only to callers holding rooms.manage or sales.manage; no public endpoint reuses this shape. Requires rooms.manage or sales.manage.',
       security: [{ staffCookie: [] }],
       parameters: queryParameters(
         { ...paginationParameters, ...roomBookingListParameters },
@@ -246,7 +262,7 @@ export const bookingPaths = {
       tags: ['Bookings'],
       summary: 'Get one study-room booking for staff',
       description:
-        'Returns one booking from the internal study-room calendar with its representative name, phone, and email, its lifecycle state, its stay, and the room it occupies. Authorization runs before the read, so an unauthorized caller cannot probe booking IDs. Requires rooms.manage or sales.manage; no public endpoint reuses this shape.',
+        'Returns one booking from the internal study-room calendar with its representative name, phone, and email, its lifecycle state, its stay, the room it occupies, and `allowedActions` derived from the stored state and the configured hold grace. Authorization runs before the read, so an unauthorized caller cannot probe booking IDs. Requires rooms.manage or sales.manage; no public endpoint reuses this shape.',
       security: [{ staffCookie: [] }],
       parameters: [bookingIdParameter],
       responses: {
@@ -255,6 +271,46 @@ export const bookingPaths = {
           content: jsonContent(bookingCalendarOutput),
         },
         ...errorResponses([400, 401, 403, 404], bookingDetailErrorDescriptions),
+      },
+    },
+  },
+  '/api/v1/bookings/{bookingId}/cancel': {
+    post: {
+      tags: ['Bookings'],
+      summary: 'Cancel a study-room booking as staff',
+      description:
+        'Cancels a HELD booking for the guest and frees its interval. The reason is mandatory because the decision must be explainable: it is trimmed and stored in the BOOKING_CANCELLED audit entry, which is written in the same transaction as the status change and names the acting employee. A booking that is already cancelled answers with the stored CANCELLED result and writes no second audit row, so the action is idempotent and creates no refund effect. A CHECKED_IN booking is refused with BOOKING_NOT_CANCELLABLE because the rental flow owns the stay from check-in onward. Requires rooms.manage or sales.manage.',
+      security: [{ staffCookie: [] }],
+      parameters: [bookingIdParameter],
+      requestBody: {
+        required: true,
+        content: jsonContent(staffBookingCancellation, 'input'),
+      },
+      responses: {
+        '200': {
+          description:
+            'The booking after the cancellation, with `allowedActions` reflecting its settled state.',
+          content: jsonContent(bookingCalendarOutput),
+        },
+        ...errorResponses([400, 401, 403, 404, 409, 500], bookingActionErrorDescriptions),
+      },
+    },
+  },
+  '/api/v1/bookings/{bookingId}/no-show': {
+    post: {
+      tags: ['Bookings'],
+      summary: 'Mark a study-room booking as a no-show',
+      description:
+        'Marks a HELD booking NO_SHOW once its booked start plus the configured hold grace has elapsed, and writes BOOKING_HOLD_RELEASED in the same transaction. The guard reads the hold grace from the booking policy settings and is re-evaluated under the booking row lock, so the same booking, a repeated request, and the hold-expiry sweep all agree on when the release is due. A booking that is still inside its hold grace is refused with BOOKING_NOT_CANCELLABLE and stays HELD. A CHECKED_IN booking, and therefore any active rental, is never touched: it is refused with BOOKING_NOT_CANCELLABLE and left unchanged. Requires rooms.manage or sales.manage.',
+      security: [{ staffCookie: [] }],
+      parameters: [bookingIdParameter],
+      responses: {
+        '200': {
+          description:
+            'The released booking with status NO_SHOW, one BOOKING_HOLD_RELEASED audit entry, and no remaining `allowedActions`.',
+          content: jsonContent(bookingCalendarOutput),
+        },
+        ...errorResponses([400, 401, 403, 404, 409, 500], bookingActionErrorDescriptions),
       },
     },
   },
