@@ -5,10 +5,12 @@ import { escapeLike } from '../../common/utils/escape-like.ts';
 import {
   GLOBAL_ROUNDING_SETTING_KEY,
   roomRoundingSettingKey,
+  type RoomAvailabilitySort,
+  type RoomBusyIntervalStatus,
   type StudyRoomSort,
   type StudyRoomStatusValue,
 } from './rooms.constants.ts';
-import type { TimeWindow } from '../../common/utils/time-interval.ts';
+import { overlaps, type TimeWindow } from '../../common/utils/time-interval.ts';
 import type {
   CreateStudyRoomInput,
   PatchStudyRoomInput,
@@ -22,6 +24,7 @@ const studyRoomSelect = {
   capacity: true,
   hourlyRate: true,
   minimumDurationMinutes: true,
+  amenities: true,
   status: true,
   createdAt: true,
   updatedAt: true,
@@ -39,6 +42,7 @@ export type StudyRoomDto = {
   capacity: number;
   hourlyRate: number;
   minimumDurationMinutes: number;
+  amenities: string | null;
   status: StudyRoomStatusValue;
   createdAt: string;
   updatedAt: string;
@@ -52,6 +56,7 @@ export function studyRoomDto(row: StudyRoomRecord): StudyRoomDto {
     capacity: row.capacity,
     hourlyRate: row.hourlyRate,
     minimumDurationMinutes: row.minimumDurationMinutes,
+    amenities: row.amenities,
     status: row.status,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
@@ -65,6 +70,7 @@ export function studyRoomAuditState(row: StudyRoomRecord) {
     capacity: row.capacity,
     hourlyRate: row.hourlyRate,
     minimumDurationMinutes: row.minimumDurationMinutes,
+    amenities: row.amenities,
     status: row.status,
   };
 }
@@ -158,6 +164,117 @@ export function findLiveStudyRoom(
   });
 }
 
+/**
+ * Lists live ACTIVE rooms that seat the requested party, in stable code order.
+ * `roomId` narrows to one room; `roomIds` narrows to a batch of rooms; `amenities` keeps only
+ * rooms whose stored amenities contain every term.
+ */
+export function listServiceableStudyRooms(
+  tx: Transaction,
+  filter: {
+    guestCount: number;
+    amenities?: readonly string[];
+    roomId?: number;
+    roomIds?: readonly number[];
+  },
+): Promise<StudyRoomRecord[]> {
+  let idFilter: Prisma.StudyRoomWhereInput = {};
+  if (filter.roomId !== undefined) idFilter = { id: filter.roomId };
+  else if (filter.roomIds !== undefined) {
+    idFilter = { id: { in: [...filter.roomIds] } };
+  }
+  return tx.studyRoom.findMany({
+    where: serviceableStudyRoomWhere(filter.guestCount, {
+      ...idFilter,
+      ...amenitiesFilterWhere(filter.amenities),
+    }),
+    orderBy: [{ code: 'asc' }, { id: 'asc' }],
+    select: studyRoomSelect,
+  });
+}
+
+/**
+ * Every requested amenity term must appear in the stored free text. Rooms without amenities
+ * never match, and an empty or absent term list filters nothing. Matching is case-insensitive
+ * through the database collation.
+ */
+export function amenitiesFilterWhere(
+  terms: readonly string[] | undefined,
+): Prisma.StudyRoomWhereInput {
+  if (terms === undefined || terms.length === 0) return {};
+  return {
+    AND: terms.map((term) => ({ amenities: { contains: escapeLike(term) } })),
+  };
+}
+
+/** Serviceable study rooms: live, ACTIVE, and able to seat the requested party. */
+export function serviceableStudyRoomWhere(
+  guestCount: number,
+  extra: Prisma.StudyRoomWhereInput = {},
+): Prisma.StudyRoomWhereInput {
+  return {
+    deletedAt: null,
+    status: 'ACTIVE',
+    capacity: { gte: guestCount },
+    ...extra,
+  };
+}
+
+export type ServiceableRoomPageQuery = {
+  guestCount: number;
+  /** Keeps only rooms whose stored amenities contain every term. */
+  amenities?: readonly string[];
+  sort: RoomAvailabilitySort;
+  page: number;
+  pageSize: number;
+  /** Rooms already known to conflict with the requested window, excluded before counting. */
+  excludeRoomIds?: readonly number[];
+};
+
+export function serviceableRoomOrderBy(
+  sort: RoomAvailabilitySort,
+): Prisma.StudyRoomOrderByWithRelationInput[] {
+  switch (sort) {
+    case 'code.asc':
+      return [{ code: 'asc' }, { id: 'asc' }];
+    case 'code.desc':
+      return [{ code: 'desc' }, { id: 'asc' }];
+    case 'capacity.asc':
+      return [{ capacity: 'asc' }, { id: 'asc' }];
+    case 'capacity.desc':
+      return [{ capacity: 'desc' }, { id: 'asc' }];
+    case 'hourlyRate.asc':
+      return [{ hourlyRate: 'asc' }, { id: 'asc' }];
+    default:
+      return [{ hourlyRate: 'desc' }, { id: 'asc' }];
+  }
+}
+
+/** Counts and pages serviceable rooms with the same filters, for one shared snapshot. */
+export async function listServiceableStudyRoomPage(
+  tx: Transaction,
+  query: ServiceableRoomPageQuery,
+): Promise<{ rows: StudyRoomRecord[]; totalItems: number }> {
+  const excluded = query.excludeRoomIds ?? [];
+  const where = serviceableStudyRoomWhere(query.guestCount, {
+    ...(excluded.length === 0 ? {} : { id: { notIn: [...excluded] } }),
+    ...amenitiesFilterWhere(query.amenities),
+  });
+  const totalItems = await tx.studyRoom.count({ where });
+  const skip = pageOffset(query);
+  const rows =
+    skip < totalItems
+      ? await tx.studyRoom.findMany({
+          where,
+          orderBy: serviceableRoomOrderBy(query.sort),
+          skip,
+          take: query.pageSize,
+          select: studyRoomSelect,
+        })
+      : [];
+  return { rows, totalItems };
+}
+
 export function findStudyRoomByCode(
   tx: Transaction,
   code: string,
@@ -168,19 +285,26 @@ export function findStudyRoomByCode(
   });
 }
 
+/** Persisted amenities: trimmed free text; a null or empty value stores no amenities. */
+function studyRoomAmenitiesValue(
+  value: string | null | undefined,
+): string | null {
+  const trimmed = value?.trim() ?? '';
+  return trimmed === '' ? null : trimmed;
+}
+
+function studyRoomUpdateData(input: PatchStudyRoomInput) {
+  const { amenities, ...rest } = input;
+  if (amenities === undefined) return rest;
+  return { ...rest, amenities: studyRoomAmenitiesValue(amenities) };
+}
+
 export function createStudyRoomRecord(
   tx: Transaction,
   input: CreateStudyRoomInput,
 ): Promise<StudyRoomRecord> {
   return tx.studyRoom.create({
-    data: {
-      code: input.code,
-      name: input.name,
-      capacity: input.capacity,
-      hourlyRate: input.hourlyRate,
-      minimumDurationMinutes: input.minimumDurationMinutes,
-      status: input.status,
-    },
+    data: { ...input, amenities: studyRoomAmenitiesValue(input.amenities) },
     select: studyRoomSelect,
   });
 }
@@ -192,7 +316,7 @@ export function updateStudyRoomRecord(
 ): Promise<StudyRoomRecord> {
   return tx.studyRoom.update({
     where: { id },
-    data: input,
+    data: studyRoomUpdateData(input),
     select: studyRoomSelect,
   });
 }
@@ -221,22 +345,55 @@ export function softDeleteStudyRoomRecord(
   });
 }
 
+const ABSENT_ROUNDING_SETTING_VALUES = { globalValue: null, roomValue: null };
+
+/** The global and per-room rounding policy values of one room, inside the caller transaction. */
 export async function findRoundingSettingValues(
   tx: Transaction,
   roomId: number,
 ): Promise<{ globalValue: string | null; roomValue: string | null }> {
-  const roomKey = roomRoundingSettingKey(roomId);
+  const values = await listRoomRoundingSettingValues(tx, [roomId]);
+  return values.get(roomId) ?? ABSENT_ROUNDING_SETTING_VALUES;
+}
+
+/**
+ * Reads the global and per-room rounding policy values of several rooms in one query.
+ * Every requested room appears in the result, with `null` for absent settings.
+ */
+export async function listRoomRoundingSettingValues(
+  tx: Transaction,
+  roomIds: readonly number[],
+): Promise<
+  Map<number, { globalValue: string | null; roomValue: string | null }>
+> {
+  const ids = [...new Set(roomIds)];
+  const values = new Map<
+    number,
+    { globalValue: string | null; roomValue: string | null }
+  >();
+  if (ids.length === 0) return values;
+
+  const roomIdByKey = new Map(
+    ids.map((id) => [roomRoundingSettingKey(id), id]),
+  );
   const rows = await tx.systemSetting.findMany({
-    where: { key: { in: [GLOBAL_ROUNDING_SETTING_KEY, roomKey] } },
+    where: {
+      key: { in: [GLOBAL_ROUNDING_SETTING_KEY, ...roomIdByKey.keys()] },
+    },
     select: { key: true, value: true },
   });
+
   let globalValue: string | null = null;
-  let roomValue: string | null = null;
+  const roomValues = new Map<number, string>();
   for (const row of rows) {
-    if (row.key === roomKey) roomValue = row.value;
+    const roomId = roomIdByKey.get(row.key);
+    if (roomId !== undefined) roomValues.set(roomId, row.value);
     else if (row.key === GLOBAL_ROUNDING_SETTING_KEY) globalValue = row.value;
   }
-  return { globalValue, roomValue };
+  for (const id of ids) {
+    values.set(id, { globalValue, roomValue: roomValues.get(id) ?? null });
+  }
+  return values;
 }
 
 export async function hasFutureRoomBooking(
@@ -346,9 +503,136 @@ export async function hasUnclosedCheckedInBooking(
   return row !== null;
 }
 
+/** One effective busy interval of a room, before contact redaction. */
+export type RoomBusyIntervalRow = {
+  kind: 'BOOKING' | 'RENTAL';
+  status: RoomBusyIntervalStatus;
+  roomId: number;
+  bookingId: number | null;
+  rentalId: number | null;
+  startsAt: Date;
+  endsAt: Date;
+  contactName: string | null;
+  phone: string | null;
+};
+
+function overlapsWindow(
+  row: { startsAt: Date; endsAt: Date },
+  interval: TimeWindow,
+): boolean {
+  return overlaps(row, { startsAt: interval.start, endsAt: interval.end });
+}
+
+/**
+ * Reads the effective busy intervals intersecting `[interval.start, interval.end)` for the
+ * requested rooms: HELD bookings, CHECKED_IN bookings that never opened a rental, and active
+ * rentals. A CHECKED_IN booking with a rental is represented by that rental alone, so its stay
+ * blocks once instead of twice. Adjacent intervals do not intersect, and cancelled, no-show, and
+ * completed stays do not block.
+ */
+export async function listRoomBusyIntervalRows(
+  tx: Transaction,
+  roomIds: readonly number[],
+  interval: TimeWindow,
+  now: Date,
+): Promise<RoomBusyIntervalRow[]> {
+  const ids = [...new Set(roomIds)];
+  if (ids.length === 0) return [];
+
+  const bookings = await tx.roomBooking.findMany({
+    where: {
+      roomId: { in: ids },
+      expectedCheckinAt: { lt: interval.end },
+      expectedCheckoutAt: { gt: interval.start },
+      OR: [{ status: 'HELD' }, { status: 'CHECKED_IN', roomRentals: { none: {} } }],
+    },
+    select: {
+      id: true,
+      roomId: true,
+      status: true,
+      contactName: true,
+      phone: true,
+      expectedCheckinAt: true,
+      expectedCheckoutAt: true,
+    },
+  });
+
+  const rentals = await tx.roomRental.findMany({
+    where: {
+      roomId: { in: ids },
+      checkedOutAt: null,
+      checkedInAt: { lt: interval.end },
+    },
+    select: {
+      id: true,
+      roomId: true,
+      roomBookingId: true,
+      contactName: true,
+      phone: true,
+      checkedInAt: true,
+      expectedCheckoutAt: true,
+      roomBooking: { select: { contactName: true, phone: true } },
+    },
+  });
+
+  const rows: RoomBusyIntervalRow[] = [
+    ...bookings.map((booking) => ({
+      kind: 'BOOKING' as const,
+      // A hold is not in the room yet; a checked-in booking without a rental already occupies it.
+      status:
+        booking.status === 'HELD' ? ('HELD' as const) : ('IN_USE' as const),
+      roomId: booking.roomId,
+      bookingId: booking.id,
+      rentalId: null,
+      startsAt: booking.expectedCheckinAt,
+      endsAt: booking.expectedCheckoutAt,
+      contactName: booking.contactName,
+      phone: booking.phone,
+    })),
+    // An overrunning rental stays busy until the reference instant without blocking later slots.
+    ...rentals.map((rental) => ({
+      kind: 'RENTAL' as const,
+      status: 'IN_USE' as const,
+      roomId: rental.roomId,
+      bookingId: rental.roomBookingId,
+      rentalId: rental.id,
+      startsAt: rental.checkedInAt,
+      // Math.max coerces Date operands to numbers and returns a number, so the ternary keeps the Date type.
+      endsAt: rental.expectedCheckoutAt > now ? rental.expectedCheckoutAt : now, // NOSONAR
+      contactName: rental.contactName ?? rental.roomBooking?.contactName ?? null,
+      phone: rental.phone ?? rental.roomBooking?.phone ?? null,
+    })),
+  ];
+  return rows
+    .filter((row) => overlapsWindow(row, interval))
+    .sort(
+      (left, right) =>
+        left.startsAt.getTime() - right.startsAt.getTime() ||
+        left.endsAt.getTime() - right.endsAt.getTime() ||
+        left.kind.localeCompare(right.kind) ||
+        (left.bookingId ?? left.rentalId ?? 0) -
+          (right.bookingId ?? right.rentalId ?? 0),
+    );
+}
+
+/** Room IDs with any effective busy interval intersecting `[interval.start, interval.end)`. */
+export async function listConflictingRoomIds(
+  tx: Transaction,
+  roomIds: readonly number[],
+  interval: TimeWindow,
+  now: Date,
+): Promise<number[]> {
+  const rows = await listRoomBusyIntervalRows(tx, roomIds, interval, now);
+  return [...new Set(rows.map((row) => row.roomId))];
+}
+
 /**
  * Half-open conflict check `[interval.start, interval.end)` for transfer targets.
- * Adjacent intervals do not overlap, and CHECKED_IN bookings whose rental already checked out do not block.
+ * Adjacent intervals do not overlap, the transferred booking itself is not a conflict, and
+ * CHECKED_IN bookings whose rental already checked out do not block.
+ *
+ * An open rental blocks regardless of its expected checkout: the calendar clips an overrunning
+ * rental at the reference instant, so a forecasted end cannot clear a committed transfer.
  */
 export async function hasHalfOpenTargetConflict(
   tx: Transaction,
@@ -356,25 +640,7 @@ export async function hasHalfOpenTargetConflict(
   interval: TimeWindow,
   excludeBookingId: number,
 ): Promise<boolean> {
-  const bookingConflict = await tx.roomBooking.findFirst({
-    where: {
-      roomId: targetRoomId,
-      id: { not: excludeBookingId },
-      expectedCheckinAt: { lt: interval.end },
-      expectedCheckoutAt: { gt: interval.start },
-      OR: [
-        { status: 'HELD' },
-        {
-          status: 'CHECKED_IN',
-          roomRentals: { none: { checkedOutAt: { not: null } } },
-        },
-      ],
-    },
-    select: { id: true },
-  });
-  if (bookingConflict) return true;
-
-  const rentalConflict = await tx.roomRental.findFirst({
+  const openRental = await tx.roomRental.findFirst({
     where: {
       roomId: targetRoomId,
       checkedOutAt: null,
@@ -382,5 +648,15 @@ export async function hasHalfOpenTargetConflict(
     },
     select: { id: true },
   });
-  return rentalConflict !== null;
+  if (openRental !== null) return true;
+
+  const rows = await listRoomBusyIntervalRows(
+    tx,
+    [targetRoomId],
+    interval,
+    new Date(),
+  );
+  return rows.some(
+    (row) => row.kind === 'RENTAL' || row.bookingId !== excludeBookingId,
+  );
 }

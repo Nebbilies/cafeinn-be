@@ -1,8 +1,11 @@
 import { Prisma } from '../../generated/prisma/client.ts';
 import { ApiError } from '../../common/api-error.ts';
 import { audit } from '../../common/audit/audit.ts';
+import { MILLISECONDS_PER_MINUTE } from '../../common/constants/time.constants.ts';
+import { vietnamDate, type TimeWindow } from '../../common/utils/time-interval.ts';
+import { pageResult } from '../../common/pagination.ts';
 import { type Transaction, transaction } from '../../database/transaction.ts';
-import { authorize } from '../auth/auth.service.ts';
+import { authorize, authorizeAnyOf } from '../auth/auth.service.ts';
 import {
   cancelHeldBookingForMaintenance,
   type HeldBookingMaintenanceSummary,
@@ -11,9 +14,27 @@ import {
   transferHeldBookingForMaintenance,
 } from '../bookings/bookings.public.ts';
 import {
+  bookingCodeFor,
+  ROOM_AVAILABILITY_ADVISORY_NOTE,
+  ROOM_AVAILABILITY_EMPTY_MESSAGE,
+  ROOM_AVAILABILITY_PERMISSIONS,
+  ROOM_AVAILABILITY_TIME_ZONE,
   ROOMS_MANAGE_PERMISSION,
   STUDY_ROOM_ENTITY_TYPE,
+  type RoomBusyIntervalStatus,
 } from './rooms.constants.ts';
+import {
+  addVietnamDays,
+  buildRoomDaySlots,
+  estimateRoomPrice,
+  roomDayInterval,
+  roomWindowInterval,
+  ROOM_DAY_END_TIME,
+  ROOM_DAY_START_TIME,
+  ROOM_SLOT_MINUTES,
+  type RoomEstimate,
+  type RoomSlot,
+} from './rooms-calendar.ts';
 import {
   type MaintenanceNotificationItem,
   notifyMaintenanceCustomers,
@@ -21,8 +42,15 @@ import {
 import {
   assertRoomCapacity,
   assertRoomServiceable,
+  findRoomAvailability,
   lockRoomContext,
   lockRooms,
+  resolveEffectiveRoundingMinutes,
+  type RoomAvailability,
+  type RoomAvailabilityQuery,
+  type RoomBusyInterval,
+  type RoomBusyIntervalContact,
+  type RoomBusyIntervalKind,
 } from './rooms.public.ts';
 import {
   createStudyRoomRecord,
@@ -36,6 +64,10 @@ import {
   hasRoomRentalHistory,
   hasUnclosedCheckedInBooking,
   listActiveRoomRentals,
+  listConflictingRoomIds,
+  listRoomRoundingSettingValues,
+  listServiceableStudyRoomPage,
+  listServiceableStudyRooms,
   listStudyRoomsPage,
   softDeleteStudyRoomRecord,
   studyRoomAuditState,
@@ -49,6 +81,7 @@ import type {
   EnterMaintenanceInput,
   MaintenanceResolutionInput,
   PatchStudyRoomInput,
+  RoomAvailabilityQueryInput,
   RoomListQuery,
 } from './rooms.schema.ts';
 
@@ -91,6 +124,369 @@ export function roomDetail(token: string, id: number) {
     if (!room) throw new ApiError(404, 'ROOM_NOT_FOUND');
     return studyRoomDto(room);
   });
+}
+
+const NO_ROUNDING_SETTING = { globalValue: null, roomValue: null };
+
+/** The requested half-open window, echoed with its instants on the fixed business offset. */
+export type RoomAvailabilityWindow = {
+  startTime: string;
+  endTime: string;
+  startsAt: string;
+  endsAt: string;
+};
+
+/** One room of the availability calendar before contact redaction. */
+export type RoomAvailabilityRoomFields = {
+  id: number;
+  code: string;
+  name: string;
+  capacity: number;
+  hourlyRate: number;
+  minimumDurationMinutes: number;
+  amenities: string | null;
+  roundingMinutes: number;
+  slots: RoomSlot[];
+  estimate: RoomEstimate | null;
+};
+
+/** An occupying stay as the assisted-booking screen sees it, with the occupant's representative contact. */
+export type StaffRoomBusyInterval = {
+  kind: RoomBusyIntervalKind;
+  status: RoomBusyIntervalStatus;
+  bookingId?: number;
+  bookingCode?: string;
+  rentalId?: number;
+  startsAt: string;
+  endsAt: string;
+  contactName: string | null;
+  phone: string | null;
+};
+
+export type StaffRoomAvailabilityItem = RoomAvailabilityRoomFields & {
+  busyIntervals: StaffRoomBusyInterval[];
+};
+
+/** The Asia/Ho_Chi_Minh dates the booking rules currently accept, today first. */
+export type RoomBookingWindow = {
+  firstDate: string;
+  lastDate: string;
+};
+
+type RoomAvailabilityEnvelope<Item> = {
+  items: Item[];
+  pagination: {
+    page: number;
+    pageSize: number;
+    totalItems: number;
+    totalPages: number;
+  };
+  date: string;
+  timeZone: typeof ROOM_AVAILABILITY_TIME_ZONE;
+  opensAt: typeof ROOM_DAY_START_TIME;
+  closesAt: typeof ROOM_DAY_END_TIME;
+  slotMinutes: typeof ROOM_SLOT_MINUTES;
+  bookingWindow: RoomBookingWindow;
+  window: RoomAvailabilityWindow | null;
+  advisoryNote: string;
+  emptyMessage: string | null;
+};
+
+export type PublicRoomAvailabilityResponse =
+  RoomAvailabilityEnvelope<RoomAvailabilityRoomFields>;
+export type StaffRoomAvailabilityResponse =
+  RoomAvailabilityEnvelope<StaffRoomAvailabilityItem>;
+
+type RequestedAvailabilityWindow = {
+  startTime: string;
+  endTime: string;
+  interval: TimeWindow;
+  durationMinutes: number;
+};
+
+function requestedAvailabilityWindow(
+  query: RoomAvailabilityQueryInput,
+): RequestedAvailabilityWindow | null {
+  if (query.startTime === undefined || query.endTime === undefined) return null;
+  const interval = roomWindowInterval(
+    query.date,
+    query.startTime,
+    query.endTime,
+  );
+  return {
+    startTime: query.startTime,
+    endTime: query.endTime,
+    interval,
+    durationMinutes:
+      (interval.end.getTime() - interval.start.getTime()) /
+      MILLISECONDS_PER_MINUTE,
+  };
+}
+
+type AvailabilityPageBase = {
+  now: Date;
+  dayInterval: TimeWindow;
+  requestedWindow: RequestedAvailabilityWindow | null;
+  rows: StudyRoomRecord[];
+  totalItems: number;
+};
+
+/**
+ * Shared read behind both availability calendars inside the caller transaction: a requested
+ * window first excludes rooms with any effective conflict in it, then count and page share one
+ * snapshot.
+ */
+async function availabilityPageBase(
+  tx: Transaction,
+  query: RoomAvailabilityQueryInput,
+): Promise<AvailabilityPageBase> {
+  const now = new Date();
+  const dayInterval = roomDayInterval(query.date);
+  const requestedWindow = requestedAvailabilityWindow(query);
+
+  let excludeRoomIds: number[] = [];
+  if (requestedWindow !== null) {
+    const serviceable = await listServiceableStudyRooms(tx, {
+      guestCount: query.guestCount,
+      amenities: query.amenities,
+    });
+    excludeRoomIds = await listConflictingRoomIds(
+      tx,
+      serviceable.map((room) => room.id),
+      requestedWindow.interval,
+      now,
+    );
+  }
+
+  const { rows, totalItems } = await listServiceableStudyRoomPage(tx, {
+    guestCount: query.guestCount,
+    amenities: query.amenities,
+    sort: query.sort,
+    page: query.page,
+    pageSize: query.pageSize,
+    excludeRoomIds,
+  });
+  return {
+    now,
+    dayInterval,
+    requestedWindow,
+    rows,
+    totalItems,
+  };
+}
+
+/** Room fields shared by the anonymous and staff calendars: full day grid plus advisory estimate. */
+function availabilityRoomFields(
+  row: StudyRoomRecord,
+  roundingValues: Map<
+    number,
+    { globalValue: string | null; roomValue: string | null }
+  >,
+  dayInterval: TimeWindow,
+  busyIntervals: readonly { startsAt: Date; endsAt: Date }[],
+  requestedWindow: RequestedAvailabilityWindow | null,
+): RoomAvailabilityRoomFields {
+  const roundingMinutes = resolveEffectiveRoundingMinutes(
+    roundingValues.get(row.id) ?? NO_ROUNDING_SETTING,
+  );
+  return {
+    id: row.id,
+    code: row.code,
+    name: row.name,
+    capacity: row.capacity,
+    hourlyRate: row.hourlyRate,
+    minimumDurationMinutes: row.minimumDurationMinutes,
+    amenities: row.amenities,
+    roundingMinutes,
+    slots: buildRoomDaySlots(dayInterval, busyIntervals),
+    estimate:
+      requestedWindow === null
+        ? null
+        : estimateRoomPrice({
+            hourlyRate: row.hourlyRate,
+            minimumDurationMinutes: row.minimumDurationMinutes,
+            roundingMinutes,
+            durationMinutes: requestedWindow.durationMinutes,
+          }),
+  };
+}
+
+function availabilityEnvelope<Item>(
+  query: RoomAvailabilityQueryInput,
+  page: AvailabilityPage<Item>,
+  bookingHorizonDays: number,
+): RoomAvailabilityEnvelope<Item> {
+  const firstDate = vietnamDate(page.now);
+  return {
+    ...pageResult(page.items, query, page.totalItems),
+    date: query.date,
+    timeZone: ROOM_AVAILABILITY_TIME_ZONE,
+    opensAt: ROOM_DAY_START_TIME,
+    closesAt: ROOM_DAY_END_TIME,
+    slotMinutes: ROOM_SLOT_MINUTES,
+    bookingWindow: {
+      firstDate,
+      lastDate: addVietnamDays(firstDate, bookingHorizonDays - 1),
+    },
+    window:
+      page.requestedWindow === null
+        ? null
+        : {
+            startTime: page.requestedWindow.startTime,
+            endTime: page.requestedWindow.endTime,
+            startsAt: page.requestedWindow.interval.start.toISOString(),
+            endsAt: page.requestedWindow.interval.end.toISOString(),
+          },
+    advisoryNote: ROOM_AVAILABILITY_ADVISORY_NOTE,
+    emptyMessage:
+      page.items.length === 0 ? ROOM_AVAILABILITY_EMPTY_MESSAGE : null,
+  };
+}
+
+type AvailabilityPage<Item> = {
+  items: Item[];
+  requestedWindow: RequestedAvailabilityWindow | null;
+  totalItems: number;
+  now: Date;
+};
+
+/** The busy-interval lookup both calendars issue, before adding contact visibility. */
+function availabilityBusyQuery(
+  query: RoomAvailabilityQueryInput,
+  base: AvailabilityPageBase,
+): RoomAvailabilityQuery {
+  return {
+    interval: base.dayInterval,
+    guestCount: query.guestCount,
+    roomIds: base.rows.map((row) => row.id),
+    now: base.now,
+  };
+}
+
+/**
+ * Builds one availability page inside the caller transaction. Both calendars share this
+ * RepeatableRead flow; they differ only in whether occupying stays carry contacts and in how the
+ * page items expose them.
+ */
+async function availabilityPageItems<Interval extends RoomBusyInterval, Item>(
+  tx: Transaction,
+  query: RoomAvailabilityQueryInput,
+  readBusyRooms: (base: AvailabilityPageBase) => Promise<
+    RoomAvailability<Interval>[]
+  >,
+  toItem: (
+    fields: RoomAvailabilityRoomFields,
+    busyIntervals: readonly Interval[],
+  ) => Item,
+): Promise<AvailabilityPage<Item>> {
+  const base = await availabilityPageBase(tx, query);
+  const [busyRooms, roundingValues] = await Promise.all([
+    readBusyRooms(base),
+    listRoomRoundingSettingValues(
+      tx,
+      base.rows.map((row) => row.id),
+    ),
+  ]);
+  const busyByRoom = new Map(
+    busyRooms.map((room) => [room.id, room.busyIntervals]),
+  );
+  const items = base.rows.map((row) => {
+    const busyIntervals = busyByRoom.get(row.id) ?? [];
+    return toItem(
+      availabilityRoomFields(
+        row,
+        roundingValues,
+        base.dayInterval,
+        busyIntervals,
+        base.requestedWindow,
+      ),
+      busyIntervals,
+    );
+  });
+  return {
+    items,
+    requestedWindow: base.requestedWindow,
+    totalItems: base.totalItems,
+    now: base.now,
+  };
+}
+
+/**
+ * Reads one page of serviceable study rooms for an anonymous caller and marks each room's full
+ * opening-day grid. A requested time window excludes rooms with any effective conflict in it.
+ */
+export function listPublicRoomAvailability(
+  query: RoomAvailabilityQueryInput,
+  bookingHorizonDays: number,
+): Promise<PublicRoomAvailabilityResponse> {
+  return transaction(async (tx) => {
+    const page = await availabilityPageItems(
+      tx,
+      query,
+      (base) => findRoomAvailability(tx, availabilityBusyQuery(query, base)),
+      (fields) => fields,
+    );
+    return availabilityEnvelope(query, page, bookingHorizonDays);
+  }, 'RepeatableRead');
+}
+
+/** Occupying stays in start-time order, then stay ID, so the same snapshot always reads the same. */
+function staffBusyIntervals(
+  intervals: readonly RoomBusyIntervalContact[],
+): StaffRoomBusyInterval[] {
+  return [...intervals]
+    .sort(
+      (left, right) =>
+        left.startsAt.getTime() - right.startsAt.getTime() ||
+        (left.bookingId ?? left.rentalId ?? 0) -
+          (right.bookingId ?? right.rentalId ?? 0) ||
+        left.kind.localeCompare(right.kind) ||
+        left.endsAt.getTime() - right.endsAt.getTime(),
+    )
+    .map((busy) => ({
+      kind: busy.kind,
+      status: busy.status,
+      ...(busy.bookingId === undefined
+        ? {}
+        : {
+            bookingId: busy.bookingId,
+            bookingCode: bookingCodeFor(busy.bookingId),
+          }),
+      ...(busy.rentalId === undefined ? {} : { rentalId: busy.rentalId }),
+      startsAt: busy.startsAt.toISOString(),
+      endsAt: busy.endsAt.toISOString(),
+      contactName: busy.contactName,
+      phone: busy.phone,
+    }));
+}
+
+/**
+ * Serves the assisted-booking calendar to staff holding `rooms.manage` or `sales.manage`. The
+ * calendar, window filtering, paging, and estimate match the anonymous lookup; each room adds the
+ * occupying bookings and active rentals with their representative contact.
+ */
+export function listStaffRoomAvailability(
+  token: string,
+  query: RoomAvailabilityQueryInput,
+  bookingHorizonDays: number,
+): Promise<StaffRoomAvailabilityResponse> {
+  return transaction(async (tx) => {
+    await authorizeAnyOf(tx, token, ROOM_AVAILABILITY_PERMISSIONS);
+    const page = await availabilityPageItems(
+      tx,
+      query,
+      (base) =>
+        findRoomAvailability(tx, {
+          ...availabilityBusyQuery(query, base),
+          includeContacts: true,
+        }),
+      (fields, busyIntervals) => ({
+        ...fields,
+        busyIntervals: staffBusyIntervals(busyIntervals),
+      }),
+    );
+    return availabilityEnvelope(query, page, bookingHorizonDays);
+  }, 'RepeatableRead');
 }
 
 export function createRoom(token: string, input: CreateStudyRoomInput) {

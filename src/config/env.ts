@@ -10,6 +10,29 @@ export const trustedOriginSchema = z.url().refine((value) => {
 export const localPortalOrigin = 'http://localhost:3000';
 const portalOriginSchema = trustedOriginSchema;
 
+/**
+ * Per-minute request budgets for the study-room availability calendars. The public lookup is
+ * anonymous and scrapeable, so it receives the stricter budget; staff reads drive assisted booking.
+ */
+export const DEFAULT_ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT = 60;
+// One shared bucket per caller address: three counter machines at 240 requests each. Trips are
+// treated as floods and logged, not as a staff-only quota.
+export const DEFAULT_ROOM_AVAILABILITY_STAFF_RATE_LIMIT = 720;
+const perMinuteLimitSchema = z.coerce.number().int().min(1);
+
+/**
+ * Study-room availability publishes the booking horizon so callers can bound a date picker:
+ * today through `ROOM_BOOKING_HORIZON_DAYS - 1` days ahead in Asia/Ho_Chi_Minh.
+ */
+export const DEFAULT_ROOM_BOOKING_HORIZON_DAYS = 7;
+export const MIN_ROOM_BOOKING_HORIZON_DAYS = 1;
+export const MAX_ROOM_BOOKING_HORIZON_DAYS = 365;
+const bookingHorizonDaysSchema = z.coerce
+  .number()
+  .int()
+  .min(MIN_ROOM_BOOKING_HORIZON_DAYS)
+  .max(MAX_ROOM_BOOKING_HORIZON_DAYS);
+
 const environmentSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().min(1).max(65535).default(4000),
@@ -24,6 +47,15 @@ const environmentSchema = z.object({
   EVENT_BOOKING_SECRET: z.string().min(32).optional(),
   EVENT_BOOKING_ORIGIN: trustedOriginSchema.optional(),
   PUBLIC_APP_ORIGIN: trustedOriginSchema.optional(),
+  ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT_PER_MINUTE: perMinuteLimitSchema.default(
+    DEFAULT_ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT,
+  ),
+  ROOM_AVAILABILITY_STAFF_RATE_LIMIT_PER_MINUTE: perMinuteLimitSchema.default(
+    DEFAULT_ROOM_AVAILABILITY_STAFF_RATE_LIMIT,
+  ),
+  ROOM_BOOKING_HORIZON_DAYS: bookingHorizonDaysSchema.default(
+    DEFAULT_ROOM_BOOKING_HORIZON_DAYS,
+  ),
   DATABASE_URL: databaseUrlSchema.optional(),
   CLOUDINARY_URL: z.url().refine((value) => {
     const url = new URL(value);
@@ -46,6 +78,10 @@ export function readEnvironment(source: NodeJS.ProcessEnv = process.env): Enviro
   const bookingOrigin = result.data.EVENT_BOOKING_ORIGIN ? new URL(result.data.EVENT_BOOKING_ORIGIN) : undefined;
   if (result.data.NODE_ENV === 'production' && bookingOrigin && bookingOrigin.protocol !== 'https:')
     throw new Error('Invalid environment fields: EVENT_BOOKING_ORIGIN');
+  if (result.data.ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT_PER_MINUTE >=
+    result.data.ROOM_AVAILABILITY_STAFF_RATE_LIMIT_PER_MINUTE)
+    throw new Error('Invalid environment fields: ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT_PER_MINUTE ' +
+      '(must be lower than ROOM_AVAILABILITY_STAFF_RATE_LIMIT_PER_MINUTE)');
   return {
     ...result.data,
     CORS_ORIGIN: corsOrigin === '*' ? corsOrigin : new URL(corsOrigin).origin,

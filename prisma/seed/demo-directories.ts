@@ -180,6 +180,7 @@ function addStudyRooms(data: DemoData, { meta }: DemoCalendar) {
       capacity: id < 4 ? 4 : 8,
       hourlyRate: 60000 + id * 10000,
       minimumDurationMinutes: 60,
+      amenities: null,
       status: id === 6 ? "MAINTENANCE" : "ACTIVE",
       deletedAt: null,
       ...meta(),

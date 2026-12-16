@@ -1,7 +1,7 @@
 import { ApiError } from "../../common/api-error.ts";
 import { audit } from "../../common/audit/audit.ts";
 import { EVENTS_MANAGE_PERMISSION } from "../../common/constants/permissions.constants.ts";
-import { createLogger } from "../../common/logger.ts";
+import { createLogger, resolveLogLevel } from "../../common/logger.ts";
 import { pageResult } from "../../common/pagination.ts";
 import { transaction, type Transaction } from "../../database/transaction.ts";
 import { authorize } from "../auth/auth.service.ts";
@@ -35,7 +35,7 @@ async function sendAndRecordConfirmation(row: BookingRow, mailer: typeof sendMai
     try {
       await transaction((tx) => recordBookingDelivery(tx, row.id, { deliveryStatus, startedAt }, employeeId));
     } catch {
-      (deliveryLogger ??= createLogger(process.env.LOG_LEVEL)).warn(
+      (deliveryLogger ??= createLogger(resolveLogLevel())).warn(
         { bookingId: row.id },
         "Unable to record event booking confirmation delivery.",
       );
