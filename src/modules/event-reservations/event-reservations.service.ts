@@ -108,10 +108,11 @@ export async function createStaffBooking(token: string, programId: number, input
     const staff = await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
     const program = await publishedBookingProgram(tx, programId, "WRITE");
     const now = new Date();
-    return { row: await book(tx, program, input, now, staff.id), now, employeeId: staff.id };
+    return { row: await book(tx, program, input, now, staff.id), employeeId: staff.id };
   });
   const deliveryStatus = await sendAndRecordConfirmation(result.row, mailer, result.employeeId);
-  return { booking: staffBookingView(result.row, result.now), deliveryStatus };
+  const receiptTime = new Date();
+  return { booking: staffBookingView(result.row, receiptTime), deliveryStatus };
 }
 
 export function lookupOwnBookings(email: string, page: Pagination) {

@@ -370,29 +370,36 @@ test("BL-052 reservations use the published program and enforce the shared capac
     }
   });
 
-  await context.test("the online receipt reports an expired hold when confirmation delivery crosses its deadline", async (testContext) => {
-    testContext.mock.timers.enable({ apis: ["Date"], now: Date.now() });
-    const event = await fixture("Confirmation crosses hold expiry");
-    const booking = { ...await intent(event.id), email: "confirmation-hold-expiry@example.test" };
-    const proof = await codeFor({ action: "CREATE", programId: event.id, booking });
-    confirmationOverride = async () => {
-      const committed = await db.eventBooking.findFirstOrThrow({ where: { specialEventId: event.id } });
-      assert.equal(committed.status, "HELD");
-      assert.ok(committed.holdUntil.getTime() > Date.now());
-      testContext.mock.timers.setTime(committed.holdUntil.getTime() + 1);
-    };
-    try {
-      const created = await post(publicProgram(event.id) + "/bookings", { ...booking, ...proof });
-      assert.equal(created.status, 201, JSON.stringify(created.body));
-      assert.equal(created.body.deliveryStatus, "SENT");
-      assert.equal(created.body.booking.status, "HOLD_EXPIRED");
-      assert.equal(created.body.booking.heldGuestCount, 0);
-      assert.equal(created.body.booking.canCancel, false);
-      assert.equal(created.body.booking.cancellationReason, "BOOKING_HOLD_UNAVAILABLE");
-    } finally {
-      confirmationOverride = undefined;
-    }
-  });
+  for (const channel of ["online", "staff"] as const) {
+    await context.test(`the ${channel} receipt reports an expired hold when confirmation delivery crosses its deadline`, async (testContext) => { // NOSONAR -- both cases share the confirmation override and mocked clock.
+      testContext.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+      const event = await fixture(`Confirmation crosses ${channel} hold expiry`);
+      const booking = { ...await intent(event.id), email: `confirmation-${channel}-hold-expiry@example.test` };
+      confirmationOverride = async () => {
+        const committed = await db.eventBooking.findFirstOrThrow({ where: { specialEventId: event.id } });
+        assert.equal(committed.status, "HELD");
+        assert.ok(committed.holdUntil.getTime() > Date.now());
+        testContext.mock.timers.setTime(committed.holdUntil.getTime() + 1);
+      };
+      try {
+        let created: HttpResult;
+        if (channel === "staff") {
+          created = await post(staffBookings(event.id), { ...booking, guestConfirmed: true }, staff);
+        } else {
+          const proof = await codeFor({ action: "CREATE", programId: event.id, booking });
+          created = await post(publicProgram(event.id) + "/bookings", { ...booking, ...proof });
+        }
+        assert.equal(created.status, 201, JSON.stringify(created.body));
+        assert.equal(created.body.deliveryStatus, "SENT");
+        assert.equal(created.body.booking.status, "HOLD_EXPIRED");
+        assert.equal(created.body.booking.heldGuestCount, 0);
+        assert.equal(created.body.booking.canCancel, false);
+        assert.equal(created.body.booking.cancellationReason, "BOOKING_HOLD_UNAVAILABLE");
+      } finally {
+        confirmationOverride = undefined;
+      }
+    });
+  }
 
   await context.test("the online booking credential cannot self-cancel after the cutoff", async () => {
     const event = await fixture("Guest cancellation cutoff", 8, new Date(Date.now() - 1000));
