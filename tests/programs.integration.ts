@@ -983,6 +983,7 @@ test("program contracts, transactions and concurrent writes on isolated MySQL", 
   );
 
   await context.test("BL-049 serializes drafts and updates bookings and invitations across replacement", async () => {
+    const { id: ownerAccountId } = await db.employee.findUniqueOrThrow({ where: { username: "event1" } });
     const stage = await db.serviceArea.create({
       data: { name: "Versioned event acoustic", kind: "ACOUSTIC", status: "ACTIVE" },
     });
@@ -1034,6 +1035,7 @@ test("program contracts, transactions and concurrent writes on isolated MySQL", 
     }
     const beforeFirstPublication = await invitation("18:30", "18:45");
     const draft = await request(version + "/draft", "PUT", {
+      ownerAccountId,
       programRevision: created.programRevision,
       snapshot: { program: original, musicCutoff: null },
       slots: [slot(original.startsAt, original.endsAt)],
@@ -1045,6 +1047,7 @@ test("program contracts, transactions and concurrent writes on isolated MySQL", 
     const frozen = await finalized.json();
     assert.equal((await request("/public/programs/" + program.id + "/schedule")).status, 404);
     const immutable = await request(version + "/draft", "PUT", {
+      ownerAccountId,
       programRevision: frozen.version.programRevision,
       snapshot: { program: original, musicCutoff: null }, slots: [],
     });
@@ -1082,6 +1085,7 @@ test("program contracts, transactions and concurrent writes on isolated MySQL", 
     const changed = { ...original, startsAt: day + "T19:30:00+07:00", endsAt: day + "T21:15:00+07:00" };
     const replacementPath = versions + "/" + replacement.id;
     const updated = await request(replacementPath + "/draft", "PUT", {
+      ownerAccountId,
       programRevision: replacement.programRevision,
       snapshot: { program: changed, musicCutoff: null },
       slots: [{ ...slot(changed.startsAt, changed.endsAt), id: replacement.slots[0].id }],
@@ -1102,6 +1106,7 @@ test("program contracts, transactions and concurrent writes on isolated MySQL", 
     const extended = { ...changed, endsAt: day + "T21:30:00+07:00" };
     function withDraftWindow(programRevision: number, details: typeof changed) {
       return request(alternatePath, "PUT", {
+        ownerAccountId,
         programRevision,
         snapshot: { program: details, musicCutoff: null },
         slots: [{ ...slot(details.startsAt, details.endsAt), id: next.slots[0].id }],
