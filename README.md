@@ -66,6 +66,7 @@ Development executes erasable TypeScript natively through Node. Production execu
 | `npm run test:menu:db` | Verify menu writes, permissions, audit, and order price snapshots on isolated MySQL. |
 | `npm run test:rooms:db` | Verify study-room directory, pricing seam, maintenance workflow, and audit rows on isolated MySQL. |
 | `npm run test:bookings:db` | Verify staff-assisted study-room booking, conflict rules, and lock contention on isolated MySQL. |
+| `npm run test:bookings-online:db` | Verify public study-room booking with email verification, code consumption, conflict rules, and lock contention on isolated MySQL. |
 | `npm run test:event-bookings:db` | Verify event reservations, guest management, and lock contention on isolated MySQL. |
 | `npm run db:validate` | Validate the local Prisma schema. |
 | `npm run db:generate` | Generate the local client without connecting to the database. |
@@ -77,6 +78,8 @@ For `test:menu:db`, apply migrations to a fresh loopback MySQL schema named `caf
 For `test:rooms:db`, apply migrations to a fresh, unseeded loopback MySQL schema named `cafeinn_rooms_test_*`, set `ROOMS_TEST_DATABASE_URL` to that schema, and run `npm run test:rooms:db`. Each run uses a fresh schema.
 
 For `test:bookings:db`, apply migrations to a fresh, unseeded loopback MySQL schema named `cafeinn_rooms_test_*` and run `npm run test:bookings:db` against it through the shared `ROOMS_TEST_DATABASE_URL` guard. The suite writes its own permission, employee, and study-room fixtures and rejects a nonempty schema, so use a schema that `test:rooms:db` has not used.
+
+For `test:bookings-online:db`, use the same `ROOMS_TEST_DATABASE_URL` guard and another fresh, unseeded `cafeinn_rooms_test_*` schema, then run `npm run test:bookings-online:db`. The suite seeds its own study rooms and booking policy, sets `ROOM_BOOKING_SECRET` itself, and rejects a nonempty schema. Online room booking needs `ROOM_BOOKING_SECRET` (at least 32 characters) in the running environment; without it the public challenge endpoint answers 503 `ROOM_BOOKING_VERIFICATION_UNAVAILABLE`.
 
 For `test:event-bookings:db`, run the Prisma generation step above, then apply the existing migrations to a fresh, unseeded loopback MySQL schema named `cafeinn_bl052_*`. Set `EVENT_BOOKING_TEST_DATABASE_URL` to that schema and run `npm run test:event-bookings:db`. The connection needs read access to MySQL's `performance_schema.data_locks` and `performance_schema.data_lock_waits`. The suite leaves its fixtures behind and rejects nonempty schemas, so use a fresh schema for every run.
 

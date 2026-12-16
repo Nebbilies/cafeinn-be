@@ -47,7 +47,7 @@ export const openApiDocument = {
     },
     { name: "Tables", description: "Service areas and dining tables." },
     { name: "Rooms", description: "Study-room directory, pricing policy, and maintenance." },
-    { name: "Bookings", description: "Study-room bookings created by staff on a guest's behalf." },
+    { name: "Bookings", description: "Study-room bookings created by staff on a guest's behalf or online by a verified customer." },
   ],
   components: {
     securitySchemes: {

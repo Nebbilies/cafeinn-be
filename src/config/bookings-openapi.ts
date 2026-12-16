@@ -7,6 +7,20 @@ import {
   ROOM_BOOKING_CHANNELS,
   ROOM_BOOKING_STATUSES,
 } from '../modules/bookings/bookings.constants.ts';
+import {
+  ROOM_BOOKING_BODY_LIMIT_BYTES,
+  ROOM_BOOKING_DELIVERY_STATUSES,
+  ROOM_BOOKING_OTP_ATTEMPTS,
+  ROOM_BOOKING_OTP_DURATION_MINUTES,
+} from '../modules/bookings/bookings.online.constants.ts';
+import {
+  onlineRoomBooking,
+  roomBookingChallengeRequest,
+} from '../modules/bookings/bookings.online.schema.ts';
+import type {
+  RoomBookingChallengeView,
+  RoomBookingReceipt,
+} from '../modules/bookings/bookings.online.service.ts';
 import type { RoomBookingView } from '../modules/bookings/bookings.presenter.ts';
 import { staffAssistedBooking } from '../modules/bookings/bookings.schema.ts';
 import { roomEstimateOutput } from './rooms-openapi.ts';
@@ -36,6 +50,30 @@ const createdBookingOutput: z.ZodType<RoomBookingView> = z.object({
     .describe('States that the estimate is advisory and the final price is locked at check-in.'),
 });
 
+const roomBookingChallengeOutput: z.ZodType<RoomBookingChallengeView> = z.object({
+  challenge: z
+    .string()
+    .describe('Signed, opaque challenge reference: the row ID and its HMAC.'),
+  expiresAt: z.iso.datetime().describe('Instant the submitted code stops being accepted.'),
+  conditions: z.object({
+    holdGraceMinutes: z
+      .int()
+      .min(0)
+      .describe('Minutes after the booked start during which the room stays held.'),
+    cancellationDeadlineMinutes: z
+      .int()
+      .min(0)
+      .describe('Minutes before the booked start when customer self-cancellation closes.'),
+  }),
+});
+
+const roomBookingReceipt: z.ZodType<RoomBookingReceipt> = z.object({
+  booking: createdBookingOutput,
+  deliveryStatus: z
+    .enum(ROOM_BOOKING_DELIVERY_STATUSES)
+    .describe('Result of the confirmation email sent after the booking committed.'),
+});
+
 const bookingCreateErrorDescriptions: Record<number, string> = {
   400: 'Invalid request body or interval (INVALID_INPUT).',
   401: 'Authentication session required or expired (SESSION_REQUIRED).',
@@ -47,6 +85,65 @@ const bookingCreateErrorDescriptions: Record<number, string> = {
 };
 
 export const bookingPaths = {
+  '/api/v1/public/room-bookings/verification': {
+    post: {
+      tags: ['Bookings'],
+      summary: 'Request a study-room booking email code',
+      description:
+        `Requests one six-digit verification code for a study-room booking. The code is bound to the submitted email, hashed with the room-scoped verification key, expires after ${ROOM_BOOKING_OTP_DURATION_MINUTES} minutes, allows ${ROOM_BOOKING_OTP_ATTEMPTS} wrong attempts, and can be re-requested once per minute per address. The response carries the signed challenge reference, its expiry, and the active booking policy: \`conditions.holdGraceMinutes\` is how long the room stays held after the booked start, and \`conditions.cancellationDeadlineMinutes\` is how long before the booked start a customer can still cancel. The code itself only travels by email. Anonymous; a foreign origin is rejected with 403 ORIGIN_REJECTED and requests are rate-limited per caller address.`,
+      security: [],
+      requestBody: {
+        required: true,
+        content: jsonContent(roomBookingChallengeRequest, 'input'),
+      },
+      responses: {
+        '202': {
+          description:
+            'Challenge reference, expiry, and the booking policy the customer must see before confirming.',
+          content: jsonContent(roomBookingChallengeOutput),
+        },
+        ...errorResponses([400, 403, 413, 429, 500, 503], {
+          400: 'Invalid email (INVALID_INPUT).',
+          403: 'Foreign origin (ORIGIN_REJECTED).',
+          413: `REQUEST_TOO_LARGE. Maximum JSON body size is ${ROOM_BOOKING_BODY_LIMIT_BYTES} bytes.`,
+          429: 'Too many challenge requests from this caller within the current minute, or a code was issued for this address less than a minute ago (RATE_LIMITED).',
+          500: 'A stored booking policy value is invalid (BOOKING_POLICY_INVALID).',
+          503: 'Room booking email verification is not configured (ROOM_BOOKING_VERIFICATION_UNAVAILABLE).',
+        }),
+      },
+    },
+  },
+  '/api/v1/public/room-bookings': {
+    post: {
+      tags: ['Bookings'],
+      summary: 'Create an online study-room booking with a verified email',
+      description:
+        'Creates one study-room booking after the customer verifies the representative email. The submitted code is consumed in the same transaction that locks the room and the guest identity, re-checks room serviceability, capacity, the effective busy intervals, and the same-guest rule, then inserts the booking as HELD with a BOOKING_CREATED audit entry. A refused creation rolls the consumption back, so the code stays usable. The representative name, phone, and email are required, and the interval follows the same half-hour opening-day rules as the assisted flow. The response carries the derived booking code, the advisory estimate, and `deliveryStatus`, the result of the confirmation email sent after commit (`SENT` or `FAILED`); a failed send never cancels the booking. Anonymous; a foreign origin is rejected with 403 ORIGIN_REJECTED and requests are rate-limited per caller address.',
+      security: [],
+      requestBody: {
+        required: true,
+        content: jsonContent(onlineRoomBooking, 'input'),
+      },
+      responses: {
+        '201': {
+          description:
+            'Created HELD online booking, its derived `bookingCode`, advisory `estimate`, and confirmation `deliveryStatus`.',
+          content: jsonContent(roomBookingReceipt),
+        },
+        ...errorResponses([400, 403, 404, 409, 413, 422, 429, 500, 503], {
+          400: 'Invalid request body or interval (INVALID_INPUT), a wrong, used, or attempt-exhausted code (VERIFICATION_INVALID), or an expired code (VERIFICATION_EXPIRED). No booking is created.',
+          403: 'Foreign origin (ORIGIN_REJECTED).',
+          404: 'Study room not found or already soft-deleted (ROOM_NOT_FOUND).',
+          409: 'Guest count above room capacity (ROOM_CAPACITY_EXCEEDED), an effective booking or active rental in the interval (BOOKING_SLOT_TAKEN), the same customer already holds an overlapping booking in any room (CUSTOMER_BOOKING_CONFLICT), or a concurrent booking for the same customer is in progress (BOOKING_CONFLICT).',
+          413: `REQUEST_TOO_LARGE. Maximum JSON body size is ${ROOM_BOOKING_BODY_LIMIT_BYTES} bytes.`,
+          422: 'Study room is not ACTIVE, for example in maintenance (ROOM_UNAVAILABLE).',
+          429: 'Too many booking requests from this caller within the current minute (RATE_LIMITED).',
+          500: 'A stored booking policy value (BOOKING_POLICY_INVALID) or room rounding policy value (ROOM_POLICY_INVALID) is invalid.',
+          503: 'Room booking email verification is not configured (ROOM_BOOKING_VERIFICATION_UNAVAILABLE).',
+        }),
+      },
+    },
+  },
   '/api/v1/bookings': {
     post: {
       tags: ['Bookings'],
