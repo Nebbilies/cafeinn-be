@@ -1,13 +1,16 @@
 import { z } from 'zod';
 import { normalizePhone } from '../../common/booking-identity.ts';
+import { paginationQuery } from '../../common/pagination.ts';
 import { calendarDate } from '../../common/schemas/calendar-date.schema.ts';
 import { resourceIdValue } from '../../common/schemas/resource-id.schema.ts';
+import { orderedDates } from '../../common/utils/calendar-date.ts';
 import {
   MAX_BOOKING_CANCELLATION_REASON_LENGTH,
   MAX_BOOKING_CONTACT_NAME_LENGTH,
   MAX_BOOKING_EMAIL_LENGTH,
   MAX_BOOKING_GUEST_COUNT,
   MAX_BOOKING_PHONE_INPUT_LENGTH,
+  ROOM_BOOKING_STATUSES,
 } from './bookings.constants.ts';
 import {
   roomClockMinutes,
@@ -74,3 +77,32 @@ export const staffAssistedBooking = z
   });
 
 export type StaffAssistedBookingInput = z.output<typeof staffAssistedBooking>;
+
+const queryInteger = (value: unknown) =>
+  typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
+
+/**
+ * Staff calendar filters. `roomId` narrows to one room, `status` to one lifecycle state, and
+ * `fromDate`/`toDate` keep the bookings whose stay overlaps those Asia/Ho_Chi_Minh opening days.
+ * Each date boundary stands alone, so an open-ended range is a valid question.
+ */
+export const roomBookingListParameters = {
+  roomId: z.preprocess(queryInteger, resourceIdValue.optional()),
+  status: z.enum(ROOM_BOOKING_STATUSES).optional(),
+  fromDate: calendarDate.optional(),
+  toDate: calendarDate.optional(),
+};
+
+/** One-based paged staff calendar query; filters compose before paging. */
+export const listStaffBookingsQuery = paginationQuery
+  .safeExtend(roomBookingListParameters)
+  .strict()
+  .refine(orderedDates, {
+    path: ['toDate'],
+    message: 'toDate must not be earlier than fromDate.',
+  });
+
+/** Booking ID of the staff calendar detail path. */
+export { resourceId as bookingId } from '../../common/schemas/resource-id.schema.ts';
+
+export type RoomBookingListQuery = z.output<typeof listStaffBookingsQuery>;
