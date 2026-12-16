@@ -57,6 +57,29 @@ export async function listUnexpiredHeldBookingRows(
   });
 }
 
+/**
+ * Reads the holds whose deadline has elapsed: `HELD` bookings whose booked start is at or before
+ * `holdCutoff`, the exact complement of `isEffectiveHold`, so the sweep and lazy expiry agree on
+ * one predicate. Rows arrive in ascending room then booking order, which is the order the sweep
+ * locks and releases them in. `limit` bounds one pass.
+ */
+export async function listDueHeldBookingRows(
+  tx: Transaction,
+  now: Date,
+  limit: number,
+): Promise<{ id: number; roomId: number }[]> {
+  const policy = await readBookingPolicy(tx);
+  return tx.roomBooking.findMany({
+    where: {
+      status: 'HELD',
+      expectedCheckinAt: { lte: holdCutoff(now, policy.holdGraceMinutes) },
+    },
+    orderBy: [{ roomId: 'asc' }, { id: 'asc' }],
+    take: limit,
+    select: { id: true, roomId: true },
+  });
+}
+
 export function findRoomBookingForMaintenance(
   tx: Transaction,
   id: number,

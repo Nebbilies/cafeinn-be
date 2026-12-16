@@ -81,3 +81,11 @@ export const DEFAULT_BOOKING_CANCELLATION_DEADLINE_MINUTES = 6 * 60;
 
 /** Booking writes retry this many times when InnoDB reports a deadlock or lock-wait timeout. */
 export const BOOKING_WRITE_ATTEMPTS = 3;
+
+/**
+ * The hold expiry sweep converts due `HELD` bookings to `NO_SHOW` on this cadence, and releases at
+ * most this many per pass, so a backlog left by downtime is worked off in bounded batches instead
+ * of one long transaction.
+ */
+export const HOLD_EXPIRY_SWEEP_POLL_MS = 30_000;
+export const HOLD_EXPIRY_SWEEP_LIMIT = 100;
