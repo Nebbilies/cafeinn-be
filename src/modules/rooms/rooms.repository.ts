@@ -387,8 +387,8 @@ export async function listRoomRoundingSettingValues(
   const roomValues = new Map<number, string>();
   for (const row of rows) {
     const roomId = roomIdByKey.get(row.key);
-    if (roomId === undefined) globalValue = row.value;
-    else roomValues.set(roomId, row.value);
+    if (roomId !== undefined) roomValues.set(roomId, row.value);
+    else if (row.key === GLOBAL_ROUNDING_SETTING_KEY) globalValue = row.value;
   }
   for (const id of ids) {
     values.set(id, { globalValue, roomValue: roomValues.get(id) ?? null });
@@ -630,6 +630,9 @@ export async function listConflictingRoomIds(
  * Half-open conflict check `[interval.start, interval.end)` for transfer targets.
  * Adjacent intervals do not overlap, the transferred booking itself is not a conflict, and
  * CHECKED_IN bookings whose rental already checked out do not block.
+ *
+ * An open rental blocks regardless of its expected checkout: the calendar clips an overrunning
+ * rental at the reference instant, so a forecasted end cannot clear a committed transfer.
  */
 export async function hasHalfOpenTargetConflict(
   tx: Transaction,
@@ -637,6 +640,16 @@ export async function hasHalfOpenTargetConflict(
   interval: TimeWindow,
   excludeBookingId: number,
 ): Promise<boolean> {
+  const openRental = await tx.roomRental.findFirst({
+    where: {
+      roomId: targetRoomId,
+      checkedOutAt: null,
+      checkedInAt: { lt: interval.end },
+    },
+    select: { id: true },
+  });
+  if (openRental !== null) return true;
+
   const rows = await listRoomBusyIntervalRows(
     tx,
     [targetRoomId],

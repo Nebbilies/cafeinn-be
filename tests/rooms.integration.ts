@@ -162,22 +162,44 @@ async function withDroppingSmtp<T>(
 
 /**
  * Checks the envelope fields both availability calendars publish: the opening hours, the slot
- * width, and the booking horizon from today through six days ahead by default.
+ * width, and a booking horizon consistent with the request's start and end instants.
  */
-function expectAvailabilityDayEnvelope(body: {
-  opensAt: string;
-  closesAt: string;
-  slotMinutes: number;
-  bookingWindow: { firstDate: string; lastDate: string };
-}) {
+function expectAvailabilityDayEnvelope(
+  body: {
+    opensAt: string;
+    closesAt: string;
+    slotMinutes: number;
+    bookingWindow: { firstDate: string; lastDate: string };
+  },
+  requestStartedAt: number,
+  requestFinishedAt: number,
+) {
   assert.equal(body.opensAt, '07:00');
   assert.equal(body.closesAt, '23:00');
   assert.equal(body.slotMinutes, 30);
-  const now = Date.now();
-  assert.deepEqual(body.bookingWindow, {
-    firstDate: vietnamDate(new Date(now)),
-    lastDate: vietnamDate(new Date(now + 6 * MILLISECONDS_PER_DAY)),
+  const horizonAt = (at: number) => ({
+    firstDate: vietnamDate(new Date(at)),
+    lastDate: vietnamDate(new Date(at + 6 * MILLISECONDS_PER_DAY)),
   });
+  const allowed = [horizonAt(requestStartedAt), horizonAt(requestFinishedAt)];
+  assert.ok(
+    allowed.some(
+      (window) =>
+        window.firstDate === body.bookingWindow.firstDate &&
+        window.lastDate === body.bookingWindow.lastDate,
+    ),
+    `unexpected booking window ${JSON.stringify(body.bookingWindow)}`,
+  );
+}
+
+/**
+ * Copies an availability envelope without its horizon. Two requests that straddle Vietnam
+ * midnight can resolve the horizon on different days, so parity checks compare the rest.
+ */
+function withoutBookingWindow(body: Record<string, unknown>) {
+  const rest = { ...body };
+  delete rest.bookingWindow;
+  return rest;
 }
 
 test('study-room directory, pricing seam, booking maintenance seam, and maintenance lifecycle on isolated MySQL', async (context) => {
@@ -560,6 +582,15 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
   );
   assert.equal(patchEmpty.status, 200);
   assert.equal(patchEmpty.body.amenities, null);
+  const patchRepopulate = await requestJson(
+    base,
+    'PATCH',
+    `/api/v1/rooms/${roomA.id}`,
+    adminSession.cookie,
+    { amenities: 'WiFi' },
+  );
+  assert.equal(patchRepopulate.status, 200);
+  assert.equal(patchRepopulate.body.amenities, 'WiFi');
   const patchNull = await requestJson(
     base,
     'PATCH',
@@ -949,6 +980,42 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
   await db.roomBooking.update({
     where: { id: roomBOccupier.id },
     data: { status: 'CANCELLED' },
+  });
+
+  // An open rental blocks the transfer even when its forecasted checkout has passed, because
+  // the calendar clips an overrunning rental at the reference instant.
+  const overrunRental = await db.roomRental.create({
+    data: {
+      roomId: roomB.id,
+      contactName: 'Overrunning Guest',
+      phone: '0900000052',
+      guestCount: 2,
+      checkedInAt: new Date(Date.now() - 2 * 60 * 60 * 1000),
+      expectedCheckoutAt: new Date(Date.now() - 60 * 60 * 1000),
+      hourlyRate: 75_000,
+      minimumDurationMinutes: 60,
+      roundingMinutes: 15,
+    },
+  });
+  const overrunConflict = await requestJson(
+    base,
+    'POST',
+    `/api/v1/rooms/${roomA.id}/enter-maintenance`,
+    adminSession.cookie,
+    {
+      resolutions: [
+        { bookingId: bookingBoundaryStart.id, action: 'TRANSFER', targetRoomId: roomB.id },
+        { bookingId: bookingMiddle.id, action: 'CANCEL', reason: 'test' },
+        { bookingId: bookingBoundaryEnd.id, action: 'CANCEL', reason: 'test' },
+        transferFarBooking,
+      ],
+    },
+  );
+  assert.equal(overrunConflict.status, 409);
+  assert.equal(overrunConflict.body.error.code, 'BOOKING_SLOT_TAKEN');
+  await db.roomRental.update({
+    where: { id: overrunRental.id },
+    data: { checkedOutAt: new Date() },
   });
 
   // In-batch transfer conflict: two overlapping bookings transferred to roomB -> 409 BOOKING_SLOT_TAKEN
@@ -2123,15 +2190,25 @@ test('staff study-room availability with representative contacts on isolated MyS
   assert.equal(forbidden.status, 403);
   assert.equal(forbidden.body.error.code, 'FORBIDDEN');
 
+  const adminStartedAt = Date.now();
   const admin = await getStaffAvailability(defaultQuery, adminSession.cookie);
+  const adminFinishedAt = Date.now();
   assert.equal(admin.status, 200);
   assert.equal(admin.headers.get('cache-control'), 'private, no-store');
+  const salesStartedAt = Date.now();
   const sales = await getStaffAvailability(defaultQuery, salesSession.cookie);
+  const salesFinishedAt = Date.now();
   assert.equal(sales.status, 200);
-  assert.deepEqual(sales.body, admin.body);
+  expectAvailabilityDayEnvelope(sales.body, salesStartedAt, salesFinishedAt);
+  assert.deepEqual(
+    withoutBookingWindow(sales.body),
+    withoutBookingWindow(admin.body),
+  );
 
   // --- 2. Same serviceable set, grid, and envelope as the anonymous calendar ---
+  const publicStartedAt = Date.now();
   const publicCalendar = await getPublicAvailability(defaultQuery);
+  const publicFinishedAt = Date.now();
   assert.equal(publicCalendar.status, 200);
   assert.deepEqual(
     admin.body.items.map((room: AvailabilityItem) => room.code),
@@ -2145,7 +2222,8 @@ test('staff study-room availability with representative contacts on isolated MyS
   });
   assert.equal(admin.body.window, null);
   assert.equal(admin.body.timeZone, 'Asia/Ho_Chi_Minh');
-  expectAvailabilityDayEnvelope(admin.body);
+  expectAvailabilityDayEnvelope(admin.body, adminStartedAt, adminFinishedAt);
+  expectAvailabilityDayEnvelope(publicCalendar.body, publicStartedAt, publicFinishedAt);
   assert.match(admin.body.advisoryNote, /confirmed only when the booking is created/i);
   assert.equal(admin.body.emptyMessage, null);
   for (const room of admin.body.items as AvailabilityItem[]) {
@@ -2176,8 +2254,8 @@ test('staff study-room availability with representative contacts on isolated MyS
     admin.body.items.map((room: AvailabilityItem) => room.code),
   );
   assert.deepEqual(
-    { ...publicCalendar.body, items: [] },
-    { ...admin.body, items: [] },
+    withoutBookingWindow({ ...publicCalendar.body, items: [] }),
+    withoutBookingWindow({ ...admin.body, items: [] }),
   );
   for (const publicRoom of publicCalendar.body.items as AvailabilityItem[]) {
     const { busyIntervals, ...staffRoom } = roomOf(
@@ -2505,12 +2583,14 @@ test('public study-room availability calendar on isolated MySQL', async (context
     room.slots.filter((slot) => !slot.available).map((slot) => slot.startTime);
 
   // --- 1. Envelope, caching, privacy, and the default page ---
+  const calendarStartedAt = Date.now();
   const calendar = await getAvailability(defaultQuery);
+  const calendarFinishedAt = Date.now();
   assert.equal(calendar.status, 200);
   assert.equal(calendar.headers.get('cache-control'), 'private, no-store');
   assert.equal(calendar.body.date, day);
   assert.equal(calendar.body.timeZone, 'Asia/Ho_Chi_Minh');
-  expectAvailabilityDayEnvelope(calendar.body);
+  expectAvailabilityDayEnvelope(calendar.body, calendarStartedAt, calendarFinishedAt);
   assert.equal(calendar.body.window, null);
   assert.match(
     calendar.body.advisoryNote,
@@ -2678,6 +2758,19 @@ test('public study-room availability calendar on isolated MySQL', async (context
     45,
   );
 
+  // A stored key that only the database collation matches, such as a trailing space, is not a
+  // room override: reading it as the global value would publish its 5 minutes for every room.
+  const variantKey = `rooms.${releasedRoom.id}.rounding_minutes `;
+  await db.systemSetting.create({ data: { key: variantKey, value: '5' } });
+  const variant = await getAvailability(defaultQuery);
+  assert.equal(variant.status, 200);
+  const plainRoom = variant.body.items.find(
+    (room: { code: string }) => room.code === 'A308',
+  );
+  assert.ok(plainRoom);
+  assert.equal(plainRoom.roundingMinutes, 15);
+  await db.systemSetting.delete({ where: { key: variantKey } });
+
   // Rooms outside the serviceable set never appear in any page.
   const allCodes = new Set<string>(
     overridden.body.items.map((room: { code: string }) => room.code),
@@ -2832,8 +2925,9 @@ test('study-room amenities filter combines with date, window, and guest count on
   context.after(disconnectDatabase);
 
   // Two days ahead keeps the requested day in the future whatever the wall clock says.
-  const day = vietnamDate(new Date(Date.now() + 2 * MILLISECONDS_PER_DAY));
-  const nextDay = vietnamDate(new Date(Date.now() + 3 * MILLISECONDS_PER_DAY));
+  const now = Date.now();
+  const day = vietnamDate(new Date(now + 2 * MILLISECONDS_PER_DAY));
+  const nextDay = vietnamDate(new Date(now + 3 * MILLISECONDS_PER_DAY));
   const at = (time: string) => new Date(`${day}T${time}+07:00`);
 
   // A 255-guest party isolates these rooms from earlier scenarios, and every filtered query also
