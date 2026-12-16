@@ -50,7 +50,7 @@ export const openApiDocument = {
     {
       name: "Bookings",
       description:
-        "Study-room bookings created by staff on a guest's behalf, and the internal booking calendar.",
+        "Study-room bookings created by staff on a guest's behalf or online by a verified customer, and the internal booking calendar.",
     },
   ],
   components: {
