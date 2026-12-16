@@ -44,6 +44,8 @@ const environmentSchema = z.object({
   SMTP_FROM: z.email().default('cafeinn@example.com'),
   RECOVERY_SECRET: z.string().min(32).optional(),
   EVENT_INVITATION_SECRET: z.string().min(32).optional(),
+  EVENT_BOOKING_SECRET: z.string().min(32).optional(),
+  EVENT_BOOKING_ORIGIN: trustedOriginSchema.optional(),
   PUBLIC_APP_ORIGIN: trustedOriginSchema.optional(),
   ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT_PER_MINUTE: perMinuteLimitSchema.default(
     DEFAULT_ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT,
@@ -73,6 +75,9 @@ export function readEnvironment(source: NodeJS.ProcessEnv = process.env): Enviro
   const publicOrigin = result.data.PUBLIC_APP_ORIGIN ? new URL(result.data.PUBLIC_APP_ORIGIN) : undefined;
   if (result.data.NODE_ENV === 'production' && publicOrigin && publicOrigin.protocol !== 'https:')
     throw new Error('Invalid environment fields: PUBLIC_APP_ORIGIN');
+  const bookingOrigin = result.data.EVENT_BOOKING_ORIGIN ? new URL(result.data.EVENT_BOOKING_ORIGIN) : undefined;
+  if (result.data.NODE_ENV === 'production' && bookingOrigin && bookingOrigin.protocol !== 'https:')
+    throw new Error('Invalid environment fields: EVENT_BOOKING_ORIGIN');
   if (result.data.ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT_PER_MINUTE >=
     result.data.ROOM_AVAILABILITY_STAFF_RATE_LIMIT_PER_MINUTE)
     throw new Error('Invalid environment fields: ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT_PER_MINUTE ' +
@@ -81,5 +86,6 @@ export function readEnvironment(source: NodeJS.ProcessEnv = process.env): Enviro
     ...result.data,
     CORS_ORIGIN: corsOrigin === '*' ? corsOrigin : new URL(corsOrigin).origin,
     PUBLIC_APP_ORIGIN: publicOrigin?.origin,
+    EVENT_BOOKING_ORIGIN: bookingOrigin?.origin,
   };
 }

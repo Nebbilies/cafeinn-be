@@ -2,6 +2,8 @@ import { ApiError } from "../../common/api-error.ts";
 import type { Transaction } from "../../database/transaction.ts";
 import { completeProgram } from "./programs.schema.ts";
 export { bookingAllowedFor } from "./program-booking-policy.ts";
+export { findEventSeatUsage } from "./event-seat-availability.repository.ts";
+export { holdUntil } from "./recurrence.ts";
 import { lockAreas, requireAcousticArea } from "../tables/tables.public.ts";
 import {
   findConflicts,
@@ -55,6 +57,13 @@ export function requireProgramArea(tx: Transaction, id: number) {
 
 export function requireProgramExists(tx: Transaction, id: number) {
   return findProgram(tx, id);
+}
+
+export async function hasPublishedProgramVersion(tx: Transaction, programId: number, versionId: number | null) {
+  if (versionId === null) return false;
+  return (await tx.scheduleVersion.count({
+    where: { id: versionId, programId, status: "PUBLISHED" },
+  })) > 0;
 }
 
 /** Writers recheck the selected draft after acquiring the current and candidate area locks. */
