@@ -1,8 +1,76 @@
 import { z } from 'zod';
-import { MAX_BOOKING_CANCELLATION_REASON_LENGTH } from './bookings.constants.ts';
+import { normalizePhone } from '../../common/booking-identity.ts';
+import { calendarDate } from '../../common/schemas/calendar-date.schema.ts';
+import { resourceIdValue } from '../../common/schemas/resource-id.schema.ts';
+import {
+  MAX_BOOKING_CANCELLATION_REASON_LENGTH,
+  MAX_BOOKING_CONTACT_NAME_LENGTH,
+  MAX_BOOKING_EMAIL_LENGTH,
+  MAX_BOOKING_GUEST_COUNT,
+  MAX_BOOKING_PHONE_INPUT_LENGTH,
+} from './bookings.constants.ts';
+import {
+  roomClockMinutes,
+  ROOM_CLOSING_MINUTES,
+  ROOM_OPENING_MINUTES,
+  ROOM_SLOT_TIME_PATTERN,
+} from '../rooms/rooms-calendar.ts';
 
 export const maintenanceCancellationReason = z
   .string()
   .trim()
   .min(1)
   .max(MAX_BOOKING_CANCELLATION_REASON_LENGTH);
+
+/** A contact phone the shared identity normalisation accepts. The stored value is normalised. */
+const bookingPhone = z
+  .string()
+  .trim()
+  .min(1)
+  .max(MAX_BOOKING_PHONE_INPUT_LENGTH)
+  .refine((value) => normalizePhone(value) !== null, 'Use a valid phone number.');
+
+/** Optional assistant booking contact; stored lower-cased and without surrounding spaces. */
+const bookingEmail = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .pipe(z.email().max(MAX_BOOKING_EMAIL_LENGTH));
+
+const intervalIssue = {
+  path: ['startTime'],
+  message: 'Interval must satisfy 07:00 <= start < end <= 23:00 on the half-hour grid.',
+};
+
+/**
+ * Staff-assisted booking of a study room for a guest. The representative name and phone are
+ * required; email is optional because counter and phone guests often have none. Absolute
+ * opening hours keep every stored interval inside the room day; staff may record an interval
+ * that already started, for example a guest who is waiting at the counter.
+ */
+export const staffAssistedBooking = z
+  .strictObject({
+    roomId: resourceIdValue,
+    contactName: z.string().trim().min(1).max(MAX_BOOKING_CONTACT_NAME_LENGTH),
+    phone: bookingPhone,
+    email: bookingEmail.nullable().optional(),
+    guestCount: z.int().min(1).max(MAX_BOOKING_GUEST_COUNT),
+    date: calendarDate,
+    startTime: z.string().regex(ROOM_SLOT_TIME_PATTERN),
+    endTime: z.string().regex(ROOM_SLOT_TIME_PATTERN),
+  })
+  .superRefine((input, context) => {
+    const start = roomClockMinutes(input.startTime);
+    const end = roomClockMinutes(input.endTime);
+    if (
+      start === null ||
+      end === null ||
+      start < ROOM_OPENING_MINUTES ||
+      end > ROOM_CLOSING_MINUTES ||
+      start >= end
+    ) {
+      context.addIssue({ code: 'custom', ...intervalIssue });
+    }
+  });
+
+export type StaffAssistedBookingInput = z.output<typeof staffAssistedBooking>;

@@ -22,6 +22,7 @@
     "test:programs:db": "node --test tests/programs.integration.ts",
     "test:event-bookings:db": "node --test tests/event-reservations.integration.ts",
     "test:rooms:db": "node --test tests/rooms.integration.ts",
+    "test:bookings:db": "node --test tests/bookings.integration.ts",
     "test:tables:db": "node --test tests/tables.integration.ts",
     "db:validate": "prisma validate",
     "db:generate": "prisma generate"

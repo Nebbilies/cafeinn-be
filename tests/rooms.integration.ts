@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { once } from 'node:events';
 import { type AddressInfo, createServer } from 'node:net';
-import { setTimeout as delay } from 'node:timers/promises';
 import { createApp } from '../src/app.ts';
 import { ApiError } from '../src/common/api-error.ts';
 import {
@@ -29,107 +28,18 @@ import {
   readEffectiveRoomPricing,
 } from '../src/modules/rooms/rooms.public.ts';
 import { serve } from './support/http-fixture.ts';
+import {
+  isRowLockOn,
+  login,
+  requestJson,
+  waitForLockPoint,
+  withArmedTransactions,
+} from './support/db-integration.ts';
 import { roomsTestDatabaseUrl } from './support/rooms-test-database.ts';
 
 // Explicit runner only; never executed by the ordinary offline *.test.ts suite.
 const target = roomsTestDatabaseUrl(process.env.ROOMS_TEST_DATABASE_URL);
 process.env.DATABASE_URL = target;
-
-async function requestJson(
-  base: string,
-  method: string,
-  path: string,
-  cookie?: string,
-  body?: unknown,
-) {
-  const headers: Record<string, string> = {};
-  if (cookie) headers.cookie = cookie;
-  if (body !== undefined) headers['content-type'] = 'application/json';
-  const response = await fetch(`${base}${path}`, {
-    method,
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  const text = await response.text();
-  return {
-    status: response.status,
-    body: text ? JSON.parse(text) : null,
-    headers: response.headers,
-  };
-}
-
-async function login(base: string, identifier: string, password: string) {
-  const res = await requestJson(base, 'POST', '/api/v1/auth/login', undefined, {
-    identifier,
-    password,
-  });
-  assert.equal(res.status, 200);
-  const setCookie = res.headers.get('set-cookie');
-  assert.ok(setCookie);
-  const cookie = setCookie.split(';')[0] ?? '';
-  return { cookie, token: cookie.replace(/^cafeinn_session=/, '') };
-}
-
-/**
- * True when the raw call is the `FOR UPDATE` row lock on `table` for the given row ID.
- * A `Prisma.join` interpolation arrives as one value wrapping the joined ID list.
- */
-function isRowLockOn(
-  strings: TemplateStringsArray,
-  values: unknown[],
-  table: string,
-  id: number,
-) {
-  const rendered = strings.join('?');
-  if (!/\bFOR\s+UPDATE\b/i.test(rendered) || !rendered.includes(table)) {
-    return false;
-  }
-  const bound = values[0] as { values?: unknown[] } | undefined;
-  const ids = Array.isArray(bound?.values) ? bound.values : [values[0]];
-  return ids.includes(id);
-}
-
-/**
- * Arms `arm` on every transaction Prisma opens while `run` is in flight, so the in-process
- * HTTP workers pass through the probe. The original client method is restored in `finally`.
- */
-async function withArmedTransactions<T>(
-  arm: (tx: Transaction) => Transaction,
-  run: () => Promise<T>,
-): Promise<T> {
-  const db = getPrisma();
-  type TxWork = (tx: Transaction) => Promise<unknown>;
-  const original = db.$transaction as (
-    work: TxWork,
-    options?: unknown,
-  ) => Promise<unknown>;
-  const armed = (work: TxWork, options?: unknown) =>
-    original.call(db, (tx: Transaction) => work(arm(tx)), options);
-  db.$transaction = armed as unknown as typeof db.$transaction;
-  try {
-    return await run();
-  } finally {
-    db.$transaction = original as unknown as typeof db.$transaction;
-  }
-}
-
-/** Waits for a coordination signal, failing fast when the worker settles first or never signals. */
-async function waitForLockPoint(
-  signal: Promise<void>,
-  worker: Promise<unknown>,
-  label: string,
-) {
-  const outcome = await Promise.race([
-    signal.then(() => 'reached' as const),
-    worker.then(() => {
-      throw new Error(`${label} settled before reaching its lock query`);
-    }),
-    delay(5_000, 'timeout' as const, { ref: false }),
-  ]);
-  if (outcome === 'timeout') {
-    throw new Error(`${label} did not reach its lock query within 5000 ms`);
-  }
-}
 
 /**
  * Runs `run` while an ephemeral loopback TCP endpoint drops every accepted connection,

@@ -19,6 +19,12 @@ export {
   type BookingPolicy,
 } from './bookings.policy.ts';
 
+export {
+  createHeldRoomBooking,
+  type CreatedRoomBooking,
+  type RoomBookingCreation,
+} from './bookings.creation.ts';
+
 export type HeldBookingMaintenanceSummary = {
   id: number;
   roomId: number;

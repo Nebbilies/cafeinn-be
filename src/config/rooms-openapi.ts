@@ -4,8 +4,8 @@ import {
   paginationParameters,
 } from '../common/pagination.ts';
 import { calendarDate } from '../common/schemas/calendar-date.schema.ts';
+import { BOOKING_CODE_PATTERN } from '../modules/bookings/bookings.constants.ts';
 import {
-  BOOKING_CODE_PATTERN,
   MAX_DURATION_MINUTES,
   MAX_HOURLY_RATE,
   MAX_ROOM_AMENITIES_LENGTH,
@@ -105,7 +105,7 @@ const roomAvailabilityWindowOutput = z.object({
   endsAt: z.iso.datetime(),
 });
 
-const roomEstimateOutput = z.object({
+export const roomEstimateOutput = z.object({
   amount: z.int().min(0),
   billableMinutes: z.int().min(0),
   roundingMinutes: z.int().min(MIN_DURATION_MINUTES).max(MAX_DURATION_MINUTES),
