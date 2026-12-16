@@ -23,6 +23,7 @@
     "test:event-bookings:db": "node --test tests/event-reservations.integration.ts",
     "test:rooms:db": "node --test tests/rooms.integration.ts",
     "test:bookings:db": "node --test tests/bookings.integration.ts",
+    "test:bookings-expiry:db": "node --test tests/bookings-expiry.integration.ts",
     "test:bookings-online:db": "node --test tests/bookings-online.integration.ts",
     "test:tables:db": "node --test tests/tables.integration.ts",
     "db:validate": "prisma validate",
