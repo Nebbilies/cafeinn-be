@@ -85,6 +85,20 @@ export async function readBookingPolicy(tx: Transaction): Promise<BookingPolicy>
   });
 }
 
+/**
+ * The instant customer self-cancellation closes for a booking that starts at `expectedCheckinAt`.
+ * The boundary is exclusive: a request at or after this instant is refused.
+ */
+export function cancellationDeadline(
+  expectedCheckinAt: Date,
+  cancellationDeadlineMinutes: number,
+): Date {
+  return new Date(
+    expectedCheckinAt.getTime() -
+      cancellationDeadlineMinutes * MILLISECONDS_PER_MINUTE,
+  );
+}
+
 /** The instant a hold starting at `expectedCheckinAt` stops blocking its room. */
 export function effectiveHoldExpiry(
   expectedCheckinAt: Date,

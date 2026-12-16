@@ -74,6 +74,7 @@ export async function expectInvalidBodies(
   path: string,
   bodies: readonly unknown[],
   cookie?: string,
+  authorization?: string,
 ) {
   await Promise.all(
     bodies.map(async (body) => {
@@ -83,6 +84,7 @@ export async function expectInvalidBodies(
         headers: {
           'content-type': 'application/json',
           ...(cookie ? { cookie } : {}),
+          ...(authorization ? { authorization } : {}),
         },
         body: JSON.stringify(body),
       });

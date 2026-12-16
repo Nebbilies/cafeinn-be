@@ -10,6 +10,9 @@ export const ROOM_BOOKING_BODY_LIMIT_BYTES = 8 * 1024;
 export const ROOM_BOOKING_REQUESTS_PER_MINUTE = {
   challenge: 10,
   create: 30,
+  management: 30,
+  lookup: 60,
+  cancel: 30,
 } as const;
 
 /** A six-digit code is short enough to retype and long enough to resist guessing with the limit. */
@@ -21,6 +24,15 @@ export const ROOM_BOOKING_OTP_DURATION_MS =
 export const ROOM_BOOKING_OTP_COOLDOWN_MS = MILLISECONDS_PER_MINUTE;
 /** Wrong guesses allowed per challenge before the code is refused even when correct. */
 export const ROOM_BOOKING_OTP_ATTEMPTS = 5;
+
+/**
+ * A verified email exchanges its one-time code for a management token, which authorizes lookups
+ * and cancellations for a short window instead of replaying the code. Fifteen minutes is long
+ * enough to review the booking list and cancel, and short enough that a leaked token lapses.
+ */
+export const ROOM_BOOKING_MANAGEMENT_DURATION_MINUTES = 15;
+export const ROOM_BOOKING_MANAGEMENT_DURATION_MS =
+  ROOM_BOOKING_MANAGEMENT_DURATION_MINUTES * MILLISECONDS_PER_MINUTE;
 
 /**
  * Room booking challenges share the `verification_codes` table with event booking challenges.

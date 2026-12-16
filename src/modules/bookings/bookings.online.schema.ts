@@ -4,18 +4,18 @@ import { staffAssistedBooking } from './bookings.schema.ts';
 import { ROOM_BOOKING_OTP_DIGITS } from './bookings.online.constants.ts';
 
 /** Online booking always has an email: it is the address the customer verifies. */
-const verifiedBookingEmail = z
+export const verifiedBookingEmail = z
   .string()
   .trim()
   .toLowerCase()
   .pipe(z.email().max(MAX_BOOKING_EMAIL_LENGTH));
 
-const challengeReference = z
+export const challengeReference = z
   .string()
   .regex(/^[1-9]\d*\.[a-f0-9]{64}$/)
   .max(100);
 
-const verificationCode = z
+export const verificationCode = z
   .string()
   .regex(new RegExp(`^\\d{${ROOM_BOOKING_OTP_DIGITS}}$`));
 
