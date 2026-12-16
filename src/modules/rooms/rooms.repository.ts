@@ -597,9 +597,8 @@ export async function listRoomBusyIntervalRows(
       bookingId: rental.roomBookingId,
       rentalId: rental.id,
       startsAt: rental.checkedInAt,
-      endsAt: new Date(
-        Math.max(rental.expectedCheckoutAt.getTime(), now.getTime()),
-      ),
+      // Math.max coerces Date operands to numbers and returns a number, so the ternary keeps the Date type.
+      endsAt: rental.expectedCheckoutAt > now ? rental.expectedCheckoutAt : now, // NOSONAR
       contactName: rental.contactName ?? rental.roomBooking?.contactName ?? null,
       phone: rental.phone ?? rental.roomBooking?.phone ?? null,
     })),
