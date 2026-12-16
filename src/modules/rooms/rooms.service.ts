@@ -13,8 +13,8 @@ import {
   lockBookings,
   transferHeldBookingForMaintenance,
 } from '../bookings/bookings.public.ts';
+import { bookingCodeFor } from '../bookings/bookings.constants.ts';
 import {
-  bookingCodeFor,
   ROOM_AVAILABILITY_ADVISORY_NOTE,
   ROOM_AVAILABILITY_EMPTY_MESSAGE,
   ROOM_AVAILABILITY_PERMISSIONS,

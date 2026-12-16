@@ -28,8 +28,8 @@ import {
   estimateRoomPrice,
   roomDayInterval,
 } from '../src/modules/rooms/rooms-calendar.ts';
+import { BOOKING_CODE_PATTERN } from '../src/modules/bookings/bookings.constants.ts';
 import {
-  BOOKING_CODE_PATTERN,
   ROOM_AVAILABILITY_SORTS,
   ROOM_BUSY_INTERVAL_STATUSES,
 } from '../src/modules/rooms/rooms.constants.ts';

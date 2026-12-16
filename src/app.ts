@@ -45,6 +45,7 @@ import {
   createRoomRoutes,
   type RoomAvailabilityRateLimits,
 } from "./modules/rooms/rooms.routes.ts";
+import { bookingRoutes } from "./modules/bookings/bookings.routes.ts";
 import { preparationRoutes } from "./modules/preparation-queue/preparation-queue.routes.ts";
 import {
   eventBookingErrorHandler, publicEventBookingRoutes, staffEventBookingRoutes,
@@ -171,6 +172,7 @@ export function createApp({
       "/api/v1/tables",
       "/api/v1/rooms",
       "/api/v1/public/rooms",
+      "/api/v1/bookings",
       "/api/v1/preparation-queue",
     ],
     trustedWrites(new Set([staffOrigin])),
@@ -207,6 +209,7 @@ export function createApp({
   app.use("/api/v1/tables", diningTableRoutes);
   app.use("/api/v1/rooms", roomRoutes);
   app.use("/api/v1/public/rooms", publicRoomRoutes);
+  app.use("/api/v1/bookings", bookingRoutes());
   app.use("/api/v1/preparation-queue", preparationRoutes);
   app.use((_request, response) => {
     response

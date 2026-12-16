@@ -16,6 +16,16 @@ import {
 } from './rooms.repository.ts';
 import { parseRoundingMinutesSetting } from './rooms.schema.ts';
 
+export {
+  estimateRoomPrice,
+  roomClockMinutes,
+  roomWindowInterval,
+  ROOM_CLOSING_MINUTES,
+  ROOM_OPENING_MINUTES,
+  ROOM_SLOT_TIME_PATTERN,
+  type RoomEstimate,
+} from './rooms-calendar.ts';
+
 export type RoomContext = {
   id: number;
   code: string;
