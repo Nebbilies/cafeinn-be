@@ -442,6 +442,9 @@ test("schedule routes enforce session, origin and input boundaries and publish t
   const draftRequest = api.paths[route + "/{versionId}/draft"].put.requestBody;
   assert.ok(draftRequest.content["application/json"]);
   assert.ok(draftRequest.content["application/json"].schema.required.includes("ownerAccountId"));
+  const multipartFields = draftRequest.content["multipart/form-data"].schema.properties.fields;
+  assert.match(multipartFields.description, /required ownerAccountId/);
+  assert.match(multipartFields.description, /snapshot\.program\.coverImageUrl/);
   assert.match(draftRequest.description, new RegExp(String(MAX_SCHEDULE_DRAFT_BODY_BYTES)));
   assert.ok(api.paths[route + "/{versionId}/checklist"].get.responses["200"]);
   assert.deepEqual(api.paths["/api/v1/public/programs/{programId}/schedule"].get.security, []);
