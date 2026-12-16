@@ -98,7 +98,7 @@ const roomBookingAccessClaims = z.strictObject({
   expiresAt: z.int().positive(),
 });
 
-const ROOM_BOOKING_ACCESS_PATTERN = /^Bearer ([A-Za-z0-9_-]{1,400})\.([a-f0-9]{64})$/i;
+const ROOM_BOOKING_ACCESS_PATTERN = /^Bearer ([a-z0-9_-]{1,400})\.([a-f0-9]{64})$/i;
 
 function roomBookingAccessRequired(): ApiError {
   return new ApiError(

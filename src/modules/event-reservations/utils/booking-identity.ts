@@ -1,11 +1,7 @@
 import { BOOKING_CODE_MIN_DIGITS, BOOKING_CODE_PREFIX } from "../constants/event-reservations.constants.ts";
-import {
-  normalizeEmail,
-  normalizePhone as normalizeSharedPhone,
-  storedPhoneFormats,
-} from "../../../common/booking-identity.ts";
+import { normalizePhone as normalizeSharedPhone } from "../../../common/booking-identity.ts";
 
-export { normalizeEmail, storedPhoneFormats };
+export { normalizeEmail, storedPhoneFormats } from "../../../common/booking-identity.ts";
 
 /**
  * Event booking keeps its documented 7 to 15 digit range; room booking requires at least 10.

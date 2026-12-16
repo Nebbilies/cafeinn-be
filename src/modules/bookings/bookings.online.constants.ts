@@ -21,7 +21,7 @@ export const ROOM_BOOKING_OTP_DURATION_MINUTES = 10;
 export const ROOM_BOOKING_OTP_DURATION_MS =
   ROOM_BOOKING_OTP_DURATION_MINUTES * MILLISECONDS_PER_MINUTE;
 /** One issuance per recipient per minute, so a resend never floods an inbox. */
-export const ROOM_BOOKING_OTP_COOLDOWN_MS = MILLISECONDS_PER_MINUTE;
+export { MILLISECONDS_PER_MINUTE as ROOM_BOOKING_OTP_COOLDOWN_MS } from '../../common/constants/time.constants.ts';
 /** Wrong guesses allowed per challenge before the code is refused even when correct. */
 export const ROOM_BOOKING_OTP_ATTEMPTS = 5;
 

@@ -8,7 +8,7 @@ const MAX_PHONE_DIGITS = 15;
 const MIN_ROOM_BOOKING_PHONE_DIGITS = 10;
 
 function phoneDigitsPattern(minDigits: number): RegExp {
-  return new RegExp(`^[1-9]\\d{${minDigits - 1},${MAX_PHONE_DIGITS - 1}}$`);
+  return new RegExp(String.raw`^[1-9]\d{${minDigits - 1},${MAX_PHONE_DIGITS - 1}}$`);
 }
 
 export type BookingIdentityInput = {

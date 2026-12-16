@@ -41,6 +41,20 @@ import { roomsTestDatabaseUrl } from './support/rooms-test-database.ts';
 const target = roomsTestDatabaseUrl(process.env.ROOMS_TEST_DATABASE_URL);
 process.env.DATABASE_URL = target;
 
+function busyCells(
+  rooms: readonly {
+    busyIntervals: readonly { kind: string; startsAt: Date; endsAt: Date }[];
+  }[],
+) {
+  return rooms.flatMap((room) =>
+    room.busyIntervals.map((busy) => [
+      busy.kind,
+      busy.startsAt.toISOString(),
+      busy.endsAt.toISOString(),
+    ]),
+  );
+}
+
 /**
  * Runs `run` while an ephemeral loopback TCP endpoint drops every accepted connection,
  * so post-commit maintenance notifications fail without a real SMTP server.
@@ -1571,15 +1585,6 @@ test('study-room availability and interval conflict seam on isolated MySQL', asy
     interval: { start: Date; end: Date },
   ) => transaction((tx) => hasRoomIntervalConflict(tx, roomId, interval, now));
 
-  const busyCells = (rooms: Awaited<ReturnType<typeof availability>>) =>
-    rooms.flatMap((room) =>
-      room.busyIntervals.map((busy) => [
-        busy.kind,
-        busy.startsAt.toISOString(),
-        busy.endsAt.toISOString(),
-      ]),
-    );
-
   // --- 1. A free room has no busy intervals, in a day query and in a window query ---
   const freeRoom = await addRoom('R201');
   const freeDay = await availability(freeRoom.id);
@@ -3034,14 +3039,6 @@ test('expired study-room holds release the room on read and write paths on isola
     transaction((tx) => hasRoomIntervalConflict(tx, roomId, interval, now));
   const unexpiredHolds = (roomId: number) =>
     transaction((tx) => listUnexpiredHeldBookings(tx, roomId, now));
-  const busyCells = (rooms: Awaited<ReturnType<typeof availability>>) =>
-    rooms.flatMap((room) =>
-      room.busyIntervals.map((busy) => [
-        busy.kind,
-        busy.startsAt.toISOString(),
-        busy.endsAt.toISOString(),
-      ]),
-    );
   const activeCell = [
     'BOOKING',
     minutesFromNow(-44).toISOString(),

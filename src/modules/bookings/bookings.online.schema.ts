@@ -12,7 +12,7 @@ export const challengeReference = z
 
 export const verificationCode = z
   .string()
-  .regex(new RegExp(`^\\d{${ROOM_BOOKING_OTP_DIGITS}}$`));
+  .regex(new RegExp(String.raw`^\d{${ROOM_BOOKING_OTP_DIGITS}}$`));
 
 /** Issues a challenge for one address; the customer sees the booking policy in the response. */
 export const roomBookingChallengeRequest = z.strictObject({
