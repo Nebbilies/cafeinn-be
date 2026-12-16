@@ -48,6 +48,7 @@ const slot = z.strictObject({
   assignments: z.array(assignment).max(MAX_ASSIGNMENTS_PER_SLOT),
 });
 export const saveDraft = revisionInput.extend({
+  ownerAccountId: resourceIdValue.describe("Account that owns the retained draft; must match the authenticated staff account."),
   snapshot: programSnapshot,
   slots: z.array(slot).max(MAX_SCHEDULE_SLOTS),
 }).refine((draft) => draft.slots.reduce((total, slot) => total + slot.assignments.length, 0) <= MAX_SCHEDULE_ASSIGNMENTS, {
