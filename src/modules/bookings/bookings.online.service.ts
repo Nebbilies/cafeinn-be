@@ -259,5 +259,11 @@ export async function createOnlineRoomBooking(
     mailer,
     loggerOverride,
   );
-  return { booking: roomBookingView(outcome.created), deliveryStatus };
+  return {
+    booking: roomBookingView(outcome.created, {
+      now: new Date(),
+      holdGraceMinutes: outcome.policy.holdGraceMinutes,
+    }),
+    deliveryStatus,
+  };
 }
