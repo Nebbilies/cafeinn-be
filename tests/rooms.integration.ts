@@ -5,7 +5,10 @@ import { type AddressInfo, createServer } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createApp } from '../src/app.ts';
 import { ApiError } from '../src/common/api-error.ts';
-import { MILLISECONDS_PER_DAY } from '../src/common/constants/time.constants.ts';
+import {
+  MILLISECONDS_PER_DAY,
+  MILLISECONDS_PER_MINUTE,
+} from '../src/common/constants/time.constants.ts';
 import { vietnamDate } from '../src/common/utils/time-interval.ts';
 import { disconnectDatabase, getPrisma } from '../src/database/prisma.ts';
 import { type Transaction, transaction } from '../src/database/transaction.ts';
@@ -1582,6 +1585,13 @@ test('study-room availability and interval conflict seam on isolated MySQL', asy
     end: vn(end),
   });
 
+  // This scenario fixes the reference instant at 12:00 and still expects holds booked earlier that
+  // day to block, so it configures a day-long hold grace. Expiry itself is proven in the dedicated
+  // hold-expiry scenario below with the default grace.
+  await db.systemSetting.create({
+    data: { key: 'bookings.hold_grace_minutes', value: '1440' },
+  });
+
   const addRoom = (
     code: string,
     capacity = 4,
@@ -1931,6 +1941,11 @@ test('study-room availability and interval conflict seam on isolated MySQL', asy
       phone: '0900000204',
     },
   ]);
+
+  // Restore the default hold grace for the scenarios that follow.
+  await db.systemSetting.delete({
+    where: { key: 'bookings.hold_grace_minutes' },
+  });
 });
 
 test('staff study-room availability with representative contacts on isolated MySQL', async (context) => {
@@ -3043,5 +3058,155 @@ test('study-room amenities filter combines with date, window, and guest count on
   );
   // No contact detail crosses the anonymous boundary even when amenities are filtered.
   assert.equal(JSON.stringify(allTerms.body).includes('0900000505'), false);
+});
+
+test('expired study-room holds release the room on read and write paths on isolated MySQL', async (context) => {
+  const db = getPrisma();
+  context.after(disconnectDatabase);
+
+  // Booking policy keys are global, so this scenario owns both of them.
+  const policyKeys = [
+    'bookings.cancellation_deadline_minutes',
+    'bookings.hold_grace_minutes',
+  ];
+  const clearPolicy = () =>
+    db.systemSetting.deleteMany({ where: { key: { in: policyKeys } } });
+  // A leftover value from an interrupted run must not decide this scenario.
+  await clearPolicy();
+
+  const now = new Date();
+  const minutesFromNow = (minutes: number) =>
+    new Date(now.getTime() + minutes * MILLISECONDS_PER_MINUTE);
+  const window = (startMinutes: number, endMinutes: number) => ({
+    start: minutesFromNow(startMinutes),
+    end: minutesFromNow(endMinutes),
+  });
+  const searchWindow = window(-120, 180);
+
+  const addRoom = (code: string) =>
+    db.studyRoom.create({
+      data: {
+        code,
+        name: `${code} Hold`,
+        capacity: 4,
+        hourlyRate: 60_000,
+        minimumDurationMinutes: 60,
+        status: 'ACTIVE',
+      },
+    });
+  // Every hold ends an hour after the reference instant, so only its start decides expiry.
+  const addHold = (roomId: number, startMinutes: number) =>
+    db.roomBooking.create({
+      data: {
+        roomId,
+        contactName: 'Hold Guest',
+        phone: '0900000601',
+        channel: 'ONLINE',
+        guestCount: 2,
+        expectedCheckinAt: minutesFromNow(startMinutes),
+        expectedCheckoutAt: minutesFromNow(60),
+        status: 'HELD',
+      },
+    });
+
+  const expiredRoom = await addRoom('H601');
+  const activeRoom = await addRoom('H602');
+  const boundaryRoom = await addRoom('H603');
+  const expiredHold = await addHold(expiredRoom.id, -46);
+  const activeHold = await addHold(activeRoom.id, -44);
+  const boundaryHold = await addHold(boundaryRoom.id, -45);
+
+  const availability = (roomId: number) =>
+    transaction((tx) =>
+      findRoomAvailability(tx, { interval: searchWindow, guestCount: 1, roomId, now }),
+    );
+  const conflict = (roomId: number, interval: { start: Date; end: Date }) =>
+    transaction((tx) => hasRoomIntervalConflict(tx, roomId, interval, now));
+  const unexpiredHolds = (roomId: number) =>
+    transaction((tx) => listUnexpiredHeldBookings(tx, roomId, now));
+  const busyCells = (rooms: Awaited<ReturnType<typeof availability>>) =>
+    rooms.flatMap((room) =>
+      room.busyIntervals.map((busy) => [
+        busy.kind,
+        busy.startsAt.toISOString(),
+        busy.endsAt.toISOString(),
+      ]),
+    );
+  const activeCell = [
+    'BOOKING',
+    minutesFromNow(-44).toISOString(),
+    minutesFromNow(60).toISOString(),
+  ];
+
+  // --- 1. The default 45-minute grace releases a hold that started 46 minutes ago ---
+  assert.deepEqual(busyCells(await availability(expiredRoom.id)), []);
+  assert.deepEqual(busyCells(await availability(activeRoom.id)), [activeCell]);
+  // The grace elapses exactly at start plus 45 minutes.
+  assert.deepEqual(busyCells(await availability(boundaryRoom.id)), []);
+  // No sweep has run, so every stored status is still HELD.
+  for (const hold of [expiredHold, activeHold, boundaryHold]) {
+    const stored = await db.roomBooking.findUniqueOrThrow({ where: { id: hold.id } });
+    assert.equal(stored.status, 'HELD');
+  }
+
+  // --- 2. The write-side interval conflict obeys the same predicate ---
+  assert.equal(await conflict(expiredRoom.id, window(-60, 0)), false);
+  assert.equal(await conflict(activeRoom.id, window(-60, 0)), true);
+  assert.equal(await conflict(boundaryRoom.id, window(-60, 0)), false);
+  // A hold inside its grace still blocks, while adjacent intervals stay allowed.
+  assert.equal(await conflict(activeRoom.id, window(-180, -44)), false);
+  assert.equal(await conflict(activeRoom.id, window(60, 120)), false);
+
+  // --- 3. The maintenance unexpired-hold read drops the expired hold ---
+  assert.deepEqual(await unexpiredHolds(expiredRoom.id), []);
+  assert.deepEqual(
+    (await unexpiredHolds(activeRoom.id)).map((booking) => booking.id),
+    [activeHold.id],
+  );
+  assert.deepEqual(await unexpiredHolds(boundaryRoom.id), []);
+
+  // --- 4. A configured hold grace drives every read ---
+  await db.systemSetting.upsert({
+    where: { key: 'bookings.hold_grace_minutes' },
+    create: { key: 'bookings.hold_grace_minutes', value: '120' },
+    update: { value: '120' },
+  });
+  assert.deepEqual(busyCells(await availability(expiredRoom.id)), [
+    [
+      'BOOKING',
+      minutesFromNow(-46).toISOString(),
+      minutesFromNow(60).toISOString(),
+    ],
+  ]);
+  assert.equal(await conflict(expiredRoom.id, window(-60, 0)), true);
+  assert.equal(await conflict(boundaryRoom.id, window(-60, 0)), true);
+  assert.deepEqual(
+    (await unexpiredHolds(expiredRoom.id)).map((booking) => booking.id),
+    [expiredHold.id],
+  );
+
+  // --- 5. An invalid stored policy value fails with a stable, documented code ---
+  await db.systemSetting.update({
+    where: { key: 'bookings.hold_grace_minutes' },
+    data: { value: 'soon' },
+  });
+  const invalidPolicy = (error: unknown) =>
+    error instanceof ApiError &&
+    error.status === 500 &&
+    error.code === 'BOOKING_POLICY_INVALID';
+  await assert.rejects(() => availability(expiredRoom.id), invalidPolicy);
+  await assert.rejects(() => unexpiredHolds(expiredRoom.id), invalidPolicy);
+  await clearPolicy();
+
+  // The cancellation deadline is parsed by the same helper, so its stored value is validated too.
+  await db.systemSetting.create({
+    data: { key: 'bookings.cancellation_deadline_minutes', value: '6h' },
+  });
+  await assert.rejects(() => availability(activeRoom.id), invalidPolicy);
+  await clearPolicy();
+
+  // Removing the invalid values restores the default grace.
+  assert.deepEqual(busyCells(await availability(activeRoom.id)), [activeCell]);
+  assert.deepEqual(await unexpiredHolds(expiredRoom.id), []);
 });
 

@@ -12,6 +12,13 @@ import {
 } from './bookings.repository.ts';
 import { maintenanceCancellationReason } from './bookings.schema.ts';
 
+export {
+  holdCutoff,
+  isEffectiveHold,
+  readBookingPolicy,
+  type BookingPolicy,
+} from './bookings.policy.ts';
+
 export type HeldBookingMaintenanceSummary = {
   id: number;
   roomId: number;
@@ -38,7 +45,7 @@ function toMaintenanceSummary(
   };
 }
 
-/** Lists HELD bookings whose scheduled checkout has not passed. */
+/** Lists HELD bookings that still hold their room: unexpired and inside the configured hold grace. */
 export async function listUnexpiredHeldBookings(
   tx: Transaction,
   roomId: number,

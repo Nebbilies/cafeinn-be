@@ -1,5 +1,6 @@
 import { Prisma } from '../../generated/prisma/client.ts';
 import type { Transaction } from '../../database/transaction.ts';
+import { holdCutoff, readBookingPolicy } from './bookings.policy.ts';
 
 const maintenanceBookingSelect = {
   id: true,
@@ -30,16 +31,22 @@ export async function lockRoomBookings(
   `;
 }
 
-export function listUnexpiredHeldBookingRows(
+/**
+ * Lists HELD bookings that still hold their room: the scheduled checkout has not passed and the
+ * booked start plus the configured hold grace lies in the future.
+ */
+export async function listUnexpiredHeldBookingRows(
   tx: Transaction,
   roomId: number,
   now: Date,
 ): Promise<MaintenanceBookingRow[]> {
+  const policy = await readBookingPolicy(tx);
   return tx.roomBooking.findMany({
     where: {
       roomId,
       status: 'HELD',
       expectedCheckoutAt: { gt: now },
+      expectedCheckinAt: { gt: holdCutoff(now, policy.holdGraceMinutes) },
     },
     orderBy: [{ expectedCheckinAt: 'asc' }, { id: 'asc' }],
     select: maintenanceBookingSelect,
