@@ -16,6 +16,7 @@ import { bookingAllowedFor } from "../src/modules/programs/programs.public.ts";
 import { MAX_PROGRAM_NAME_LENGTH } from "../src/modules/programs/constants/program-limits.constants.ts";
 import { expectForeignOriginRejected, expectStaffSessionRequired, openApiParameters } from "./support/http-contract.ts";
 import { serve } from "./support/http-fixture.ts";
+import { cloudinaryStore } from "../src/modules/images/cloudinary-store.ts";
 
 const start = "2027-12-20T19:00:00+07:00";
 const middle = "2027-12-20T19:30:00+07:00";
@@ -368,6 +369,53 @@ test("draft save binds retained intent to the authenticated account before readi
   const matching = await send(1, 1);
   assert.equal(matching.status, 409);
   assert.equal((await matching.json()).error.code, "STALE_PROGRAM");
+});
+
+test("multipart draft saves check ownership before uploading and again before commit", async (context) => {
+  let accountId = 1;
+  let changeDuringUpload = false;
+  let uploaded = 0;
+  let removed = 0;
+  const employee = {
+    status: "ACTIVE", deletedAt: null,
+    employeeRoles: [{ role: { name: "EVENT_STAFF", rolePermissions: [{ permission: { code: "events.manage" } }] } }],
+  };
+  const { url, headers } = await serveScheduleVersion(context, { id: 1, status: "DRAFT" }, 2, {
+    publicationFixture: { authSession: {
+      findUnique: async () => ({ employee: { ...employee, id: accountId }, expiresAt: new Date(Date.now() + 60_000), updatedAt: new Date() }),
+      update: async () => ({}),
+    } },
+  });
+  context.mock.method(cloudinaryStore, "upload", async (publicId: string) => {
+    uploaded += 1;
+    if (changeDuringUpload) accountId = 2;
+    return `https://res.cloudinary.com/test/image/upload/v1/${publicId}.png`;
+  });
+  context.mock.method(cloudinaryStore, "remove", async () => { removed += 1; });
+  Object.defineProperty(getPrisma(), "imageAsset", {
+    value: { findUnique: async () => null }, configurable: true,
+  });
+  const send = (ownerAccountId: number) => {
+    const body = new FormData();
+    body.set("fields", JSON.stringify({ ownerAccountId, programRevision: 1, snapshot, slots: [] }));
+    body.set("image", new Blob([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], { type: "image/png" }), "cover.png");
+    return fetch(url + "/draft", { method: "PUT", headers, body });
+  };
+  const mismatched = await send(2);
+  assert.equal(mismatched.status, 409);
+  assert.equal((await mismatched.json()).error.code, "DRAFT_OWNER_CHANGED");
+  assert.deepEqual({ uploaded, removed }, { uploaded: 0, removed: 0 });
+
+  const matching = await send(1);
+  assert.equal(matching.status, 409);
+  assert.equal((await matching.json()).error.code, "STALE_PROGRAM");
+  assert.deepEqual({ uploaded, removed }, { uploaded: 1, removed: 1 });
+
+  changeDuringUpload = true;
+  const changed = await send(1);
+  assert.equal(changed.status, 409);
+  assert.equal((await changed.json()).error.code, "DRAFT_OWNER_CHANGED");
+  assert.deepEqual({ uploaded, removed }, { uploaded: 2, removed: 2 });
 });
 
 test("schedule routes enforce session, origin and input boundaries and publish their contracts", async (context) => {
