@@ -282,6 +282,7 @@ export async function save(token: string, programId: number, versionId: number, 
   const { detail, retired } = await saveWithProgramCover(token, image, input.snapshot.program.coverImageUrl,
     (upload) => transaction(async (tx) => {
     const actor = await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
+    if (actor.id !== input.ownerAccountId) throw new ApiError(409, "DRAFT_OWNER_CHANGED", "Sign in as the account that owns this draft.");
     const program = await lockProgramContext(tx, programId, input.snapshot.program.areaId);
     requireRevision(program, input.programRevision);
     const version = await requireVersion(tx, programId, versionId);

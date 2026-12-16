@@ -353,6 +353,23 @@ test("only draft saves accept large schedules up to their documented body limit"
   assert.equal((await other.json()).error.code, "REQUEST_TOO_LARGE");
 });
 
+test("draft save binds retained intent to the authenticated account before reading or changing the program", async (context) => {
+  const version = { id: 1, status: "DRAFT", snapshot, scheduleSlots: [] };
+  const { url, headers } = await serveScheduleVersion(context, version, 2);
+  const send = (ownerAccountId?: number, programRevision = 2) => fetch(url + "/draft", {
+    method: "PUT", headers: { ...headers, "content-type": "application/json" },
+    body: JSON.stringify({ ownerAccountId, programRevision, snapshot, slots: [] }),
+  });
+  const switched = await send(2);
+  assert.equal(switched.status, 409);
+  assert.equal((await switched.json()).error.code, "DRAFT_OWNER_CHANGED");
+  const missing = await send();
+  assert.equal(missing.status, 400);
+  const matching = await send(1, 1);
+  assert.equal(matching.status, 409);
+  assert.equal((await matching.json()).error.code, "STALE_PROGRAM");
+});
+
 test("schedule routes enforce session, origin and input boundaries and publish their contracts", async (context) => {
   const base = await serve(createApp(), context);
   const staffPath = "/api/v1/programs/1/schedule-versions";
@@ -376,6 +393,7 @@ test("schedule routes enforce session, origin and input boundaries and publish t
   assert.deepEqual(Object.keys(openApiParameters(api.paths[route].get)), ["programId", "page", "pageSize"]);
   const draftRequest = api.paths[route + "/{versionId}/draft"].put.requestBody;
   assert.ok(draftRequest.content["application/json"]);
+  assert.ok(draftRequest.content["application/json"].schema.required.includes("ownerAccountId"));
   assert.match(draftRequest.description, new RegExp(String(MAX_SCHEDULE_DRAFT_BODY_BYTES)));
   assert.ok(api.paths[route + "/{versionId}/checklist"].get.responses["200"]);
   assert.deepEqual(api.paths["/api/v1/public/programs/{programId}/schedule"].get.security, []);
