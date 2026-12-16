@@ -6,8 +6,10 @@ import { allowedBookingActions } from '../src/modules/bookings/bookings.policy.t
 import {
   expectForeignOriginRejected,
   expectInvalidBodies,
+  expectInvalidIds,
   expectStaffSessionRequired,
   openApiStaffOnlyOperations,
+  sortedKeys,
 } from './support/http-contract.ts';
 import { serve } from './support/http-fixture.ts';
 
@@ -26,10 +28,6 @@ const ACTION_REFUSALS: Record<string, RegExp> = {
   404: /BOOKING_NOT_FOUND/,
   409: /BOOKING_NOT_CANCELLABLE/,
 };
-
-function sortedKeys(value: object) {
-  return Object.keys(value).sort((left, right) => left.localeCompare(right));
-}
 
 test('anonymous staff booking actions require a staff session and are never cached', async (context) => {
   const base = await serve(createApp(), context);
@@ -67,24 +65,18 @@ test('staff cancellation rejects an empty, blank, oversized, or malformed reason
 
 test('staff booking actions reject malformed booking identifiers before storage access', async (context) => {
   const base = await serve(createApp(), context);
-  await Promise.all(
-    ['abc', '0', '1.5', '-3'].flatMap((id) =>
-      [
-        ['POST', cancelPath(id), { reason: 'Guest called to cancel' }],
-        ['POST', noShowPath(id), undefined],
-      ].map(async ([method, path, body]) => {
-        const response = await fetch(base + String(path), {
-          method: String(method),
-          headers: {
-            cookie: VALID_COOKIE,
-            ...(body === undefined ? {} : { 'content-type': 'application/json' }),
-          },
-          body: body === undefined ? undefined : JSON.stringify(body),
-        });
-        assert.equal(response.status, 400, String(path));
-        assert.equal((await response.json()).error.code, 'INVALID_INPUT', String(path));
-      }),
-    ),
+  await expectInvalidIds(
+    base,
+    ['abc', '0', '1.5', '-3'],
+    [
+      {
+        path: cancelPath,
+        method: 'POST',
+        body: { reason: 'Guest called to cancel' },
+      },
+      { path: noShowPath, method: 'POST' },
+    ],
+    { cookie: VALID_COOKIE },
   );
 });
 
@@ -144,6 +136,7 @@ test('OpenAPI documents the staff cancellation endpoint and its refusals', async
   for (const [status, pattern] of Object.entries(ACTION_REFUSALS)) {
     assert.match(operation.responses[status].description, pattern, status);
   }
+  assert.match(operation.responses['409'].description, /BOOKING_CONFLICT/);
   assert.match(operation.description, /HELD/);
   assert.match(operation.description, /BOOKING_CANCELLED/);
   assert.match(operation.description, /rooms\.manage/);
@@ -164,6 +157,7 @@ test('OpenAPI documents the staff no-show endpoint and its hold-deadline refusal
   for (const [status, pattern] of Object.entries(ACTION_REFUSALS)) {
     assert.match(operation.responses[status].description, pattern, status);
   }
+  assert.match(operation.responses['409'].description, /BOOKING_CONFLICT/);
   assert.match(operation.description, /hold grace/);
   assert.match(operation.description, /BOOKING_HOLD_RELEASED/);
   assert.match(operation.description, /CHECKED_IN/);

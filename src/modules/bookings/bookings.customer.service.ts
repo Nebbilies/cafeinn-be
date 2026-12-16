@@ -120,7 +120,7 @@ export async function lookupVerifiedRoomBookings(
  * repeated cancellation observes `CANCELLED` and returns the same result without a second audit
  * row or any refund effect. A booking owned by another address reads as missing.
  */
-export async function cancelVerifiedRoomBooking(
+export function cancelVerifiedRoomBooking(
   email: string,
   input: RoomBookingCancellation,
 ): Promise<CustomerRoomBookingView> {

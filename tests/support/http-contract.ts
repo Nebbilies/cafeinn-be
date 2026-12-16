@@ -94,6 +94,95 @@ export async function expectInvalidBodies(
   );
 }
 
+export type InvalidIdCase = {
+  /** Builds the request path of one malformed identifier. */
+  path: (id: string) => string;
+  method?: 'GET' | 'POST';
+  body?: unknown;
+};
+
+/**
+ * Asserts that every malformed path identifier is refused as 400 INVALID_INPUT before storage is
+ * reached, for each route that addresses a resource by ID.
+ */
+export async function expectInvalidIds(
+  base: string,
+  ids: readonly string[],
+  cases: readonly InvalidIdCase[],
+  headers: Record<string, string> = {},
+) {
+  await Promise.all(
+    ids.flatMap((id) =>
+      cases.map(async ({ path, method = 'GET', body }) => {
+        const label = `${method} ${path(id)}`;
+        const response = await fetch(base + path(id), {
+          method,
+          headers: {
+            ...headers,
+            ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+          },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        assert.equal(response.status, 400, label);
+        assert.equal((await response.json()).error.code, 'INVALID_INPUT', label);
+      }),
+    ),
+  );
+}
+
+/** Sends one JSON POST and returns the raw response, for rate-limit and body-limit assertions. */
+export function sendJsonPost(base: string, path: string, body?: unknown) {
+  return fetch(base + path, {
+    method: 'POST',
+    headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+
+/**
+ * Spends one anonymous rate-limit budget and asserts the next request is refused. Each of the
+ * `budget` requests before the limit must answer `allowedStatus`; the following one must be
+ * 429 RATE_LIMITED, so the budget is proven to be consumed by the route itself.
+ */
+export async function expectRateLimited(
+  label: string,
+  budget: number,
+  send: () => Promise<Response>,
+  allowedStatus = 400,
+) {
+  for (let sent = 0; sent < budget; sent += 1) {
+    assert.equal((await send()).status, allowedStatus, `${label} request ${sent + 1}`);
+  }
+  const limited = await send();
+  assert.equal(limited.status, 429, `${label} budget exhausted`);
+  assert.equal(
+    (await limited.json()).error.code,
+    'RATE_LIMITED',
+    `${label} budget exhausted`,
+  );
+}
+
+/** Asserts that a body above the documented limit answers 413 REQUEST_TOO_LARGE on every route. */
+export async function expectPayloadTooLarge(
+  base: string,
+  paths: readonly string[],
+) {
+  for (const path of paths) {
+    const response = await fetch(base + path, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ note: 'a'.repeat(9 * 1024) }),
+    });
+    assert.equal(response.status, 413, path);
+    assert.equal((await response.json()).error.code, 'REQUEST_TOO_LARGE', path);
+  }
+}
+
+/** The property names of one object, sorted so an assertion does not depend on insertion order. */
+export function sortedKeys(value: object) {
+  return Object.keys(value).sort((left, right) => left.localeCompare(right));
+}
+
 export function openApiParameters(operation: {
   parameters: readonly { name: string; schema: Record<string, unknown> }[];
 }): Record<string, Record<string, unknown>> {

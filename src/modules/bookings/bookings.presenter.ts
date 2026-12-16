@@ -6,7 +6,11 @@ import {
   type RoomBookingChannel,
 } from './bookings.constants.ts';
 import type { CreatedRoomBooking } from './bookings.creation.ts';
-import { allowedBookingActions } from './bookings.policy.ts';
+import {
+  customerRoomBookingView,
+  type CustomerRoomBookingView,
+} from './bookings.customer.presenter.ts';
+import { allowedBookingActions, type BookingPolicy } from './bookings.policy.ts';
 import type { RoomBookingCalendarRow } from './bookings.repository.ts';
 import type { RoomEstimate } from '../rooms/rooms.public.ts';
 
@@ -85,6 +89,35 @@ export function roomBookingView(
 ): RoomBookingView {
   return {
     ...roomBookingCalendarView({ ...booking, room }, clock),
+    estimate,
+    estimateNote: ROOM_BOOKING_ESTIMATE_NOTE,
+  };
+}
+
+/**
+ * Public receipt of one online booking. The shape extends the verified-customer view, so it
+ * publishes exactly what the customer lookup already publishes plus the channel and the advisory
+ * estimate; the representative name, phone, and email and the staff `allowedActions` are absent by
+ * construction, because no public response may carry them.
+ */
+export type OnlineRoomBookingView = CustomerRoomBookingView & {
+  id: number;
+  channel: RoomBookingChannel;
+  estimate: RoomEstimate;
+  estimateNote: string;
+};
+
+export function onlineRoomBookingView(
+  { booking, room, estimate }: CreatedRoomBooking,
+  policy: BookingPolicy,
+): OnlineRoomBookingView {
+  return {
+    ...customerRoomBookingView(
+      { ...booking, room: { code: room.code, name: room.name } },
+      policy,
+    ),
+    id: booking.id,
+    channel: booking.channel,
     estimate,
     estimateNote: ROOM_BOOKING_ESTIMATE_NOTE,
   };

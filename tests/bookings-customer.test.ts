@@ -24,7 +24,13 @@ import {
   roomBookingCancellation,
   roomBookingManagementConfirmation,
 } from '../src/modules/bookings/bookings.customer.schema.ts';
-import { expectForeignOriginRejected, expectInvalidBodies } from './support/http-contract.ts';
+import {
+  expectForeignOriginRejected,
+  expectInvalidBodies,
+  expectPayloadTooLarge,
+  expectRateLimited,
+  sendJsonPost,
+} from './support/http-contract.ts';
 import { serve } from './support/http-fixture.ts';
 
 const MANAGEMENT_PATH = '/api/v1/public/room-bookings/management';
@@ -100,48 +106,30 @@ test('customer booking management endpoints reject malformed bodies before stora
 
 test('customer booking management endpoints enforce per-address rate limits', async (context) => {
   const base = await serve(createApp(), context);
-  const post = (path: string, body?: unknown) =>
-    fetch(base + path, {
-      method: 'POST',
-      headers: body === undefined ? undefined : { 'content-type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-
   // An empty body fails validation after the limiter, so the budget is spent without a database.
-  for (let sent = 0; sent < ROOM_BOOKING_REQUESTS_PER_MINUTE.management; sent += 1) {
-    assert.equal((await post(MANAGEMENT_PATH, {})).status, 400, `management request ${sent + 1}`);
-  }
-  const limitedManagement = await post(MANAGEMENT_PATH, {});
-  assert.equal(limitedManagement.status, 429);
-  assert.equal((await limitedManagement.json()).error.code, 'RATE_LIMITED');
-
+  await expectRateLimited(
+    'management',
+    ROOM_BOOKING_REQUESTS_PER_MINUTE.management,
+    () => sendJsonPost(base, MANAGEMENT_PATH, {}),
+  );
   // Token verification runs after the limiter and before any database read.
-  for (let sent = 0; sent < ROOM_BOOKING_REQUESTS_PER_MINUTE.lookup; sent += 1) {
-    assert.equal((await post(LOOKUP_PATH)).status, 401, `lookup request ${sent + 1}`);
-  }
-  const limitedLookup = await post(LOOKUP_PATH);
-  assert.equal(limitedLookup.status, 429);
-  assert.equal((await limitedLookup.json()).error.code, 'RATE_LIMITED');
-
-  for (let sent = 0; sent < ROOM_BOOKING_REQUESTS_PER_MINUTE.cancel; sent += 1) {
-    assert.equal((await post(CANCEL_PATH, {})).status, 401, `cancel request ${sent + 1}`);
-  }
-  const limitedCancel = await post(CANCEL_PATH, {});
-  assert.equal(limitedCancel.status, 429);
-  assert.equal((await limitedCancel.json()).error.code, 'RATE_LIMITED');
+  await expectRateLimited(
+    'lookup',
+    ROOM_BOOKING_REQUESTS_PER_MINUTE.lookup,
+    () => sendJsonPost(base, LOOKUP_PATH),
+    401,
+  );
+  await expectRateLimited(
+    'cancel',
+    ROOM_BOOKING_REQUESTS_PER_MINUTE.cancel,
+    () => sendJsonPost(base, CANCEL_PATH, {}),
+    401,
+  );
 });
 
 test('customer booking management endpoints reject bodies above the documented limit', async (context) => {
   const base = await serve(createApp(), context);
-  for (const path of [MANAGEMENT_PATH, LOOKUP_PATH, CANCEL_PATH]) {
-    const response = await fetch(base + path, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ note: 'a'.repeat(9 * 1024) }),
-    });
-    assert.equal(response.status, 413, path);
-    assert.equal((await response.json()).error.code, 'REQUEST_TOO_LARGE', path);
-  }
+  await expectPayloadTooLarge(base, [MANAGEMENT_PATH, LOOKUP_PATH, CANCEL_PATH]);
 });
 
 test('customer booking management endpoints reject missing, expired, and tampered tokens', async (context) => {
@@ -269,11 +257,12 @@ test('OpenAPI documents the customer management, lookup, and cancellation endpoi
   for (const field of ['accessToken', 'expiresAt']) {
     assert.ok(access.properties[field], field);
   }
-  for (const status of ['400', '403', '413', '429', '503']) {
+  for (const status of ['400', '403', '409', '413', '429', '503']) {
     assert.ok(management.responses[status], status);
   }
   assert.match(management.responses['400'].description, /VERIFICATION_INVALID/);
   assert.match(management.responses['400'].description, /VERIFICATION_EXPIRED/);
+  assert.match(management.responses['409'].description, /BOOKING_CONFLICT/);
   assert.match(management.responses['429'].description, /RATE_LIMITED/);
 
   const lookup = document.paths[LOOKUP_PATH]?.post;
@@ -300,6 +289,7 @@ test('OpenAPI documents the customer management, lookup, and cancellation endpoi
     assert.ok(cancel.responses[status], status);
   }
   assert.match(cancel.responses['409'].description, /BOOKING_NOT_CANCELLABLE/);
+  assert.match(cancel.responses['409'].description, /BOOKING_CONFLICT/);
   assert.match(cancel.responses['409'].description, /check-out/);
   assert.match(cancel.responses['409'].description, /cancellation deadline/);
   assert.match(cancel.responses['429'].description, /RATE_LIMITED/);

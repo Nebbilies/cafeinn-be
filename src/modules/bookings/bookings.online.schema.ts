@@ -1,14 +1,9 @@
 import { z } from 'zod';
-import { MAX_BOOKING_EMAIL_LENGTH } from './bookings.constants.ts';
-import { staffAssistedBooking } from './bookings.schema.ts';
+import { bookingEmail, staffAssistedBooking } from './bookings.schema.ts';
 import { ROOM_BOOKING_OTP_DIGITS } from './bookings.online.constants.ts';
 
 /** Online booking always has an email: it is the address the customer verifies. */
-export const verifiedBookingEmail = z
-  .string()
-  .trim()
-  .toLowerCase()
-  .pipe(z.email().max(MAX_BOOKING_EMAIL_LENGTH));
+export { bookingEmail as verifiedBookingEmail } from './bookings.schema.ts';
 
 export const challengeReference = z
   .string()
@@ -21,7 +16,7 @@ export const verificationCode = z
 
 /** Issues a challenge for one address; the customer sees the booking policy in the response. */
 export const roomBookingChallengeRequest = z.strictObject({
-  email: verifiedBookingEmail,
+  email: bookingEmail,
 });
 
 export type RoomBookingChallengeInput = z.output<typeof roomBookingChallengeRequest>;
@@ -32,7 +27,7 @@ export type RoomBookingChallengeInput = z.output<typeof roomBookingChallengeRequ
  * staff seam so both channels accept exactly the same windows.
  */
 export const onlineRoomBooking = staffAssistedBooking.safeExtend({
-  email: verifiedBookingEmail,
+  email: bookingEmail,
   challenge: challengeReference,
   code: verificationCode,
 });

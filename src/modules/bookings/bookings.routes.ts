@@ -27,7 +27,7 @@ const bookingErrors = createErrorHandler({
   BOOKING_SLOT_TAKEN:
     'The study room already has a booking or rental in that interval.',
   CUSTOMER_BOOKING_CONFLICT:
-    'The guest already has an overlapping booking in another study room.',
+    'The guest already has an overlapping study-room booking in that interval.',
   BOOKING_CONFLICT:
     'Another booking for this guest is being processed. Reload and retry.',
   BOOKING_POLICY_INVALID: 'The configured booking policy is invalid.',

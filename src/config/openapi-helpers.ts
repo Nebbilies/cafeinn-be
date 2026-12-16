@@ -29,3 +29,21 @@ export function errorResponses(
     ]),
   );
 }
+
+/**
+ * Builds the documented query parameters of one operation, in declaration order, from the request
+ * schemas and their descriptions. Names listed in `requiredNames` are marked required.
+ */
+export function queryParameters(
+  fields: Record<string, z.ZodType>,
+  descriptions: Record<string, string>,
+  requiredNames: readonly string[] = [],
+) {
+  return Object.entries(fields).map(([name, schema]) => ({
+    in: 'query',
+    name,
+    required: requiredNames.includes(name),
+    description: descriptions[name],
+    schema: z.toJSONSchema(schema, { target: 'openapi-3.0', io: 'input' }),
+  }));
+}

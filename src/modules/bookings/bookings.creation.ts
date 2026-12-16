@@ -23,7 +23,11 @@ import {
   type RoomBookingChannel,
 } from './bookings.constants.ts';
 import { withBookingIdentityLocks } from './bookings.identity-locks.ts';
-import { holdCutoff, readBookingPolicy } from './bookings.policy.ts';
+import {
+  holdCutoff,
+  readBookingPolicy,
+  type BookingPolicy,
+} from './bookings.policy.ts';
 import {
   createHeldRoomBookingRecord,
   lockEffectiveCustomerBookingRows,
@@ -45,11 +49,13 @@ export type RoomBookingCreation = {
   employeeId?: number;
 };
 
-/** A created booking with the room reference and advisory price the response needs. */
+/** A created booking with the room reference, advisory price, and policy the response needs. */
 export type CreatedRoomBooking = {
   booking: RoomBookingRecordRow;
   room: Pick<RoomContext, 'id' | 'code' | 'name'>;
   estimate: RoomEstimate;
+  /** The active policy, read in the creating transaction, so callers never read it again. */
+  policy: BookingPolicy;
 };
 
 /**
@@ -102,7 +108,7 @@ function advisoryEstimate(
  *    the transaction before the insert;
  * 4. the insert and its `BOOKING_CREATED` audit row.
  */
-export async function createHeldRoomBooking(
+export function createHeldRoomBooking(
   tx: Transaction,
   input: RoomBookingCreation,
 ): Promise<CreatedRoomBooking> {
@@ -164,6 +170,7 @@ export async function createHeldRoomBooking(
         booking,
         room: { id: room.id, code: room.code, name: room.name },
         estimate,
+        policy,
       };
     },
   );

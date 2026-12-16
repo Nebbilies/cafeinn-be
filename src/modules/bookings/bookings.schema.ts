@@ -34,8 +34,8 @@ const bookingPhone = z
   .max(MAX_BOOKING_PHONE_INPUT_LENGTH)
   .refine((value) => normalizePhone(value) !== null, 'Use a valid phone number.');
 
-/** Optional assistant booking contact; stored lower-cased and without surrounding spaces. */
-const bookingEmail = z
+/** A contact email stored lower-cased and without surrounding spaces; online booking reuses it. */
+export const bookingEmail = z
   .string()
   .trim()
   .toLowerCase()

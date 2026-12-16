@@ -7,10 +7,12 @@ import {
 } from '../src/modules/bookings/bookings.constants.ts';
 import { roomBookingCalendarView } from '../src/modules/bookings/bookings.presenter.ts';
 import {
+  expectInvalidIds,
   expectInvalidQueries,
   expectStaffSessionRequired,
   openApiParameters,
   openApiStaffOnlyOperations,
+  sortedKeys,
 } from './support/http-contract.ts';
 import { serve } from './support/http-fixture.ts';
 
@@ -45,10 +47,6 @@ const LIST_PARAMETER_NAMES = [
   'toDate',
 ];
 
-function sortedKeys(value: object) {
-  return Object.keys(value).sort((left, right) => left.localeCompare(right));
-}
-
 test('anonymous staff calendar reads require a staff session and are never cached', async (context) => {
   const base = await serve(createApp(), context);
   await expectStaffSessionRequired(base, [
@@ -82,14 +80,11 @@ test('staff calendar rejects malformed list queries and booking identifiers befo
     VALID_COOKIE,
   );
 
-  await Promise.all(
-    ['abc', '0', '1.5', '-3'].map(async (id) => {
-      const response = await fetch(`${base}/api/v1/bookings/${id}`, {
-        headers: { cookie: VALID_COOKIE },
-      });
-      assert.equal(response.status, 400, id);
-      assert.equal((await response.json()).error.code, 'INVALID_INPUT', id);
-    }),
+  await expectInvalidIds(
+    base,
+    ['abc', '0', '1.5', '-3'],
+    [{ path: (id) => `/api/v1/bookings/${id}` }],
+    { cookie: VALID_COOKIE },
   );
 });
 
@@ -185,6 +180,7 @@ test('OpenAPI documents the staff calendar list with filters, contacts, and pagi
     400: /INVALID_INPUT/,
     401: /SESSION_REQUIRED/,
     403: /FORBIDDEN/,
+    500: /BOOKING_POLICY_INVALID/,
   };
   for (const [status, pattern] of Object.entries(listErrors)) {
     assert.match(operation.responses[status].description, pattern, status);
@@ -211,6 +207,7 @@ test('OpenAPI documents the staff calendar detail and its missing-booking code',
   assert.match(operation.responses['404'].description, /BOOKING_NOT_FOUND/);
   assert.match(operation.responses['401'].description, /SESSION_REQUIRED/);
   assert.match(operation.responses['403'].description, /FORBIDDEN/);
+  assert.match(operation.responses['500'].description, /BOOKING_POLICY_INVALID/);
 
   const uiResponse = await fetch(`${base}/api-docs/`);
   assert.equal(uiResponse.status, 200);

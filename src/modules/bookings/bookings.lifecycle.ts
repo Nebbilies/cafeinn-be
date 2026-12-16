@@ -6,6 +6,7 @@ import {
   effectiveHoldExpiry,
   isEffectiveHold,
   readBookingPolicy,
+  type BookingPolicy,
 } from './bookings.policy.ts';
 import {
   cancelRoomBookingRecord,
@@ -73,6 +74,36 @@ export async function cancelHeldBooking(
 }
 
 /**
+ * Releases one locked, due booking row and writes its `BOOKING_HOLD_RELEASED` audit after the
+ * update, in the caller transaction, so each release commits in the locked row order.
+ */
+async function releaseDueHeldBookingRow(
+  tx: Transaction,
+  booking: MaintenanceBookingRow,
+  policy: BookingPolicy,
+  actorId: number | undefined,
+): Promise<MaintenanceBookingRow> {
+  const updated = await noShowRoomBookingRecord(tx, booking.id);
+  await audit(tx, {
+    employeeId: actorId,
+    action: 'BOOKING_HOLD_RELEASED',
+    entityType: ROOM_BOOKING_ENTITY_TYPE,
+    entityKey: { id: booking.id },
+    details: {
+      before: { status: 'HELD' },
+      after: { status: 'NO_SHOW' },
+      expectedCheckinAt: booking.expectedCheckinAt.toISOString(),
+      holdGraceMinutes: policy.holdGraceMinutes,
+      holdDeadline: effectiveHoldExpiry(
+        booking.expectedCheckinAt,
+        policy.holdGraceMinutes,
+      ).toISOString(),
+    },
+  });
+  return updated;
+}
+
+/**
  * Releases every `HELD` booking in `bookingIds` whose start plus the configured hold grace has
  * elapsed, writing one `BOOKING_HOLD_RELEASED` audit per release in the caller transaction. All
  * requested rows are locked in one ordered statement before any guard is evaluated, so a batch
@@ -92,9 +123,8 @@ export async function releaseDueHeldBookings(
   const policy = await readBookingPolicy(tx);
   const bookings = await findRoomBookingsForMaintenance(tx, ids);
   const transitions: BookingTransition[] = [];
-  // Each mutation and its audit must commit in the locked order, one row at a time.
   for (const booking of bookings) {
-    // NOSONAR: one ordered audit write per released booking inside this transaction.
+    // Each mutation and its audit must commit in the locked order, one row at a time.
     if (
       booking.status !== 'HELD' ||
       isEffectiveHold(booking, now, policy.holdGraceMinutes)
@@ -102,23 +132,7 @@ export async function releaseDueHeldBookings(
       transitions.push({ booking, applied: false });
       continue;
     }
-    const updated = await noShowRoomBookingRecord(tx, booking.id);
-    await audit(tx, {
-      employeeId: input.actorId,
-      action: 'BOOKING_HOLD_RELEASED',
-      entityType: ROOM_BOOKING_ENTITY_TYPE,
-      entityKey: { id: booking.id },
-      details: {
-        before: { status: 'HELD' },
-        after: { status: 'NO_SHOW' },
-        expectedCheckinAt: booking.expectedCheckinAt.toISOString(),
-        holdGraceMinutes: policy.holdGraceMinutes,
-        holdDeadline: effectiveHoldExpiry(
-          booking.expectedCheckinAt,
-          policy.holdGraceMinutes,
-        ).toISOString(),
-      },
-    });
+    const updated = await releaseDueHeldBookingRow(tx, booking, policy, input.actorId); // NOSONAR: one ordered release and audit per row inside this transaction.
     transitions.push({ booking: updated, applied: true });
   }
   return transitions;

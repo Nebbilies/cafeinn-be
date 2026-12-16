@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createApp } from '../src/app.ts';
-import { MILLISECONDS_PER_DAY, VIETNAM_OFFSET } from '../src/common/constants/time.constants.ts';
+import { MILLISECONDS_PER_DAY } from '../src/common/constants/time.constants.ts';
 import { vietnamDate } from '../src/common/utils/time-interval.ts';
 import { disconnectDatabase, getPrisma } from '../src/database/prisma.ts';
-import { transaction, type Transaction } from '../src/database/transaction.ts';
+import { transaction } from '../src/database/transaction.ts';
 import { consumeBookingCode } from '../src/modules/event-reservations/event-booking-verification.service.ts';
 import {
   BOOKING_CANCELLATION_DEADLINE_SETTING_KEY,
@@ -12,7 +12,13 @@ import {
   bookingCodeFor,
 } from '../src/modules/bookings/bookings.constants.ts';
 import { bookingIdentityLockName } from '../src/modules/bookings/bookings.identity-locks.ts';
-import { waitForLockPoint, withArmedTransactions } from './support/db-integration.ts';
+import {
+  type BookingMail,
+  createPublicBookingClient,
+  raceAtIdentityLock,
+  seedRoom,
+  vietnamInstant,
+} from './support/bookings-fixture.ts';
 import { serve } from './support/http-fixture.ts';
 import { roomsTestDatabaseUrl } from './support/rooms-test-database.ts';
 
@@ -24,11 +30,6 @@ process.env.ROOM_BOOKING_SECRET = TEST_SECRET;
 // The event flow shares this exact key on purpose: the isolation under test comes from the
 // room-scoped HMAC domain and the tagged stored hash, not from two different secrets.
 process.env.EVENT_BOOKING_SECRET = TEST_SECRET;
-
-/** Half-hour grid boundary of an Asia/Ho_Chi_Minh calendar date, as an instant. */
-function vietnamInstant(date: string, time: string) {
-  return new Date(`${date}T${time}:00${VIETNAM_OFFSET}`);
-}
 
 test('online study-room booking with email verification on isolated MySQL', async (context) => {
   const db = getPrisma();
@@ -44,24 +45,13 @@ test('online study-room booking with email verification on isolated MySQL', asyn
     data: { key: BOOKING_CANCELLATION_DEADLINE_SETTING_KEY, value: '120' },
   });
 
-  const createRoom = (code: string) =>
-    db.studyRoom.create({
-      data: {
-        code,
-        name: `Room ${code}`,
-        capacity: 4,
-        hourlyRate: 60_000,
-        minimumDurationMinutes: 30,
-        status: 'ACTIVE',
-      },
-    });
-  const roomOnline = await createRoom('R301');
-  const roomConflict = await createRoom('R302');
-  const roomRollback = await createRoom('R303');
-  const roomRaceA = await createRoom('R304');
-  const roomRaceB = await createRoom('R305');
+  const roomOnline = await seedRoom(db, 'R301');
+  const roomConflict = await seedRoom(db, 'R302');
+  const roomRollback = await seedRoom(db, 'R303');
+  const roomRaceA = await seedRoom(db, 'R304');
+  const roomRaceB = await seedRoom(db, 'R305');
 
-  const mails: { to: string; subject: string; text: string }[] = [];
+  const mails: BookingMail[] = [];
   let failConfirmation = false;
   const base = await serve(
     createApp({
@@ -76,54 +66,9 @@ test('online study-room booking with email verification on isolated MySQL', asyn
     context,
   );
 
-  const challengePath = '/api/v1/public/room-bookings/verification';
   const createPath = '/api/v1/public/room-bookings';
-  let proxyAddress = 1;
-  const senderAddresses = new Map<string, string>();
-
-  async function post(path: string, body: unknown, address?: string) {
-    const response = await fetch(base + path, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        ...(address ? { 'x-forwarded-for': address } : {}),
-      },
-      body: JSON.stringify(body),
-    });
-    const text = await response.text();
-    return { status: response.status, body: text ? JSON.parse(text) : null };
-  }
-
-  function addressFor(email: string) {
-    let address = senderAddresses.get(email);
-    if (address === undefined) {
-      address = `198.51.100.${proxyAddress++}`;
-      senderAddresses.set(email, address);
-    }
-    return address;
-  }
-
-  async function challenge(email: string) {
-    const response = await post(challengePath, { email }, addressFor(email));
-    return response;
-  }
-
-  function codeFromLastChallengeMail(email: string) {
-    const mail = mails.findLast(
-      (candidate) => candidate.to === email && candidate.subject.includes('Mã xác thực'),
-    );
-    assert.ok(mail, `verification mail for ${email}`);
-    const code = /\b\d{6}\b/.exec(mail.text)?.[0];
-    assert.ok(code, `six-digit code in ${mail.text}`);
-    return code;
-  }
-
-  /** Requests one challenge and returns the signed reference plus the emailed code. */
-  async function proof(email: string) {
-    const response = await challenge(email);
-    assert.equal(response.status, 202, JSON.stringify(response.body));
-    return { challenge: response.body.challenge as string, code: codeFromLastChallengeMail(email) };
-  }
+  const { addressFor, challenge, codeFromLastChallengeMail, post, proof } =
+    createPublicBookingClient(base, mails);
 
   function onlineBooking(
     roomId: number,
@@ -173,7 +118,7 @@ test('online study-room booking with email verification on isolated MySQL', asyn
       email: policyEmail,
       proof: { challenge: issued.body.challenge, code: wrongCode },
     }),
-    addressFor(policyEmail),
+    { address: addressFor(policyEmail) },
   );
   assert.equal(wrong.status, 400, JSON.stringify(wrong.body));
   assert.equal(wrong.body.error.code, 'VERIFICATION_INVALID');
@@ -191,7 +136,7 @@ test('online study-room booking with email verification on isolated MySQL', asyn
       email: 'guest-forged@example.test',
       proof: { challenge: '1.' + 'a'.repeat(64), code: '123456' },
     }),
-    addressFor('guest-forged@example.test'),
+    { address: addressFor('guest-forged@example.test') },
   );
   assert.equal(forged.status, 400);
   assert.equal(forged.body.error.code, 'VERIFICATION_INVALID');
@@ -205,7 +150,7 @@ test('online study-room booking with email verification on isolated MySQL', asyn
       email: 'guest-stolen@example.test',
       proof: stolenProof,
     }),
-    addressFor('guest-stolen@example.test'),
+    { address: addressFor('guest-stolen@example.test') },
   );
   assert.equal(stolen.status, 400);
   assert.equal(stolen.body.error.code, 'VERIFICATION_INVALID');
@@ -223,7 +168,7 @@ test('online study-room booking with email verification on isolated MySQL', asyn
       email: expiredEmail,
       proof: expiredProof,
     }),
-    addressFor(expiredEmail),
+    { address: addressFor(expiredEmail) },
   );
   assert.equal(expired.status, 400);
   assert.equal(expired.body.error.code, 'VERIFICATION_EXPIRED');
@@ -242,7 +187,7 @@ test('online study-room booking with email verification on isolated MySQL', asyn
       email: exhaustedEmail,
       proof: exhaustedProof,
     }),
-    addressFor(exhaustedEmail),
+    { address: addressFor(exhaustedEmail) },
   );
   assert.equal(exhausted.status, 400);
   assert.equal(exhausted.body.error.code, 'VERIFICATION_INVALID');
@@ -259,7 +204,7 @@ test('online study-room booking with email verification on isolated MySQL', asyn
       email: onlineEmail,
       proof: onlineProof,
     }),
-    addressFor(onlineEmail),
+    { address: addressFor(onlineEmail) },
   );
   assert.equal(created.status, 201, JSON.stringify(created.body));
   assert.equal(created.body.deliveryStatus, 'SENT');
@@ -268,10 +213,18 @@ test('online study-room booking with email verification on isolated MySQL', asyn
   assert.equal(booking.channel, 'ONLINE');
   assert.equal(booking.bookingCode, bookingCodeFor(booking.id));
   assert.equal(booking.roomId, roomOnline.id);
-  assert.equal(booking.email, onlineEmail);
-  assert.equal(booking.phone, '84901234567');
   assert.equal(booking.expectedCheckinAt, vietnamInstant(tomorrow, onlineInterval.startTime).toISOString());
   assert.equal(booking.expectedCheckoutAt, vietnamInstant(tomorrow, onlineInterval.endTime).toISOString());
+  assert.equal(
+    booking.cancellationDeadlineAt,
+    new Date(
+      vietnamInstant(tomorrow, onlineInterval.startTime).getTime() - 120 * 60_000,
+    ).toISOString(),
+  );
+  // The public receipt never repeats the representative contact and carries no staff actions.
+  for (const hidden of ['contactName', 'phone', 'email', 'allowedActions']) {
+    assert.equal(hidden in booking, false, hidden);
+  }
   assert.deepEqual(booking.estimate, {
     amount: 60_000,
     billableMinutes: 60,
@@ -306,7 +259,7 @@ test('online study-room booking with email verification on isolated MySQL', asyn
       email: onlineEmail,
       proof: onlineProof,
     }),
-    addressFor(onlineEmail),
+    { address: addressFor(onlineEmail) },
   );
   assert.equal(replayed.status, 400);
   assert.equal(replayed.body.error.code, 'VERIFICATION_EXPIRED');
@@ -334,7 +287,7 @@ test('online study-room booking with email verification on isolated MySQL', asyn
       email: rollbackEmail,
       proof: rollbackProof,
     }),
-    addressFor(rollbackEmail),
+    { address: addressFor(rollbackEmail) },
   );
   assert.equal(blocked.status, 409, JSON.stringify(blocked.body));
   assert.equal(blocked.body.error.code, 'BOOKING_SLOT_TAKEN');
@@ -356,7 +309,7 @@ test('online study-room booking with email verification on isolated MySQL', asyn
       email: rollbackEmail,
       proof: rollbackProof,
     }),
-    addressFor(rollbackEmail),
+    { address: addressFor(rollbackEmail) },
   );
   assert.equal(retried.status, 201, JSON.stringify(retried.body));
   assert.equal(retried.body.booking.status, 'HELD');
@@ -371,7 +324,7 @@ test('online study-room booking with email verification on isolated MySQL', asyn
       email: conflictEmail,
       proof: conflictProof,
     }),
-    addressFor(conflictEmail),
+    { address: addressFor(conflictEmail) },
   );
   assert.equal(conflicting.status, 409, JSON.stringify(conflicting.body));
   assert.equal(conflicting.body.error.code, 'CUSTOMER_BOOKING_CONFLICT');
@@ -408,7 +361,7 @@ test('online study-room booking with email verification on isolated MySQL', asyn
       email: 'guest-event-shape@example.test',
       proof: { challenge: `${seeded.id}.${'d'.repeat(64)}`, code: '123456' },
     }),
-    addressFor('guest-event-shape@example.test'),
+    { address: addressFor('guest-event-shape@example.test') },
   );
   assert.equal(eventShaped.status, 400);
   assert.equal(eventShaped.body.error.code, 'VERIFICATION_INVALID');
@@ -421,7 +374,7 @@ test('online study-room booking with email verification on isolated MySQL', asyn
       email: sharedEmail,
       proof: sharedProof,
     }),
-    addressFor(sharedEmail),
+    { address: addressFor(sharedEmail) },
   );
   assert.equal(sharedCreated.status, 201, JSON.stringify(sharedCreated.body));
 
@@ -438,7 +391,7 @@ test('online study-room booking with email verification on isolated MySQL', asyn
         email: failureEmail,
         proof: failureProof,
       }),
-      addressFor(failureEmail),
+      { address: addressFor(failureEmail) },
     );
   } finally {
     failConfirmation = false;
@@ -458,83 +411,39 @@ test('online study-room booking with email verification on isolated MySQL', asyn
   const raceProofA = await proof(raceEmailA);
   const raceProofB = await proof(raceEmailB);
   const raceInterval = { startTime: '20:00', endTime: '21:00' };
-  const identityLockName = bookingIdentityLockName('phone:84933333333');
-  let signalFirstLocked!: () => void;
-  const firstLocked = new Promise<void>((resolve) => {
-    signalFirstLocked = resolve;
-  });
-  let signalSecondAttempt!: () => void;
-  const secondAttempt = new Promise<void>((resolve) => {
-    signalSecondAttempt = resolve;
-  });
-  let releaseLock!: () => void;
-  const lockGate = new Promise<void>((resolve) => {
-    releaseLock = resolve;
-  });
-  let matchedIdentityLocks = 0;
-
-  function armIdentityLock(tx: Transaction) {
-    return new Proxy(tx, {
-      get(target, property, receiver) {
-        if (property !== '$queryRaw') return Reflect.get(target, property, receiver);
-        return async (strings: TemplateStringsArray, ...values: unknown[]) => {
-          const rendered = strings.join('?');
-          if (!/\bGET_LOCK\b/.test(rendered) || values[0] !== identityLockName) {
-            return target.$queryRaw(strings, ...values);
-          }
-          matchedIdentityLocks += 1;
-          if (matchedIdentityLocks > 1) {
-            const query = target.$queryRaw(strings, ...values);
-            signalSecondAttempt();
-            return query;
-          }
-          const rows = await target.$queryRaw(strings, ...values);
-          signalFirstLocked();
-          await lockGate;
-          return rows;
-        };
-      },
-    });
-  }
-
-  let firstRace: ReturnType<typeof post> | undefined;
-  let secondRace: ReturnType<typeof post> | undefined;
-  try {
-    await withArmedTransactions(armIdentityLock, async () => {
-      firstRace = post(
+  const race = await raceAtIdentityLock({
+    lockName: bookingIdentityLockName('phone:84933333333'),
+    first: () =>
+      post(
         createPath,
         onlineBooking(roomRaceA.id, raceInterval, {
           phone: racePhone,
           email: raceEmailA,
           proof: raceProofA,
         }),
-        addressFor(raceEmailA),
-      );
-      await waitForLockPoint(firstLocked, firstRace, 'first cross-room online booking');
-      secondRace = post(
+        { address: addressFor(raceEmailA) },
+      ),
+    second: () =>
+      post(
         createPath,
         onlineBooking(roomRaceB.id, raceInterval, {
           phone: '+84 93 333 3333',
           email: raceEmailB,
           proof: raceProofB,
         }),
-        addressFor(raceEmailB),
-      );
-      await waitForLockPoint(secondAttempt, secondRace, 'second cross-room online booking');
-    });
-    if (!firstRace || !secondRace) throw new Error('cross-room online workers were not started');
-  } finally {
-    releaseLock();
-  }
-  const [raceOne, raceTwo] = await Promise.all([firstRace, secondRace]);
+        { address: addressFor(raceEmailB) },
+      ),
+    firstLabel: 'first cross-room online booking',
+    secondLabel: 'second cross-room online booking',
+  });
   assert.deepEqual(
-    [raceOne.status, raceTwo.status].sort((left, right) => left - right),
+    [race.first.status, race.second.status].sort((left, right) => left - right),
     [201, 409],
-    JSON.stringify([raceOne.body, raceTwo.body]),
+    JSON.stringify([race.first.body, race.second.body]),
   );
-  const raceConflict = raceOne.status === 409 ? raceOne.body : raceTwo.body;
+  const raceConflict = race.first.status === 409 ? race.first.body : race.second.body;
   assert.equal(raceConflict.error.code, 'CUSTOMER_BOOKING_CONFLICT');
-  assert.equal(matchedIdentityLocks, 2);
+  assert.equal(race.matched, 2);
   assert.equal(
     await db.roomBooking.count({ where: { phone: '84933333333' } }),
     1,

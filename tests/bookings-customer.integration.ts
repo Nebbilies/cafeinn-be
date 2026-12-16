@@ -1,11 +1,9 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
 import test from 'node:test';
 import { createApp } from '../src/app.ts';
 import {
   MILLISECONDS_PER_DAY,
   MILLISECONDS_PER_MINUTE,
-  VIETNAM_OFFSET,
 } from '../src/common/constants/time.constants.ts';
 import { vietnamDate } from '../src/common/utils/time-interval.ts';
 import { disconnectDatabase, getPrisma } from '../src/database/prisma.ts';
@@ -14,8 +12,13 @@ import {
   BOOKING_HOLD_GRACE_SETTING_KEY,
   bookingCodeFor,
 } from '../src/modules/bookings/bookings.constants.ts';
-import { ROOM_BOOKING_ACCESS_LABEL } from '../src/modules/bookings/bookings.online.verification.ts';
 import type { RoomBookingStatusValue } from '../src/modules/bookings/bookings.constants.ts';
+import {
+  createPublicBookingClient,
+  seedRoom,
+  signedBookingToken,
+  vietnamInstant,
+} from './support/bookings-fixture.ts';
 import { serve } from './support/http-fixture.ts';
 import { roomsTestDatabaseUrl } from './support/rooms-test-database.ts';
 
@@ -28,22 +31,7 @@ process.env.ROOM_BOOKING_SECRET = TEST_SECRET;
 const MANAGEMENT_PATH = '/api/v1/public/room-bookings/management';
 const LOOKUP_PATH = '/api/v1/public/room-bookings/lookup';
 const CANCEL_PATH = '/api/v1/public/room-bookings/cancel';
-const VERIFICATION_PATH = '/api/v1/public/room-bookings/verification';
 const CREATE_PATH = '/api/v1/public/room-bookings';
-
-/** Half-hour grid boundary of an Asia/Ho_Chi_Minh calendar date, as an instant. */
-function vietnamInstant(date: string, time: string) {
-  return new Date(`${date}T${time}:00${VIETNAM_OFFSET}`);
-}
-
-/** Builds a management token in the documented wire format so expiry can be exercised. */
-function signedToken(email: string, expiresAt: number, secret = TEST_SECRET) {
-  const payload = Buffer.from(JSON.stringify({ email, expiresAt }), 'utf8').toString('base64url');
-  const signature = createHmac('sha256', secret)
-    .update(JSON.stringify([ROOM_BOOKING_ACCESS_LABEL, payload]))
-    .digest('hex');
-  return `${payload}.${signature}`;
-}
 
 test('customer lookup and self-cancellation on isolated MySQL', async (context) => {
   const db = getPrisma();
@@ -60,20 +48,9 @@ test('customer lookup and self-cancellation on isolated MySQL', async (context) 
     data: { key: BOOKING_CANCELLATION_DEADLINE_SETTING_KEY, value: '120' },
   });
 
-  const createRoom = (code: string) =>
-    db.studyRoom.create({
-      data: {
-        code,
-        name: `Room ${code}`,
-        capacity: 4,
-        hourlyRate: 60_000,
-        minimumDurationMinutes: 30,
-        status: 'ACTIVE',
-      },
-    });
-  const roomMain = await createRoom('R601');
-  const roomOther = await createRoom('R602');
-
+  const roomMain = await seedRoom(db, 'R601');
+  const roomOther = await seedRoom(db, 'R602');
+  
   const mails: { to: string; subject: string; text: string }[] = [];
   const base = await serve(
     createApp({
@@ -85,57 +62,13 @@ test('customer lookup and self-cancellation on isolated MySQL', async (context) 
     context,
   );
 
-  const senderAddresses = new Map<string, string>();
-  let proxyAddress = 1;
-
-  function addressFor(email: string) {
-    let address = senderAddresses.get(email);
-    if (address === undefined) {
-      address = `203.0.113.${proxyAddress++}`;
-      senderAddresses.set(email, address);
-    }
-    return address;
-  }
-
-  async function post(
-    path: string,
-    body: unknown,
-    options: { email?: string; token?: string } = {},
-  ) {
-    const headers: Record<string, string> = {
-      'x-forwarded-for': options.email ? addressFor(options.email) : '203.0.113.250',
-    };
-    if (body !== undefined) headers['content-type'] = 'application/json';
-    if (options.token !== undefined) headers.authorization = `Bearer ${options.token}`;
-    const response = await fetch(base + path, {
-      method: 'POST',
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    const text = await response.text();
-    return { status: response.status, body: text ? JSON.parse(text) : null };
-  }
-
-  function codeFromLastChallengeMail(email: string) {
-    const mail = mails.findLast(
-      (candidate) => candidate.to === email && candidate.subject.includes('Mã xác thực'),
-    );
-    assert.ok(mail, `verification mail for ${email}`);
-    const code = /\b\d{6}\b/.exec(mail.text)?.[0];
-    assert.ok(code, `six-digit code in ${mail.text}`);
-    return code;
-  }
-
-  /** Requests one challenge and returns the signed reference plus the emailed code. */
-  async function proof(email: string) {
-    const response = await post(VERIFICATION_PATH, { email }, { email });
-    assert.equal(response.status, 202, JSON.stringify(response.body));
-    return { email, challenge: response.body.challenge as string, code: codeFromLastChallengeMail(email) };
-  }
+  const { addressFor, post, proof } = createPublicBookingClient(base, mails);
 
   /** Exchanges one verified email code for a management token bound to that address. */
   async function managementToken(email: string) {
-    const confirmed = await post(MANAGEMENT_PATH, await proof(email), { email });
+    const confirmed = await post(MANAGEMENT_PATH, await proof(email), {
+      address: addressFor(email),
+    });
     assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body));
     return confirmed.body.accessToken as string;
   }
@@ -169,24 +102,24 @@ test('customer lookup and self-cancellation on isolated MySQL', async (context) 
   // --- 1. A verified code becomes a short-lived management token and is single-use ---
   const emailA = 'guest-a@example.test';
   const proofA = await proof(emailA);
-  const confirmedA = await post(MANAGEMENT_PATH, proofA, { email: emailA });
+  const confirmedA = await post(MANAGEMENT_PATH, proofA, { address: addressFor(emailA) });
   assert.equal(confirmedA.status, 200, JSON.stringify(confirmedA.body));
   assert.match(confirmedA.body.accessToken, /^[A-Za-z0-9_-]+\.[a-f0-9]{64}$/);
   assert.ok(Date.parse(confirmedA.body.expiresAt) > Date.now());
   const tokenA = confirmedA.body.accessToken as string;
 
-  const replayA = await post(MANAGEMENT_PATH, proofA, { email: emailA });
+  const replayA = await post(MANAGEMENT_PATH, proofA, { address: addressFor(emailA) });
   assert.equal(replayA.status, 400, JSON.stringify(replayA.body));
   assert.equal(replayA.body.error.code, 'VERIFICATION_EXPIRED');
 
   const stolenProof = await proof('guest-binding@example.test');
-  const stolen = await post(MANAGEMENT_PATH, { ...stolenProof, email: emailA }, { email: emailA });
+  const stolen = await post(MANAGEMENT_PATH, { ...stolenProof, email: emailA }, { address: addressFor(emailA) });
   assert.equal(stolen.status, 400);
   assert.equal(stolen.body.error.code, 'VERIFICATION_INVALID');
 
   const expired = await post(LOOKUP_PATH, undefined, {
-    email: emailA,
-    token: signedToken(emailA, Date.now() - 1_000),
+    address: addressFor(emailA),
+    token: signedBookingToken(emailA, Date.now() - 1_000, TEST_SECRET),
   });
   assert.equal(expired.status, 401);
   assert.equal(expired.body.error.code, 'BOOKING_ACCESS_REQUIRED');
@@ -206,7 +139,7 @@ test('customer lookup and self-cancellation on isolated MySQL', async (context) 
     endsAt: vietnamInstant(tomorrow, '11:00'),
   });
 
-  const lookupA = await post(LOOKUP_PATH, undefined, { email: emailA, token: tokenA });
+  const lookupA = await post(LOOKUP_PATH, undefined, { address: addressFor(emailA), token: tokenA });
   assert.equal(lookupA.status, 200, JSON.stringify(lookupA.body));
   assert.equal(lookupA.body.email, emailA);
   assert.equal(lookupA.body.bookings.length, 1);
@@ -246,7 +179,7 @@ test('customer lookup and self-cancellation on isolated MySQL', async (context) 
   const cancelled = await post(
     CANCEL_PATH,
     { bookingCode: bookingCodeFor(bookingC.id) },
-    { email: emailC, token: tokenC },
+    { address: addressFor(emailC), token: tokenC },
   );
   assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
   assert.equal(cancelled.body.bookingCode, bookingCodeFor(bookingC.id));
@@ -285,16 +218,23 @@ test('customer lookup and self-cancellation on isolated MySQL', async (context) 
       challenge: proofD.challenge,
       code: proofD.code,
     },
-    { email: emailD },
+    { address: addressFor(emailD) },
   );
   assert.equal(rebooked.status, 201, JSON.stringify(rebooked.body));
-  assert.equal(rebooked.body.booking.status, 'HELD');
+  const rebookReceipt = rebooked.body.booking;
+  assert.equal(rebookReceipt.status, 'HELD');
+  assert.equal(rebookReceipt.channel, 'ONLINE');
+  assert.ok(rebookReceipt.estimate, 'the receipt carries the advisory estimate');
+  // The public receipt is the customer view: no representative contact and no staff actions.
+  for (const hidden of ['contactName', 'phone', 'email', 'allowedActions']) {
+    assert.equal(hidden in rebookReceipt, false, hidden);
+  }
 
   // --- 4. Repeated cancellation is idempotent: no second audit row, no refund effect ---
   const cancelledAgain = await post(
     CANCEL_PATH,
     { bookingId: bookingC.id },
-    { email: emailC, token: tokenC },
+    { address: addressFor(emailC), token: tokenC },
   );
   assert.equal(cancelledAgain.status, 200, JSON.stringify(cancelledAgain.body));
   assert.equal(cancelledAgain.body.bookingCode, bookingCodeFor(bookingC.id));
@@ -303,7 +243,7 @@ test('customer lookup and self-cancellation on isolated MySQL', async (context) 
   assert.equal(await db.paymentTransaction.count(), 0);
   assert.equal(await db.refundRequest.count(), 0);
 
-  const lookupC = await post(LOOKUP_PATH, undefined, { email: emailC, token: tokenC });
+  const lookupC = await post(LOOKUP_PATH, undefined, { address: addressFor(emailC), token: tokenC });
   assert.equal(lookupC.status, 200);
   assert.equal(lookupC.body.bookings.length, 1);
   assert.equal(lookupC.body.bookings[0].status, 'CANCELLED');
@@ -343,7 +283,7 @@ test('customer lookup and self-cancellation on isolated MySQL', async (context) 
   const cancelledInTime = await post(
     CANCEL_PATH,
     { bookingId: beforeDeadline.id },
-    { email: emailE, token: tokenE },
+    { address: addressFor(emailE), token: tokenE },
   );
   assert.equal(cancelledInTime.status, 200, JSON.stringify(cancelledInTime.body));
   assert.equal(cancelledInTime.body.status, 'CANCELLED');
@@ -351,7 +291,7 @@ test('customer lookup and self-cancellation on isolated MySQL', async (context) 
   const refusedLate = await post(
     CANCEL_PATH,
     { bookingId: lateBooking.id },
-    { email: emailE, token: tokenE },
+    { address: addressFor(emailE), token: tokenE },
   );
   assert.equal(refusedLate.status, 409, JSON.stringify(refusedLate.body));
   assert.equal(refusedLate.body.error.code, 'BOOKING_NOT_CANCELLABLE');
@@ -365,7 +305,7 @@ test('customer lookup and self-cancellation on isolated MySQL', async (context) 
   const refusedCheckedIn = await post(
     CANCEL_PATH,
     { bookingId: checkedIn.id },
-    { email: emailE, token: tokenE },
+    { address: addressFor(emailE), token: tokenE },
   );
   assert.equal(refusedCheckedIn.status, 409, JSON.stringify(refusedCheckedIn.body));
   assert.equal(refusedCheckedIn.body.error.code, 'BOOKING_NOT_CANCELLABLE');
@@ -379,7 +319,7 @@ test('customer lookup and self-cancellation on isolated MySQL', async (context) 
   const refusedNoShow = await post(
     CANCEL_PATH,
     { bookingId: noShow.id },
-    { email: emailE, token: tokenE },
+    { address: addressFor(emailE), token: tokenE },
   );
   assert.equal(refusedNoShow.status, 409, JSON.stringify(refusedNoShow.body));
   assert.equal(refusedNoShow.body.error.code, 'BOOKING_NOT_CANCELLABLE');
@@ -392,7 +332,7 @@ test('customer lookup and self-cancellation on isolated MySQL', async (context) 
   const foreign = await post(
     CANCEL_PATH,
     { bookingCode: bookingCodeFor(bookingB.id) },
-    { email: emailE, token: tokenE },
+    { address: addressFor(emailE), token: tokenE },
   );
   assert.equal(foreign.status, 404, JSON.stringify(foreign.body));
   assert.equal(foreign.body.error.code, 'BOOKING_NOT_FOUND');
@@ -401,14 +341,14 @@ test('customer lookup and self-cancellation on isolated MySQL', async (context) 
   const missing = await post(
     CANCEL_PATH,
     { bookingCode: bookingCodeFor(999_999) },
-    { email: emailE, token: tokenE },
+    { address: addressFor(emailE), token: tokenE },
   );
   assert.equal(missing.status, 404);
   assert.equal(missing.body.error.code, 'BOOKING_NOT_FOUND');
   assert.deepEqual(foreign.body, missing.body, 'a foreign booking looks exactly like a missing one');
 
   // A token for one address never reads another address's bookings.
-  const lookupE = await post(LOOKUP_PATH, undefined, { email: emailE, token: tokenE });
+  const lookupE = await post(LOOKUP_PATH, undefined, { address: addressFor(emailE), token: tokenE });
   assert.equal(lookupE.status, 200);
   assert.deepEqual(
     new Set(lookupE.body.bookings.map((booking: { bookingCode: string }) => booking.bookingCode)),

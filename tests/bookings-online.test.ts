@@ -12,6 +12,7 @@ import {
   roomBookingChallengeRequest,
 } from '../src/modules/bookings/bookings.online.schema.ts';
 import { sendRoomBookingConfirmation } from '../src/modules/bookings/bookings.online.service.ts';
+import { onlineRoomBookingView } from '../src/modules/bookings/bookings.presenter.ts';
 import {
   generateRoomBookingCode,
   roomBookingChallengeId,
@@ -19,12 +20,21 @@ import {
   roomBookingCodeMatches,
   storedRoomBookingCodeHash,
 } from '../src/modules/bookings/bookings.online.verification.ts';
-import { expectForeignOriginRejected, expectInvalidBodies } from './support/http-contract.ts';
+import {
+  expectForeignOriginRejected,
+  expectInvalidBodies,
+  expectPayloadTooLarge,
+  expectRateLimited,
+  sendJsonPost,
+  sortedKeys,
+} from './support/http-contract.ts';
 import { serve } from './support/http-fixture.ts';
 
 const CHALLENGE_PATH = '/api/v1/public/room-bookings/verification';
 const CREATE_PATH = '/api/v1/public/room-bookings';
 const SECRET = 'r'.repeat(32);
+
+const policy = { holdGraceMinutes: 30, cancellationDeadlineMinutes: 120 };
 
 const validBooking = {
   roomId: 3,
@@ -61,9 +71,8 @@ const created = {
     minimumDurationMinutes: 60,
     estimated: true as const,
   },
+  policy,
 };
-
-const policy = { holdGraceMinutes: 30, cancellationDeadlineMinutes: 120 };
 
 test('foreign-origin public room booking and verification posts are rejected before any handler runs', async (context) => {
   const base = await serve(createApp(), context);
@@ -110,30 +119,18 @@ test('public room booking and verification reject malformed bodies before storag
 
 test('public room booking and verification enforce per-address rate limits', async (context) => {
   const base = await serve(createApp(), context);
-  const post = (path: string, body: unknown) =>
-    fetch(base + path, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-
   // An empty body fails validation after the rate limiter, so the budget is spent without a
   // database or mail dependency.
-  for (let sent = 0; sent < ROOM_BOOKING_REQUESTS_PER_MINUTE.challenge; sent += 1) {
-    const response = await post(CHALLENGE_PATH, {});
-    assert.equal(response.status, 400, `challenge request ${sent + 1}`);
-  }
-  const limitedChallenge = await post(CHALLENGE_PATH, {});
-  assert.equal(limitedChallenge.status, 429);
-  assert.equal((await limitedChallenge.json()).error.code, 'RATE_LIMITED');
-
-  for (let sent = 0; sent < ROOM_BOOKING_REQUESTS_PER_MINUTE.create; sent += 1) {
-    const response = await post(CREATE_PATH, {});
-    assert.equal(response.status, 400, `create request ${sent + 1}`);
-  }
-  const limitedCreate = await post(CREATE_PATH, {});
-  assert.equal(limitedCreate.status, 429);
-  assert.equal((await limitedCreate.json()).error.code, 'RATE_LIMITED');
+  await expectRateLimited(
+    'challenge',
+    ROOM_BOOKING_REQUESTS_PER_MINUTE.challenge,
+    () => sendJsonPost(base, CHALLENGE_PATH, {}),
+  );
+  await expectRateLimited(
+    'create',
+    ROOM_BOOKING_REQUESTS_PER_MINUTE.create,
+    () => sendJsonPost(base, CREATE_PATH, {}),
+  );
 });
 
 test('challenge requests answer 503 when the room booking verification key is missing', async (context) => {
@@ -158,15 +155,7 @@ test('challenge requests answer 503 when the room booking verification key is mi
 
 test('public room booking rejects a body above the documented limit', async (context) => {
   const base = await serve(createApp(), context);
-  for (const path of [CREATE_PATH, CHALLENGE_PATH]) {
-    const response = await fetch(base + path, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ note: 'a'.repeat(9 * 1024) }),
-    });
-    assert.equal(response.status, 413, path);
-    assert.equal((await response.json()).error.code, 'REQUEST_TOO_LARGE', path);
-  }
+  await expectPayloadTooLarge(base, [CREATE_PATH, CHALLENGE_PATH]);
 });
 
 test('room booking challenges are signed, tamper-evident, and bound to their own domain', () => {
@@ -263,6 +252,35 @@ test('a successful confirmation send reports SENT and shows the booking conditio
   assert.equal(ROOM_BOOKING_ESTIMATE_NOTE.length > 0, true);
 });
 
+test('the online booking receipt omits the representative contact and staff actions', () => {
+  const view = onlineRoomBookingView(created, policy);
+  assert.deepEqual(sortedKeys(view), [
+    'bookingCode',
+    'cancellationDeadlineAt',
+    'channel',
+    'createdAt',
+    'estimate',
+    'estimateNote',
+    'expectedCheckinAt',
+    'expectedCheckoutAt',
+    'guestCount',
+    'id',
+    'roomCode',
+    'roomId',
+    'roomName',
+    'status',
+  ]);
+  for (const hidden of ['contactName', 'phone', 'email', 'allowedActions']) {
+    assert.equal(hidden in view, false, hidden);
+  }
+  assert.equal(view.channel, 'ONLINE');
+  assert.equal(view.bookingCode, 'DP012');
+  assert.equal(
+    view.cancellationDeadlineAt,
+    new Date('2027-01-10T01:00:00.000Z').toISOString(),
+  );
+});
+
 test('OpenAPI documents the public room booking and verification endpoints with rate limits', async (context) => {
   const base = await serve(createApp(), context);
   const document = await (await fetch(`${base}/api-docs.json`)).json();
@@ -288,7 +306,23 @@ test('OpenAPI documents the public room booking and verification endpoints with 
     assert.ok(receipt.properties[field], field);
   }
   assert.deepEqual(receipt.properties.deliveryStatus.enum, ['SENT', 'FAILED']);
-  assert.equal(receipt.properties.booking.properties.channel.type, 'string');
+  const receiptBooking = receipt.properties.booking.properties;
+  for (const field of [
+    'bookingCode',
+    'roomId',
+    'status',
+    'cancellationDeadlineAt',
+    'channel',
+    'estimate',
+    'estimateNote',
+  ]) {
+    assert.ok(receiptBooking[field], field);
+  }
+  assert.equal(receiptBooking.channel.type, 'string');
+  // The public receipt is the customer view: no representative contact and no staff actions.
+  for (const hidden of ['contactName', 'phone', 'email', 'allowedActions']) {
+    assert.equal(receiptBooking[hidden], undefined, hidden);
+  }
   assert.match(create.responses['400'].description, /VERIFICATION_INVALID/);
   assert.match(create.responses['400'].description, /VERIFICATION_EXPIRED/);
   assert.match(create.responses['429'].description, /RATE_LIMITED/);

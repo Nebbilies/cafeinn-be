@@ -32,6 +32,7 @@ import {
   roomAvailabilityParameters,
   roomListParameters,
 } from '../modules/rooms/rooms.schema.ts';
+import { queryParameters } from './openapi-helpers.ts';
 
 const roomOutput = z.object({
   id: z.int(),
@@ -217,20 +218,6 @@ function content(schema: z.ZodType, io: 'input' | 'output' = 'output') {
       schema: z.toJSONSchema(schema, { target: 'openapi-3.0', io }),
     },
   };
-}
-
-function queryParameters(
-  fields: Record<string, z.ZodType>,
-  descriptions: Record<string, string>,
-  requiredNames: readonly string[] = [],
-) {
-  return Object.entries(fields).map(([name, schema]) => ({
-    in: 'query',
-    name,
-    required: requiredNames.includes(name),
-    description: descriptions[name],
-    schema: z.toJSONSchema(schema, { target: 'openapi-3.0', io: 'input' }),
-  }));
 }
 
 const roomIdParameter = {

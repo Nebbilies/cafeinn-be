@@ -1,10 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createApp } from '../src/app.ts';
-import {
-  MILLISECONDS_PER_DAY,
-  VIETNAM_OFFSET,
-} from '../src/common/constants/time.constants.ts';
+import { MILLISECONDS_PER_DAY } from '../src/common/constants/time.constants.ts';
 import { vietnamDate } from '../src/common/utils/time-interval.ts';
 import { disconnectDatabase, getPrisma } from '../src/database/prisma.ts';
 import { type Transaction, transaction } from '../src/database/transaction.ts';
@@ -17,6 +14,15 @@ import {
 import { bookingIdentityLockName } from '../src/modules/bookings/bookings.identity-locks.ts';
 import { hasRoomIntervalConflict } from '../src/modules/rooms/rooms.public.ts';
 import { releaseDueHeldBookings } from '../src/modules/bookings/bookings.public.ts';
+import {
+  bookingAudits,
+  createRoom,
+  gate,
+  gatedSignal,
+  raceAtIdentityLock,
+  vietnamInstant,
+  type RoomInput,
+} from './support/bookings-fixture.ts';
 import {
   isRowLockOn,
   login,
@@ -31,10 +37,11 @@ import { roomsTestDatabaseUrl } from './support/rooms-test-database.ts';
 const target = roomsTestDatabaseUrl(process.env.ROOMS_TEST_DATABASE_URL);
 process.env.DATABASE_URL = target;
 
-/** Half-hour grid boundary of an Asia/Ho_Chi_Minh calendar date, as an instant. */
-function vietnamInstant(date: string, time: string) {
-  return new Date(`${date}T${time}:00${VIETNAM_OFFSET}`);
-}
+const ROOM_DEFAULTS: Omit<RoomInput, 'code'> = {
+  capacity: 4,
+  hourlyRate: 60_000,
+  minimumDurationMinutes: 30,
+};
 
 /** Seeds one booking with an explicit status so calendar filters can be exercised. */
 function seedCalendarBooking(
@@ -69,6 +76,70 @@ function hasKey(value: unknown, key: string): boolean {
   return Object.entries(value).some(
     ([name, child]) => name === key || hasKey(child, key),
   );
+}
+
+type RoomLockRace = {
+  roomId: number;
+  matched: number;
+  signalFirst: () => void;
+  signalSecond: () => void;
+  gate: Promise<void>;
+};
+
+/** `$queryRaw` proxy that parks the first study_rooms row lock until the second reaches it. */
+function armRoomLock(race: RoomLockRace) {
+  return (tx: Transaction) =>
+    new Proxy(tx, {
+      get(target, prop, receiver) {
+        if (prop !== '$queryRaw') return Reflect.get(target, prop, receiver);
+        return async (strings: TemplateStringsArray, ...values: unknown[]) => {
+          if (!isRowLockOn(strings, values, 'FROM study_rooms', race.roomId)) {
+            return target.$queryRaw(strings, ...values);
+          }
+          race.matched += 1;
+          if (race.matched > 1) {
+            const query = target.$queryRaw(strings, ...values);
+            race.signalSecond();
+            return query;
+          }
+          const rows = await target.$queryRaw(strings, ...values);
+          race.signalFirst();
+          await race.gate;
+          return rows;
+        };
+      },
+    });
+}
+
+type ListCountProbe = {
+  matched: number;
+  signal: () => void;
+  gate: Promise<void>;
+};
+
+/** Transaction proxy that parks the staff calendar count until a booking is inserted behind it. */
+function armListCountSnapshot(probe: ListCountProbe) {
+  return (tx: Transaction) =>
+    new Proxy(tx, {
+      get(target, prop, receiver) {
+        if (prop !== 'roomBooking') return Reflect.get(target, prop, receiver);
+        const model = Reflect.get(target, prop, receiver) as {
+          count: (args: unknown) => Promise<number>;
+        };
+        return new Proxy(model, {
+          get(modelTarget, modelProp) {
+            if (modelProp !== 'count') return Reflect.get(modelTarget, modelProp);
+            return async (args: unknown) => {
+              const totalItems = await modelTarget.count(args);
+              probe.matched += 1;
+              probe.signal();
+              await probe.gate;
+              return totalItems;
+            };
+          },
+        });
+      },
+    });
 }
 
 test('staff assisted study-room booking on isolated MySQL', async (context) => {
@@ -123,31 +194,27 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
 
   const tomorrow = vietnamDate(new Date(Date.now() + MILLISECONDS_PER_DAY));
 
-  const createRoom = async (code: string, capacity: number, hourlyRate: number, minimumDurationMinutes: number) => {
-    const created = await requestJson(base, 'POST', '/api/v1/rooms', managerSession.cookie, {
-      code,
-      name: `Room ${code}`,
-      capacity,
-      hourlyRate,
-      minimumDurationMinutes,
-    });
-    assert.equal(created.status, 201, JSON.stringify(created.body));
-    return created.body as { id: number; code: string; name: string };
-  };
-
-  const roomA = await createRoom('R201', 4, 60_000, 60);
-  const roomSmall = await createRoom('R202', 2, 60_000, 30);
-  const roomHeld = await createRoom('R203', 4, 60_000, 30);
-  const roomCheckedIn = await createRoom('R204', 4, 60_000, 30);
-  const roomRental = await createRoom('R205', 4, 60_000, 30);
-  const roomStale = await createRoom('R206', 4, 60_000, 30);
-  const roomIdentity = await createRoom('R207', 4, 60_000, 30);
-  const roomIdentityTwo = await createRoom('R208', 4, 60_000, 30);
-  const roomRace = await createRoom('R209', 4, 60_000, 30);
-  const roomCrossA = await createRoom('R210', 4, 60_000, 30);
-  const roomCrossB = await createRoom('R211', 4, 60_000, 30);
-  const roomMaintenance = await createRoom('R212', 4, 60_000, 30);
-  const roomDeleted = await createRoom('R213', 4, 60_000, 30);
+  const roomA = await createRoom(base, managerSession.cookie, {
+    code: 'R201',
+    ...ROOM_DEFAULTS,
+    minimumDurationMinutes: 60,
+  });
+  const roomSmall = await createRoom(base, managerSession.cookie, {
+    code: 'R202',
+    ...ROOM_DEFAULTS,
+    capacity: 2,
+  });
+  const roomHeld = await createRoom(base, managerSession.cookie, { code: 'R203', ...ROOM_DEFAULTS });
+  const roomCheckedIn = await createRoom(base, managerSession.cookie, { code: 'R204', ...ROOM_DEFAULTS });
+  const roomRental = await createRoom(base, managerSession.cookie, { code: 'R205', ...ROOM_DEFAULTS });
+  const roomStale = await createRoom(base, managerSession.cookie, { code: 'R206', ...ROOM_DEFAULTS });
+  const roomIdentity = await createRoom(base, managerSession.cookie, { code: 'R207', ...ROOM_DEFAULTS });
+  const roomIdentityTwo = await createRoom(base, managerSession.cookie, { code: 'R208', ...ROOM_DEFAULTS });
+  const roomRace = await createRoom(base, managerSession.cookie, { code: 'R209', ...ROOM_DEFAULTS });
+  const roomCrossA = await createRoom(base, managerSession.cookie, { code: 'R210', ...ROOM_DEFAULTS });
+  const roomCrossB = await createRoom(base, managerSession.cookie, { code: 'R211', ...ROOM_DEFAULTS });
+  const roomMaintenance = await createRoom(base, managerSession.cookie, { code: 'R212', ...ROOM_DEFAULTS });
+  const roomDeleted = await createRoom(base, managerSession.cookie, { code: 'R213', ...ROOM_DEFAULTS });
 
   const maintenance = await requestJson(
     base,
@@ -424,63 +491,37 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
   // --- 7. Concurrent same-room creates: exactly one HELD booking ---
   // Gated on the real study_rooms row lock. The first worker holds the lock, the second blocks
   // on it, then observes the committed booking and is refused with BOOKING_SLOT_TAKEN.
-  let signalFirstLocked!: () => void;
-  const firstLocked = new Promise<void>((resolve) => {
-    signalFirstLocked = resolve;
-  });
-  let signalSecondLocked!: () => void;
-  const secondLocked = new Promise<void>((resolve) => {
-    signalSecondLocked = resolve;
-  });
-  let releaseFirstLock!: () => void;
-  const firstLockGate = new Promise<void>((resolve) => {
-    releaseFirstLock = resolve;
-  });
-  let matchedRoomLocks = 0;
-
-  function armRoomLock(tx: Transaction) {
-    return new Proxy(tx, {
-      get(target, prop, receiver) {
-        if (prop !== '$queryRaw') return Reflect.get(target, prop, receiver);
-        return async (strings: TemplateStringsArray, ...values: unknown[]) => {
-          if (!isRowLockOn(strings, values, 'FROM study_rooms', roomRace.id)) {
-            return target.$queryRaw(strings, ...values);
-          }
-          matchedRoomLocks += 1;
-          if (matchedRoomLocks > 1) {
-            const query = target.$queryRaw(strings, ...values);
-            signalSecondLocked();
-            return query;
-          }
-          const rows = await target.$queryRaw(strings, ...values);
-          signalFirstLocked();
-          await firstLockGate;
-          return rows;
-        };
-      },
-    });
-  }
+  const firstLocked = gatedSignal();
+  const secondLocked = gatedSignal();
+  const firstLockGate = gate();
+  const roomLockRace: RoomLockRace = {
+    roomId: roomRace.id,
+    matched: 0,
+    signalFirst: firstLocked.signal,
+    signalSecond: secondLocked.signal,
+    gate: firstLockGate.opened,
+  };
 
   const raceInterval = { startTime: '19:00', endTime: '20:00' };
   let firstRoomRace: ReturnType<typeof book> | undefined;
   let secondRoomRace: ReturnType<typeof book> | undefined;
   try {
-    await withArmedTransactions(armRoomLock, async () => {
+    await withArmedTransactions(armRoomLock(roomLockRace), async () => {
       firstRoomRace = book(
         managerSession.cookie,
         bookingBody(roomRace.id, raceInterval, { phone: '0900000020' }),
       );
-      await waitForLockPoint(firstLocked, firstRoomRace, 'first same-room booking attempt');
+      await waitForLockPoint(firstLocked.reached, firstRoomRace, 'first same-room booking attempt');
       secondRoomRace = book(
         salesSession.cookie,
         bookingBody(roomRace.id, raceInterval, { phone: '0900000021' }),
       );
-      await waitForLockPoint(secondLocked, secondRoomRace, 'second same-room booking attempt');
+      await waitForLockPoint(secondLocked.reached, secondRoomRace, 'second same-room booking attempt');
     });
     if (!firstRoomRace || !secondRoomRace) {
       throw new Error('same-room booking workers were not started');
     }
-    releaseFirstLock();
+    firstLockGate.release();
     const [roomRaceOne, roomRaceTwo] = await Promise.all([firstRoomRace, secondRoomRace]);
     assert.deepEqual(
       [roomRaceOne.status, roomRaceTwo.status].sort((left, right) => left - right),
@@ -489,10 +530,10 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
     const roomRaceConflict = roomRaceOne.status === 409 ? roomRaceOne.body : roomRaceTwo.body;
     assert.equal(roomRaceConflict.error.code, 'BOOKING_SLOT_TAKEN');
   } finally {
-    releaseFirstLock();
+    firstLockGate.release();
     await Promise.allSettled([firstRoomRace, secondRoomRace]);
   }
-  assert.equal(matchedRoomLocks, 2);
+  assert.equal(roomLockRace.matched, 2);
   assert.equal(
     await db.roomBooking.count({
       where: {
@@ -506,85 +547,32 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
   // --- 8. Concurrent cross-room creates for one customer: exactly one booking ---
   // Gated on the real identity advisory lock. Both workers share the normalised phone key though
   // they write different rooms, so only the identity lock serialises them.
-  const identityLockName = bookingIdentityLockName('phone:84912345678');
-  let signalFirstIdentityHeld!: () => void;
-  const firstIdentityHeld = new Promise<void>((resolve) => {
-    signalFirstIdentityHeld = resolve;
-  });
-  let signalSecondIdentityAttempt!: () => void;
-  const secondIdentityAttempt = new Promise<void>((resolve) => {
-    signalSecondIdentityAttempt = resolve;
-  });
-  let releaseIdentityLock!: () => void;
-  const identityLockGate = new Promise<void>((resolve) => {
-    releaseIdentityLock = resolve;
-  });
-  let matchedIdentityLocks = 0;
-
-  function armIdentityLock(tx: Transaction) {
-    return new Proxy(tx, {
-      get(target, prop, receiver) {
-        if (prop !== '$queryRaw') return Reflect.get(target, prop, receiver);
-        return async (strings: TemplateStringsArray, ...values: unknown[]) => {
-          const rendered = strings.join('?');
-          if (!/\bGET_LOCK\b/.test(rendered) || values[0] !== identityLockName) {
-            return target.$queryRaw(strings, ...values);
-          }
-          matchedIdentityLocks += 1;
-          if (matchedIdentityLocks > 1) {
-            const query = target.$queryRaw(strings, ...values);
-            signalSecondIdentityAttempt();
-            return query;
-          }
-          const rows = await target.$queryRaw(strings, ...values);
-          signalFirstIdentityHeld();
-          await identityLockGate;
-          return rows;
-        };
-      },
-    });
-  }
-
   const identityInterval = { startTime: '21:00', endTime: '22:00' };
-  let firstIdentityRace: ReturnType<typeof book> | undefined;
-  let secondIdentityRace: ReturnType<typeof book> | undefined;
-  try {
-    await withArmedTransactions(armIdentityLock, async () => {
-      firstIdentityRace = book(
+  const identityRace = await raceAtIdentityLock({
+    lockName: bookingIdentityLockName('phone:84912345678'),
+    first: () =>
+      book(
         managerSession.cookie,
         bookingBody(roomCrossA.id, identityInterval, { phone: '0912345678' }),
-      );
-      await waitForLockPoint(firstIdentityHeld, firstIdentityRace, 'first cross-room booking attempt');
-      secondIdentityRace = book(
+      ),
+    second: () =>
+      book(
         secondSalesSession.cookie,
         bookingBody(roomCrossB.id, identityInterval, { phone: '+84 91 234 5678' }),
-      );
-      await waitForLockPoint(
-        secondIdentityAttempt,
-        secondIdentityRace,
-        'second cross-room booking attempt',
-      );
-    });
-    if (!firstIdentityRace || !secondIdentityRace) {
-      throw new Error('cross-room booking workers were not started');
-    }
-    releaseIdentityLock();
-    const [identityRaceOne, identityRaceTwo] = await Promise.all([
-      firstIdentityRace,
-      secondIdentityRace,
-    ]);
-    assert.deepEqual(
-      [identityRaceOne.status, identityRaceTwo.status].sort((left, right) => left - right),
-      [201, 409],
-    );
-    const identityConflict =
-      identityRaceOne.status === 409 ? identityRaceOne.body : identityRaceTwo.body;
-    assert.equal(identityConflict.error.code, 'CUSTOMER_BOOKING_CONFLICT');
-  } finally {
-    releaseIdentityLock();
-    await Promise.allSettled([firstIdentityRace, secondIdentityRace]);
-  }
-  assert.equal(matchedIdentityLocks, 2);
+      ),
+    firstLabel: 'first cross-room booking attempt',
+    secondLabel: 'second cross-room booking attempt',
+  });
+  assert.deepEqual(
+    [identityRace.first.status, identityRace.second.status].sort(
+      (left, right) => left - right,
+    ),
+    [201, 409],
+  );
+  const identityConflict =
+    identityRace.first.status === 409 ? identityRace.first.body : identityRace.second.body;
+  assert.equal(identityConflict.error.code, 'CUSTOMER_BOOKING_CONFLICT');
+  assert.equal(identityRace.matched, 2);
   assert.equal(
     await db.roomBooking.count({
       where: {
@@ -607,21 +595,15 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
   // timeout and answer with the stable BOOKING_CONFLICT code.
   const stuckPhone = '0999000009';
   const stuckLock = bookingIdentityLockName('phone:84999000009');
-  let releaseStuckLock!: () => void;
-  const stuckLockGate = new Promise<void>((resolve) => {
-    releaseStuckLock = resolve;
-  });
-  let signalStuckLock!: () => void;
-  const stuckLockHeld = new Promise<void>((resolve) => {
-    signalStuckLock = resolve;
-  });
+  const stuckLockGate = gate();
+  const stuckLockHeld = gatedSignal();
   const stuckHolder = transaction(async (tx) => {
     await tx.$queryRaw`SELECT GET_LOCK(${stuckLock}, 0) AS acquired`;
-    signalStuckLock();
-    await stuckLockGate;
+    stuckLockHeld.signal();
+    await stuckLockGate.opened;
   });
   try {
-    await stuckLockHeld;
+    await stuckLockHeld.reached;
     const startedAt = Date.now();
     const blocked = await book(
       salesSession.cookie,
@@ -636,7 +618,7 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
       'a bounded lock wait creates no booking',
     );
   } finally {
-    releaseStuckLock();
+    stuckLockGate.release();
     await stuckHolder;
   }
 
@@ -869,7 +851,10 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
   // --- 14. Count and page rows share one snapshot ---
   // Gated on the real count read: the list pauses after counting, another session inserts a
   // booking into the same filtered set, and the page must still answer from the first snapshot.
-  const roomSnapshot = await createRoom('R214', 4, 60_000, 30);
+  const roomSnapshot = await createRoom(base, managerSession.cookie, {
+    code: 'R214',
+    ...ROOM_DEFAULTS,
+  });
   const anchorBooking = await seedCalendarBooking(db, {
     roomId: roomSnapshot.id,
     startsAt: vietnamInstant(dayFour, '09:00'),
@@ -878,80 +863,59 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
     phone: '84977700010',
     contactName: 'Snapshot Anchor',
   });
-  let releaseCountGate!: () => void;
-  const countGate = new Promise<void>((resolve) => {
-    releaseCountGate = resolve;
-  });
-  let signalCounted!: () => void;
-  const counted = new Promise<void>((resolve) => {
-    signalCounted = resolve;
-  });
-  let armedCounts = 0;
-
-  function armListCountSnapshot(tx: Transaction) {
-    return new Proxy(tx, {
-      get(target, prop, receiver) {
-        if (prop !== 'roomBooking') return Reflect.get(target, prop, receiver);
-        const model = Reflect.get(target, prop, receiver) as {
-          count: (args: unknown) => Promise<number>;
-        };
-        return new Proxy(model, {
-          get(modelTarget, modelProp) {
-            if (modelProp !== 'count') return Reflect.get(modelTarget, modelProp);
-            return async (args: unknown) => {
-              const totalItems = await modelTarget.count(args);
-              armedCounts += 1;
-              signalCounted();
-              await countGate;
-              return totalItems;
-            };
-          },
-        });
-      },
-    });
-  }
+  const countGate = gate();
+  const counted = gatedSignal();
+  const countProbe: ListCountProbe = {
+    matched: 0,
+    signal: counted.signal,
+    gate: countGate.opened,
+  };
 
   const snapshotQuery = `/api/v1/bookings?roomId=${roomSnapshot.id}&fromDate=${dayFour}&toDate=${dayFour}&pageSize=10`;
-  let snapshotResponse: Awaited<ReturnType<typeof requestJson>> | undefined;
+  let snapshotWorker: ReturnType<typeof requestJson> | undefined;
   let insertedBooking: { id: number } | undefined;
-  await withArmedTransactions(armListCountSnapshot, async () => {
-    const worker = requestJson(base, 'GET', snapshotQuery, salesSession.cookie);
-    await waitForLockPoint(counted, worker, 'staff calendar count read');
-    insertedBooking = await seedCalendarBooking(db, {
-      roomId: roomSnapshot.id,
-      startsAt: vietnamInstant(dayFour, '11:00'),
-      endsAt: vietnamInstant(dayFour, '12:00'),
-      status: 'HELD',
-      phone: '84977700011',
-      contactName: 'Snapshot Insert',
+  try {
+    await withArmedTransactions(armListCountSnapshot(countProbe), async () => {
+      snapshotWorker = requestJson(base, 'GET', snapshotQuery, salesSession.cookie);
+      await waitForLockPoint(counted.reached, snapshotWorker, 'staff calendar count read');
+      insertedBooking = await seedCalendarBooking(db, {
+        roomId: roomSnapshot.id,
+        startsAt: vietnamInstant(dayFour, '11:00'),
+        endsAt: vietnamInstant(dayFour, '12:00'),
+        status: 'HELD',
+        phone: '84977700011',
+        contactName: 'Snapshot Insert',
+      });
     });
-    releaseCountGate();
-    snapshotResponse = await worker;
-  });
-
-  if (!snapshotResponse || !insertedBooking) {
-    throw new Error('staff calendar snapshot request was not started');
+    const snapshotRequest = snapshotWorker;
+    const snapshotInsert = insertedBooking;
+    if (!snapshotRequest || !snapshotInsert) {
+      throw new Error('staff calendar snapshot request was not started');
+    }
+    countGate.release();
+    const snapshotPage = await snapshotRequest;
+    assert.equal(countProbe.matched, 1);
+    assert.equal(snapshotPage.body.pagination.totalItems, 1);
+    assert.deepEqual(
+      snapshotPage.body.items.map((item: { id: number }) => item.id),
+      [anchorBooking.id],
+    );
+    assert.equal(
+      snapshotPage.body.items.some((item: { id: number }) => item.id === snapshotInsert.id),
+      false,
+      'the page rows must come from the same snapshot as the count',
+    );
+  } finally {
+    countGate.release();
+    await Promise.allSettled([snapshotWorker]);
   }
-  const snapshotPage = snapshotResponse;
-  const snapshotInsert = insertedBooking;
-  assert.equal(armedCounts, 1);
-  assert.equal(snapshotPage.body.pagination.totalItems, 1);
-  assert.deepEqual(
-    snapshotPage.body.items.map((item: { id: number }) => item.id),
-    [anchorBooking.id],
-  );
-  assert.equal(
-    snapshotPage.body.items.some((item: { id: number }) => item.id === snapshotInsert.id),
-    false,
-    'the page rows must come from the same snapshot as the count',
-  );
 
   // --- 15. Staff cancellation: mandatory reason, freed interval, audit, idempotence ---
-  const roomCancel = await createRoom('R215', 4, 60_000, 30);
-  const roomRefuse = await createRoom('R216', 4, 60_000, 30);
-  const roomGraceInside = await createRoom('R217', 4, 60_000, 30);
-  const roomDue = await createRoom('R218', 4, 60_000, 30);
-  const roomConfigured = await createRoom('R219', 4, 60_000, 30);
+  const roomCancel = await createRoom(base, managerSession.cookie, { code: 'R215', ...ROOM_DEFAULTS });
+  const roomRefuse = await createRoom(base, managerSession.cookie, { code: 'R216', ...ROOM_DEFAULTS });
+  const roomGraceInside = await createRoom(base, managerSession.cookie, { code: 'R217', ...ROOM_DEFAULTS });
+  const roomDue = await createRoom(base, managerSession.cookie, { code: 'R218', ...ROOM_DEFAULTS });
+  const roomConfigured = await createRoom(base, managerSession.cookie, { code: 'R219', ...ROOM_DEFAULTS });
 
   const readBooking = (cookie: string, id: number) =>
     requestJson(base, 'GET', `/api/v1/bookings/${id}`, cookie);
@@ -959,19 +923,6 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
     requestJson(base, 'POST', `/api/v1/bookings/${id}/cancel`, cookie, body);
   const markStaffNoShow = (cookie: string, id: number) =>
     requestJson(base, 'POST', `/api/v1/bookings/${id}/no-show`, cookie);
-  /** Audit rows that belong to exactly this booking, not to any other row of the same action. */
-  const auditsFor = async (
-    action: 'BOOKING_CANCELLED' | 'BOOKING_HOLD_RELEASED',
-    bookingId: number,
-  ) => {
-    const rows = await db.auditLog.findMany({
-      where: { action, entityType: 'room_bookings' },
-      orderBy: { id: 'asc' },
-    });
-    return rows.filter(
-      (row) => (row.entityKey as { id?: number } | null)?.id === bookingId,
-    );
-  };
 
   const cancellable = await book(
     salesSession.cookie,
@@ -1028,7 +979,7 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
   assert.equal(cancelled.body.bookingCode, bookingCodeFor(cancellable.body.id));
   assert.deepEqual(cancelled.body.allowedActions, []);
 
-  const cancelAudits = await auditsFor('BOOKING_CANCELLED', cancellable.body.id);
+  const cancelAudits = await bookingAudits(db, 'BOOKING_CANCELLED', cancellable.body.id);
   assert.equal(cancelAudits.length, 1);
   assert.equal(cancelAudits[0].employeeId, sales.id);
   const cancelDetails = cancelAudits[0].details as {
@@ -1055,7 +1006,7 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
   );
   assert.equal(repeatedCancel.status, 200, JSON.stringify(repeatedCancel.body));
   assert.equal(repeatedCancel.body.status, 'CANCELLED');
-  assert.equal((await auditsFor('BOOKING_CANCELLED', cancellable.body.id)).length, 1);
+  assert.equal((await bookingAudits(db, 'BOOKING_CANCELLED', cancellable.body.id)).length, 1);
   const cancelledNoShow = await markStaffNoShow(salesSession.cookie, cancellable.body.id);
   assert.equal(cancelledNoShow.status, 409);
   assert.equal(cancelledNoShow.body.error.code, 'BOOKING_NOT_CANCELLABLE');
@@ -1108,7 +1059,7 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
     (await db.roomRental.findUniqueOrThrow({ where: { id: activeRental.id } })).checkedOutAt,
     null,
   );
-  assert.equal((await auditsFor('BOOKING_HOLD_RELEASED', checkedInBooking.id)).length, 0);
+  assert.equal((await bookingAudits(db, 'BOOKING_HOLD_RELEASED', checkedInBooking.id)).length, 0);
 
   // --- 17. No-show is refused inside the configured hold grace ---
   const insideGraceHold = await seedCalendarBooking(db, {
@@ -1130,7 +1081,7 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
     (await db.roomBooking.findUniqueOrThrow({ where: { id: insideGraceHold.id } })).status,
     'HELD',
   );
-  assert.equal((await auditsFor('BOOKING_HOLD_RELEASED', insideGraceHold.id)).length, 0);
+  assert.equal((await bookingAudits(db, 'BOOKING_HOLD_RELEASED', insideGraceHold.id)).length, 0);
 
   // --- 18. Past the hold deadline the booking becomes NO_SHOW with one release audit ---
   const dueStart = new Date(Date.now() - 2 * 60 * 60_000);
@@ -1159,7 +1110,7 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
     (await db.roomBooking.findUniqueOrThrow({ where: { id: dueHold.id } })).status,
     'NO_SHOW',
   );
-  const releaseAudits = await auditsFor('BOOKING_HOLD_RELEASED', dueHold.id);
+  const releaseAudits = await bookingAudits(db, 'BOOKING_HOLD_RELEASED', dueHold.id);
   assert.equal(releaseAudits.length, 1);
   assert.equal(releaseAudits[0].employeeId, sales.id);
   const releaseDetails = releaseAudits[0].details as {
@@ -1181,7 +1132,7 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
   const secondNoShow = await markStaffNoShow(salesSession.cookie, dueHold.id);
   assert.equal(secondNoShow.status, 409);
   assert.equal(secondNoShow.body.error.code, 'BOOKING_NOT_CANCELLABLE');
-  assert.equal((await auditsFor('BOOKING_HOLD_RELEASED', dueHold.id)).length, 1);
+  assert.equal((await bookingAudits(db, 'BOOKING_HOLD_RELEASED', dueHold.id)).length, 1);
 
   // --- 19. The deadline guard reads the configured hold grace, not a fixed duration ---
   const configuredStart = new Date(Date.now() - 50 * 60_000);
@@ -1221,11 +1172,14 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
   const graceReleased = await markStaffNoShow(salesSession.cookie, configuredHold.id);
   assert.equal(graceReleased.status, 200, JSON.stringify(graceReleased.body));
   assert.equal(graceReleased.body.status, 'NO_SHOW');
-  assert.equal((await auditsFor('BOOKING_HOLD_RELEASED', configuredHold.id)).length, 1);
+  assert.equal((await bookingAudits(db, 'BOOKING_HOLD_RELEASED', configuredHold.id)).length, 1);
 
   // --- 20. The reusable batch release serves the ticket 08 sweep: one audit per release, no
   // second effect on a rerun, and no touch of a hold inside grace or a checked-in stay ---
-  const roomBatch = await createRoom('R220', 4, 60_000, 30);
+  const roomBatch = await createRoom(base, managerSession.cookie, {
+    code: 'R220',
+    ...ROOM_DEFAULTS,
+  });
   const batchStart = new Date(Date.now() - 3 * 60 * 60_000);
   const batchBooking = (phone: string, startsAt: Date, status: RoomBookingStatusValue) =>
     seedCalendarBooking(db, {
@@ -1277,10 +1231,10 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
       [batchCheckedIn.id, 'CHECKED_IN'],
     ],
   );
-  assert.equal((await auditsFor('BOOKING_HOLD_RELEASED', firstDue.id)).length, 1);
-  assert.equal((await auditsFor('BOOKING_HOLD_RELEASED', secondDue.id)).length, 1);
-  assert.equal((await auditsFor('BOOKING_HOLD_RELEASED', batchInsideGrace.id)).length, 0);
-  assert.equal((await auditsFor('BOOKING_HOLD_RELEASED', batchCheckedIn.id)).length, 0);
+  assert.equal((await bookingAudits(db, 'BOOKING_HOLD_RELEASED', firstDue.id)).length, 1);
+  assert.equal((await bookingAudits(db, 'BOOKING_HOLD_RELEASED', secondDue.id)).length, 1);
+  assert.equal((await bookingAudits(db, 'BOOKING_HOLD_RELEASED', batchInsideGrace.id)).length, 0);
+  assert.equal((await bookingAudits(db, 'BOOKING_HOLD_RELEASED', batchCheckedIn.id)).length, 0);
 
   // A second sweep run applies nothing and adds no audit row.
   const secondSweep = await transaction((tx) =>
@@ -1290,6 +1244,83 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
     secondSweep.map(({ applied }) => applied),
     [false, false, false, false],
   );
-  assert.equal((await auditsFor('BOOKING_HOLD_RELEASED', firstDue.id)).length, 1);
-  assert.equal((await auditsFor('BOOKING_HOLD_RELEASED', secondDue.id)).length, 1);
+  assert.equal((await bookingAudits(db, 'BOOKING_HOLD_RELEASED', firstDue.id)).length, 1);
+  assert.equal((await bookingAudits(db, 'BOOKING_HOLD_RELEASED', secondDue.id)).length, 1);
+
+  // --- 21. An early check-out ends the stay for the same-guest rule too ---
+  // A CHECKED_IN booking whose linked rental has checked out no longer occupies its room, so it
+  // must not block a later booking by the same guest either. A stay that is still open does.
+  const roomStillStaying = await createRoom(base, managerSession.cookie, {
+    code: 'R221',
+    ...ROOM_DEFAULTS,
+  });
+  const roomCheckedOut = await createRoom(base, managerSession.cookie, {
+    code: 'R222',
+    ...ROOM_DEFAULTS,
+  });
+  const roomAfterCheckout = await createRoom(base, managerSession.cookie, {
+    code: 'R223',
+    ...ROOM_DEFAULTS,
+  });
+  const stillStaying = await seedCalendarBooking(db, {
+    roomId: roomStillStaying.id,
+    startsAt: vietnamInstant(tomorrow, '08:00'),
+    endsAt: vietnamInstant(tomorrow, '10:00'),
+    status: 'CHECKED_IN',
+    phone: '84900000080',
+    contactName: 'Still Staying Guest',
+  });
+  const checkedOutStay = await seedCalendarBooking(db, {
+    roomId: roomCheckedOut.id,
+    startsAt: vietnamInstant(tomorrow, '08:00'),
+    endsAt: vietnamInstant(tomorrow, '10:00'),
+    status: 'CHECKED_IN',
+    phone: '84900000081',
+    contactName: 'Early Checkout Guest',
+  });
+  await db.roomRental.create({
+    data: {
+      roomId: roomStillStaying.id,
+      roomBookingId: stillStaying.id,
+      contactName: 'Still Staying Guest',
+      phone: '84900000080',
+      guestCount: 2,
+      checkedInAt: vietnamInstant(tomorrow, '08:00'),
+      expectedCheckoutAt: vietnamInstant(tomorrow, '10:00'),
+      hourlyRate: 60_000,
+      minimumDurationMinutes: 30,
+      roundingMinutes: 15,
+    },
+  });
+  await db.roomRental.create({
+    data: {
+      roomId: roomCheckedOut.id,
+      roomBookingId: checkedOutStay.id,
+      contactName: 'Early Checkout Guest',
+      phone: '84900000081',
+      guestCount: 2,
+      checkedInAt: vietnamInstant(tomorrow, '08:00'),
+      expectedCheckoutAt: vietnamInstant(tomorrow, '10:00'),
+      checkedOutAt: vietnamInstant(tomorrow, '08:30'),
+      hourlyRate: 60_000,
+      minimumDurationMinutes: 30,
+      roundingMinutes: 15,
+    },
+  });
+
+  // The guest is still inside the room, so the same-guest rule refuses the second booking.
+  const guestStillInTheRoom = await book(
+    salesSession.cookie,
+    bookingBody(roomAfterCheckout.id, { startTime: '09:00', endTime: '10:00' }, { phone: '0900000080' }),
+  );
+  assert.equal(guestStillInTheRoom.status, 409);
+  assert.equal(guestStillInTheRoom.body.error.code, 'CUSTOMER_BOOKING_CONFLICT');
+
+  // The guest checked out early, so the checked-in stay no longer blocks the identity.
+  const afterEarlyCheckout = await book(
+    salesSession.cookie,
+    bookingBody(roomAfterCheckout.id, { startTime: '09:00', endTime: '10:00' }, { phone: '0900000081' }),
+  );
+  assert.equal(afterEarlyCheckout.status, 201, JSON.stringify(afterEarlyCheckout.body));
+  assert.equal(afterEarlyCheckout.body.phone, '84900000081');
 });

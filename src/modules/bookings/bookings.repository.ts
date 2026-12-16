@@ -194,7 +194,9 @@ export type EffectiveCustomerBookingRow = {
 
 /**
  * Reads and locks every booking that can still block `interval`: an effective hold or a
- * checked-in stay, in any room. Expired holds, cancelled, and no-show bookings never count.
+ * checked-in stay that has not checked out, in any room. Expired holds, cancelled, no-show, and
+ * already checked-out stays never count, which matches the room busy-interval predicate: an early
+ * check-out ends the stay for its room and for the guest identity at the same instant.
  *
  * The lock is deliberate. A creator releases its per-identity advisory lock before Prisma
  * commits, so an insert that carries the same customer and is still uncommitted must block this
@@ -210,7 +212,17 @@ export function lockEffectiveCustomerBookingRows(
     SELECT id, phone, email FROM room_bookings
     WHERE expected_checkin_at < ${interval.end}
       AND expected_checkout_at > ${interval.start}
-      AND (status = 'CHECKED_IN' OR (status = 'HELD' AND expected_checkin_at > ${cutoff}))
+      AND (
+        (
+          status = 'CHECKED_IN'
+          AND NOT EXISTS (
+            SELECT 1 FROM room_rentals rr
+            WHERE rr.room_booking_id = room_bookings.id
+              AND rr.checked_out_at IS NOT NULL
+          )
+        )
+        OR (status = 'HELD' AND expected_checkin_at > ${cutoff})
+      )
     ORDER BY id FOR UPDATE
   `;
 }

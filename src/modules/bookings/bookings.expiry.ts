@@ -65,9 +65,8 @@ export async function releaseExpiredRoomBookings(
   let released = 0;
   let failedRooms = 0;
   for (const [roomId, bookingIds] of groupDueHoldsByRoom(due)) {
-    // NOSONAR: one room batch per transaction, in ascending room order.
     try {
-      released += await releaseRoomBatch(roomId, bookingIds, now);
+      released += await releaseRoomBatch(roomId, bookingIds, now); // NOSONAR: one room batch per transaction, in ascending room order.
     } catch {
       failedRooms += 1;
     }
@@ -88,6 +87,25 @@ export type HoldExpirySweepOptions = {
   intervalMs?: number;
 };
 
+/** The one in-flight pass, if any; a tick that arrives meanwhile is skipped, never queued. */
+type HoldExpirySweepState = { pass?: Promise<number> };
+
+/** Starts a pass unless one is already running, and reports a failure without stopping the cadence. */
+function poll(
+  state: HoldExpirySweepState,
+  sweep: () => Promise<number>,
+  onFailure: () => void,
+): void {
+  state.pass ??= sweep()
+    .catch(() => {
+      onFailure();
+      return 0;
+    })
+    .finally(() => {
+      state.pass = undefined;
+    });
+}
+
 /**
  * Starts the periodic hold expiry sweep and returns the stop function the shutdown path awaits.
  *
@@ -101,25 +119,17 @@ export function startHoldExpirySweep(
   onFailure: () => void,
   options: HoldExpirySweepOptions = {},
 ): () => Promise<void> {
-  let pass: Promise<number> | undefined;
+  const state: HoldExpirySweepState = {};
   const sweep = options.sweep ?? releaseExpiredRoomBookings;
 
-  function poll() {
-    pass ??= sweep()
-      .catch(() => {
-        onFailure();
-        return 0;
-      })
-      .finally(() => {
-        pass = undefined;
-      });
-  }
-
-  const timer = setInterval(poll, options.intervalMs ?? HOLD_EXPIRY_SWEEP_POLL_MS);
+  const timer = setInterval(
+    () => poll(state, sweep, onFailure),
+    options.intervalMs ?? HOLD_EXPIRY_SWEEP_POLL_MS,
+  );
   timer.unref();
-  poll();
+  poll(state, sweep, onFailure);
   return async () => {
     clearInterval(timer);
-    await pass;
+    await state.pass;
   };
 }

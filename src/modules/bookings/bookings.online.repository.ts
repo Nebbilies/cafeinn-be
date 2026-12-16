@@ -30,7 +30,7 @@ export async function lockLatestRoomBookingChallenge(
   tx: Transaction,
   email: string,
 ): Promise<RoomBookingChallengeRow | null> {
-  const [row] = await tx.$queryRaw<{ id: number }[]>`
+  const [row] = await tx.$queryRaw<{ id: number | bigint }[]>`
     SELECT id FROM verification_codes
     WHERE recipient_email = ${email}
       AND purpose = 'EMAIL_VERIFICATION'
@@ -39,7 +39,7 @@ export async function lockLatestRoomBookingChallenge(
   `;
   if (!row) return null;
   return tx.verificationCode.findUnique({
-    where: { id: row.id },
+    where: { id: Number(row.id) },
     select: challengeSelect,
   });
 }
@@ -65,7 +65,7 @@ export async function lockRoomBookingChallenge(
   tx: Transaction,
   id: number,
 ): Promise<RoomBookingChallengeRow | null> {
-  const [row] = await tx.$queryRaw<{ id: number }[]>`
+  const [row] = await tx.$queryRaw<{ id: number | bigint }[]>`
     SELECT id FROM verification_codes
     WHERE id = ${id}
       AND purpose = 'EMAIL_VERIFICATION'
@@ -74,7 +74,7 @@ export async function lockRoomBookingChallenge(
   `;
   if (!row) return null;
   return tx.verificationCode.findUnique({
-    where: { id: row.id },
+    where: { id: Number(row.id) },
     select: challengeSelect,
   });
 }

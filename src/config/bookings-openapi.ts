@@ -18,7 +18,6 @@ import type {
   RoomBookingAccess,
   RoomBookingCustomerLookup,
 } from '../modules/bookings/bookings.customer.service.ts';
-import type { CustomerRoomBookingView } from '../modules/bookings/bookings.customer.presenter.ts';
 import {
   ROOM_BOOKING_BODY_LIMIT_BYTES,
   ROOM_BOOKING_DELIVERY_STATUSES,
@@ -34,14 +33,21 @@ import type {
   RoomBookingChallengeView,
   RoomBookingReceipt,
 } from '../modules/bookings/bookings.online.service.ts';
-import type { RoomBookingView } from '../modules/bookings/bookings.presenter.ts';
+import type {
+  OnlineRoomBookingView,
+  RoomBookingView,
+} from '../modules/bookings/bookings.presenter.ts';
 import {
   roomBookingListParameters,
   staffAssistedBooking,
   staffBookingCancellation,
 } from '../modules/bookings/bookings.schema.ts';
 import { roomEstimateOutput } from './rooms-openapi.ts';
-import { errorResponses, jsonContent } from './openapi-helpers.ts';
+import {
+  errorResponses,
+  jsonContent,
+  queryParameters,
+} from './openapi-helpers.ts';
 
 /** The staff calendar shape served by the list and detail endpoints. */
 const bookingCalendarOutput = z.object({
@@ -90,19 +96,6 @@ const bookingListQueryDescriptions: Record<string, string> = {
     'Last Asia/Ho_Chi_Minh opening day to list. Must not be earlier than `fromDate`; supply it alone for an open-ended range.',
 };
 
-function queryParameters(
-  fields: Record<string, z.ZodType>,
-  descriptions: Record<string, string>,
-) {
-  return Object.entries(fields).map(([name, schema]) => ({
-    in: 'query',
-    name,
-    required: false,
-    description: descriptions[name],
-    schema: z.toJSONSchema(schema, { target: 'openapi-3.0', io: 'input' }),
-  }));
-}
-
 const bookingIdParameter = {
   in: 'path',
   name: 'bookingId',
@@ -115,6 +108,7 @@ const bookingListErrorDescriptions: Record<number, string> = {
   400: 'Invalid, reversed, or unknown query parameter (INVALID_INPUT).',
   401: 'Authentication session required or expired (SESSION_REQUIRED).',
   403: 'The staff account holds neither rooms.manage nor sales.manage (FORBIDDEN).',
+  500: 'A stored booking policy value is invalid (BOOKING_POLICY_INVALID).',
 };
 
 const bookingDetailErrorDescriptions: Record<number, string> = {
@@ -122,6 +116,7 @@ const bookingDetailErrorDescriptions: Record<number, string> = {
   401: 'Authentication session required or expired (SESSION_REQUIRED).',
   403: 'The staff account holds neither rooms.manage nor sales.manage (FORBIDDEN).',
   404: 'Booking not found (BOOKING_NOT_FOUND).',
+  500: 'A stored booking policy value is invalid (BOOKING_POLICY_INVALID).',
 };
 
 const roomBookingChallengeOutput: z.ZodType<RoomBookingChallengeView> = z.object({
@@ -141,13 +136,6 @@ const roomBookingChallengeOutput: z.ZodType<RoomBookingChallengeView> = z.object
   }),
 });
 
-const roomBookingReceipt: z.ZodType<RoomBookingReceipt> = z.object({
-  booking: createdBookingOutput,
-  deliveryStatus: z
-    .enum(ROOM_BOOKING_DELIVERY_STATUSES)
-    .describe('Result of the confirmation email sent after the booking committed.'),
-});
-
 /** The public bearer scheme a verified customer uses for lookup and self-cancellation. */
 export const roomBookingSecuritySchemes = {
   roomBookingBearer: { type: 'http', scheme: 'bearer' },
@@ -162,7 +150,7 @@ const roomBookingAccessOutput: z.ZodType<RoomBookingAccess> = z.object({
     .describe('Instant the management token stops being accepted.'),
 });
 
-const customerBookingOutput: z.ZodType<CustomerRoomBookingView> = z.object({
+const customerBookingOutput = z.object({
   bookingCode: z
     .string()
     .regex(BOOKING_CODE_PATTERN)
@@ -178,6 +166,28 @@ const customerBookingOutput: z.ZodType<CustomerRoomBookingView> = z.object({
     .iso.datetime()
     .describe('Instant after which this booking can no longer be cancelled online.'),
   createdAt: z.iso.datetime(),
+});
+
+/**
+ * The receipt of one online booking. It is the customer lookup shape plus the identifier, the
+ * channel, and the advisory estimate, so a public response can never grow the representative
+ * contact or the staff `allowedActions` that the staff calendar carries.
+ */
+const onlineBookingOutput: z.ZodType<OnlineRoomBookingView> =
+  customerBookingOutput.extend({
+    id: z.int(),
+    channel: z.enum(ROOM_BOOKING_CHANNELS),
+    estimate: roomEstimateOutput,
+    estimateNote: z
+      .string()
+      .describe('States that the estimate is advisory and the final price is locked at check-in.'),
+  });
+
+const roomBookingReceipt: z.ZodType<RoomBookingReceipt> = z.object({
+  booking: onlineBookingOutput,
+  deliveryStatus: z
+    .enum(ROOM_BOOKING_DELIVERY_STATUSES)
+    .describe('Result of the confirmation email sent after the booking committed.'),
 });
 
 const customerLookupOutput: z.ZodType<RoomBookingCustomerLookup> = z.object({
@@ -200,7 +210,7 @@ const bookingActionErrorDescriptions: Record<number, string> = {
   401: 'Authentication session required or expired (SESSION_REQUIRED).',
   403: 'Origin rejected, or the staff account holds neither rooms.manage nor sales.manage (FORBIDDEN).',
   404: 'Booking not found (BOOKING_NOT_FOUND).',
-  409: 'The booking cannot take this action now (BOOKING_NOT_CANCELLABLE): it is checked in or otherwise settled, or it is still inside its configured hold grace.',
+  409: 'The booking cannot take this action now (BOOKING_NOT_CANCELLABLE): it is checked in or otherwise settled, or it is still inside its configured hold grace. A concurrent write for the same booking that stays deadlocked after the bounded retries answers BOOKING_CONFLICT.',
   500: 'A stored booking policy value is invalid (BOOKING_POLICY_INVALID).',
 };
 
@@ -238,7 +248,7 @@ export const bookingPaths = {
       tags: ['Bookings'],
       summary: 'Create an online study-room booking with a verified email',
       description:
-        'Creates one study-room booking after the customer verifies the representative email. The submitted code is consumed in the same transaction that locks the room and the guest identity, re-checks room serviceability, capacity, the effective busy intervals, and the same-guest rule, then inserts the booking as HELD with a BOOKING_CREATED audit entry. A refused creation rolls the consumption back, so the code stays usable. The representative name, phone, and email are required, and the interval follows the same half-hour opening-day rules as the assisted flow. The response carries the derived booking code, the advisory estimate, and `deliveryStatus`, the result of the confirmation email sent after commit (`SENT` or `FAILED`); a failed send never cancels the booking. Anonymous; a foreign origin is rejected with 403 ORIGIN_REJECTED and requests are rate-limited per caller address.',
+        'Creates one study-room booking after the customer verifies the representative email. The submitted code is consumed in the same transaction that locks the room and the guest identity, re-checks room serviceability, capacity, the effective busy intervals, and the same-guest rule, then inserts the booking as HELD with a BOOKING_CREATED audit entry. A refused creation rolls the consumption back, so the code stays usable. The representative name, phone, and email are required, and the interval follows the same half-hour opening-day rules as the assisted flow. The receipt is the customer-facing shape: the derived booking code, the room and stay, the instant self-cancellation closes, the advisory estimate, and `deliveryStatus`, the result of the confirmation email sent after commit (`SENT` or `FAILED`); a failed send never cancels the booking. The receipt never repeats the representative contact and carries no staff actions. Anonymous; a foreign origin is rejected with 403 ORIGIN_REJECTED and requests are rate-limited per caller address.',
       security: [],
       requestBody: {
         required: true,
@@ -247,7 +257,7 @@ export const bookingPaths = {
       responses: {
         '201': {
           description:
-            'Created HELD online booking, its derived `bookingCode`, advisory `estimate`, and confirmation `deliveryStatus`.',
+            'Created HELD online booking with its derived `bookingCode`, advisory `estimate`, cancellation deadline, and confirmation `deliveryStatus`. The receipt carries no representative name, phone, or email and no staff actions.',
           content: jsonContent(roomBookingReceipt),
         },
         ...errorResponses([400, 403, 404, 409, 413, 422, 429, 500, 503], {
@@ -281,9 +291,10 @@ export const bookingPaths = {
             'Management token bound to the verified email and its expiry.',
           content: jsonContent(roomBookingAccessOutput),
         },
-        ...errorResponses([400, 403, 413, 429, 503], {
+        ...errorResponses([400, 403, 409, 413, 429, 503], {
           400: 'Invalid request body (INVALID_INPUT), a wrong, used, or attempt-exhausted code (VERIFICATION_INVALID), or an expired code (VERIFICATION_EXPIRED). No token is issued.',
           403: 'Foreign origin (ORIGIN_REJECTED).',
+          409: 'A concurrent write for the same challenge stayed deadlocked after the bounded retries (BOOKING_CONFLICT). No token is issued.',
           413: `REQUEST_TOO_LARGE. Maximum JSON body size is ${ROOM_BOOKING_BODY_LIMIT_BYTES} bytes.`,
           429: 'Too many management requests from this caller within the current minute (RATE_LIMITED).',
           503: 'Room booking email verification is not configured (ROOM_BOOKING_VERIFICATION_UNAVAILABLE).',
@@ -336,7 +347,7 @@ export const bookingPaths = {
           401: 'A management token is required, malformed, mis-signed, or expired (BOOKING_ACCESS_REQUIRED).',
           403: 'Foreign origin (ORIGIN_REJECTED).',
           404: 'No booking with that code or ID belongs to the verified email (BOOKING_NOT_FOUND).',
-          409: 'The booking is checked in and must end through the check-out flow, is no longer held, or is at or past its cancellation deadline (BOOKING_NOT_CANCELLABLE); the messages differ so the caller can tell them apart.',
+          409: 'The booking is checked in and must end through the check-out flow, is no longer held, or is at or past its cancellation deadline (BOOKING_NOT_CANCELLABLE); the messages differ so the caller can tell them apart. A concurrent write for the same booking that stays deadlocked after the bounded retries answers BOOKING_CONFLICT instead.',
           413: `REQUEST_TOO_LARGE. Maximum JSON body size is ${ROOM_BOOKING_BODY_LIMIT_BYTES} bytes.`,
           429: 'Too many cancellation requests from this caller within the current minute (RATE_LIMITED).',
           500: 'A stored booking policy value is invalid (BOOKING_POLICY_INVALID).',
@@ -362,7 +373,7 @@ export const bookingPaths = {
             'Paginated staff calendar with the representative contact and occupying room of each booking.',
           content: jsonContent(bookingPageOutput),
         },
-        ...errorResponses([400, 401, 403], bookingListErrorDescriptions),
+        ...errorResponses([400, 401, 403, 500], bookingListErrorDescriptions),
       },
     },
     post: {
@@ -398,7 +409,7 @@ export const bookingPaths = {
           description: 'Booking detail with the representative contact and occupying room.',
           content: jsonContent(bookingCalendarOutput),
         },
-        ...errorResponses([400, 401, 403, 404], bookingDetailErrorDescriptions),
+        ...errorResponses([400, 401, 403, 404, 500], bookingDetailErrorDescriptions),
       },
     },
   },

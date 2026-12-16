@@ -1,9 +1,6 @@
 import { ApiError } from '../../common/api-error.ts';
 import { normalizeEmail } from '../../common/booking-identity.ts';
-import {
-  MILLISECONDS_PER_MINUTE,
-  VIETNAM_OFFSET_MS,
-} from '../../common/constants/time.constants.ts';
+import { VIETNAM_OFFSET_MS } from '../../common/constants/time.constants.ts';
 import { createLogger, resolveLogLevel } from '../../common/logger.ts';
 import type { Transaction } from '../../database/transaction.ts';
 import { sendMail } from '../notifications/mail.service.ts';
@@ -11,8 +8,16 @@ import { safeMailError } from '../notifications/utils/mail-outcome.ts';
 import { roomWindowInterval } from '../rooms/rooms.public.ts';
 import { bookingCodeFor, ROOM_BOOKING_ESTIMATE_NOTE } from './bookings.constants.ts';
 import { createHeldRoomBooking, type CreatedRoomBooking } from './bookings.creation.ts';
-import { readBookingPolicy, type BookingPolicy } from './bookings.policy.ts';
-import { roomBookingView, type RoomBookingView } from './bookings.presenter.ts';
+import {
+  cancellationDeadline,
+  effectiveHoldExpiry,
+  readBookingPolicy,
+  type BookingPolicy,
+} from './bookings.policy.ts';
+import {
+  onlineRoomBookingView,
+  type OnlineRoomBookingView,
+} from './bookings.presenter.ts';
 import { bookingTransaction } from './bookings.transaction.ts';
 import {
   ROOM_BOOKING_OTP_ATTEMPTS,
@@ -67,7 +72,7 @@ export type RoomBookingChallengeView = {
 
 /** Created booking plus the delivery result of its confirmation email. */
 export type RoomBookingReceipt = {
-  booking: RoomBookingView;
+  booking: OnlineRoomBookingView;
   deliveryStatus: RoomBookingDeliveryStatus;
 };
 
@@ -176,13 +181,13 @@ function confirmationText(
   { booking, room, estimate }: CreatedRoomBooking,
   policy: BookingPolicy,
 ): string {
-  const holdExpiry = new Date(
-    booking.expectedCheckinAt.getTime() +
-      policy.holdGraceMinutes * MILLISECONDS_PER_MINUTE,
+  const holdExpiry = effectiveHoldExpiry(
+    booking.expectedCheckinAt,
+    policy.holdGraceMinutes,
   );
-  const cancellationDeadline = new Date(
-    booking.expectedCheckinAt.getTime() -
-      policy.cancellationDeadlineMinutes * MILLISECONDS_PER_MINUTE,
+  const selfCancellationDeadline = cancellationDeadline(
+    booking.expectedCheckinAt,
+    policy.cancellationDeadlineMinutes,
   );
   return [
     'Đặt phòng học CafeInn đã được giữ chỗ.',
@@ -190,7 +195,7 @@ function confirmationText(
     `Phòng: ${room.name} (${room.code})`,
     `Từ: ${vietnamStamp(booking.expectedCheckinAt)} đến ${vietnamStamp(booking.expectedCheckoutAt)} (Asia/Ho_Chi_Minh)`,
     `Phòng được giữ đến ${vietnamStamp(holdExpiry)} (${policy.holdGraceMinutes} phút sau giờ bắt đầu).`,
-    `Hủy trước ${vietnamStamp(cancellationDeadline)} (${policy.cancellationDeadlineMinutes} phút trước giờ bắt đầu).`,
+    `Hủy trước ${vietnamStamp(selfCancellationDeadline)} (${policy.cancellationDeadlineMinutes} phút trước giờ bắt đầu).`,
     `Giá ước tính: ${estimate.amount} VND cho ${estimate.billableMinutes} phút.`,
     ROOM_BOOKING_ESTIMATE_NOTE,
   ].join('\n');
@@ -250,20 +255,20 @@ export async function createOnlineRoomBooking(
       channel: 'ONLINE',
       interval,
     });
-    const policy = await readBookingPolicy(tx);
-    return { verified: true as const, created, policy };
+    return { verified: true as const, created };
   });
   if (!outcome.verified) throw verificationError(outcome.verification);
   const deliveryStatus = await sendRoomBookingConfirmation(
-    { created: outcome.created, email: email ?? input.email, policy: outcome.policy },
+    {
+      created: outcome.created,
+      email: email ?? input.email,
+      policy: outcome.created.policy,
+    },
     mailer,
     loggerOverride,
   );
   return {
-    booking: roomBookingView(outcome.created, {
-      now: new Date(),
-      holdGraceMinutes: outcome.policy.holdGraceMinutes,
-    }),
+    booking: onlineRoomBookingView(outcome.created, outcome.created.policy),
     deliveryStatus,
   };
 }

@@ -194,6 +194,7 @@ test('assisted booking response exposes a derived booking code and a labelled es
         minimumDurationMinutes: 60,
         estimated: true,
       },
+      policy: { holdGraceMinutes: 45, cancellationDeadlineMinutes: 120 },
     },
     { now: new Date('2027-01-09T03:00:00.000Z'), holdGraceMinutes: 45 },
   );

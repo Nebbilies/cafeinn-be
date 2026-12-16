@@ -5,6 +5,7 @@ import { transaction } from '../src/database/transaction.ts';
 import { BOOKING_HOLD_GRACE_SETTING_KEY } from '../src/modules/bookings/bookings.constants.ts';
 import { releaseExpiredRoomBookings } from '../src/modules/bookings/bookings.expiry.ts';
 import { hasRoomIntervalConflict } from '../src/modules/rooms/rooms.public.ts';
+import { bookingAudits, seedRoom } from './support/bookings-fixture.ts';
 import { roomsTestDatabaseUrl } from './support/rooms-test-database.ts';
 
 // Explicit runner only; never executed by the ordinary offline *.test.ts suite.
@@ -14,19 +15,6 @@ process.env.DATABASE_URL = target;
 const MINUTE_MS = 60_000;
 type Database = ReturnType<typeof getPrisma>;
 type SeededBooking = { id: number; expectedCheckinAt: Date; expectedCheckoutAt: Date };
-
-function createSweepRoom(db: Database, code: string) {
-  return db.studyRoom.create({
-    data: {
-      code,
-      name: `Sweep Room ${code}`,
-      capacity: 4,
-      hourlyRate: 60_000,
-      minimumDurationMinutes: 30,
-      status: 'ACTIVE',
-    },
-  });
-}
 
 /** Seeds one booking with an explicit status; its stay is placed relative to the sweep's clock. */
 function seedBooking(
@@ -71,17 +59,6 @@ function blocksItsInterval(
   );
 }
 
-/** Audit rows that belong to exactly this booking, not to any other row of the same action. */
-async function releasedAuditsFor(db: Database, bookingId: number) {
-  const rows = await db.auditLog.findMany({
-    where: { action: 'BOOKING_HOLD_RELEASED', entityType: 'room_bookings' },
-    orderBy: { id: 'asc' },
-  });
-  return rows.filter(
-    (row) => (row.entityKey as { id?: number } | null)?.id === bookingId,
-  );
-}
-
 async function readStatus(db: Database, bookingId: number) {
   const booking = await db.roomBooking.findUniqueOrThrow({ where: { id: bookingId } });
   return booking.status;
@@ -98,8 +75,8 @@ test('the hold expiry sweep releases due holds on isolated MySQL', async (contex
   );
   assert.equal(await db.roomBooking.count(), 0);
 
-  const roomA = await createSweepRoom(db, 'T801');
-  const roomB = await createSweepRoom(db, 'T802');
+  const roomA = await seedRoom(db, 'T801', { name: 'Sweep Room T801' });
+  const roomB = await seedRoom(db, 'T802', { name: 'Sweep Room T802' });
 
   const firstDue = await seedBooking(db, {
     roomId: roomA.id,
@@ -177,7 +154,7 @@ test('the hold expiry sweep releases due holds on isolated MySQL', async (contex
 
   // --- 3. Exactly one BOOKING_HOLD_RELEASED audit per release, written as the system ---
   for (const releasedBooking of [firstDue, secondDue, otherRoomDue]) {
-    const audits = await releasedAuditsFor(db, releasedBooking.id);
+    const audits = await bookingAudits(db, 'BOOKING_HOLD_RELEASED', releasedBooking.id);
     assert.equal(audits.length, 1);
     assert.equal(audits[0].employeeId, null);
     const details = audits[0].details as {
@@ -198,7 +175,7 @@ test('the hold expiry sweep releases due holds on isolated MySQL', async (contex
     );
   }
   for (const untouched of [insideGrace, checkedIn, cancelled, alreadyNoShow]) {
-    assert.equal((await releasedAuditsFor(db, untouched.id)).length, 0);
+    assert.equal((await bookingAudits(db, 'BOOKING_HOLD_RELEASED', untouched.id)).length, 0);
   }
 
   // --- 4. The released interval is free again; the checked-in stay and the inside-grace hold
@@ -223,9 +200,9 @@ test('the hold expiry sweep releases due holds on isolated MySQL', async (contex
   assert.equal(await releaseExpiredRoomBookings(), 0);
   assert.equal(await readStatus(db, firstDue.id), 'NO_SHOW');
   assert.equal(await readStatus(db, insideGrace.id), 'HELD');
-  assert.equal((await releasedAuditsFor(db, firstDue.id)).length, 1);
-  assert.equal((await releasedAuditsFor(db, secondDue.id)).length, 1);
-  assert.equal((await releasedAuditsFor(db, otherRoomDue.id)).length, 1);
+  assert.equal((await bookingAudits(db, 'BOOKING_HOLD_RELEASED', firstDue.id)).length, 1);
+  assert.equal((await bookingAudits(db, 'BOOKING_HOLD_RELEASED', secondDue.id)).length, 1);
+  assert.equal((await bookingAudits(db, 'BOOKING_HOLD_RELEASED', otherRoomDue.id)).length, 1);
   assert.equal(await db.roomBooking.count({ where: { status: 'NO_SHOW' } }), 4);
 
   // --- 6. The sweep reads the configured grace, exactly like lazy expiry ---
@@ -243,11 +220,11 @@ test('the hold expiry sweep releases due holds on isolated MySQL', async (contex
   try {
     assert.equal(await releaseExpiredRoomBookings(), 0);
     assert.equal(await readStatus(db, configured.id), 'HELD');
-    assert.equal((await releasedAuditsFor(db, configured.id)).length, 0);
+    assert.equal((await bookingAudits(db, 'BOOKING_HOLD_RELEASED', configured.id)).length, 0);
   } finally {
     await db.systemSetting.delete({ where: { key: BOOKING_HOLD_GRACE_SETTING_KEY } });
   }
   assert.equal(await releaseExpiredRoomBookings(), 1);
   assert.equal(await readStatus(db, configured.id), 'NO_SHOW');
-  assert.equal((await releasedAuditsFor(db, configured.id)).length, 1);
+  assert.equal((await bookingAudits(db, 'BOOKING_HOLD_RELEASED', configured.id)).length, 1);
 });

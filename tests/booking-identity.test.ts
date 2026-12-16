@@ -90,8 +90,12 @@ test('primary forms produce identical identity keys', () => {
   );
 });
 
-test('event booking identity utilities reuse the shared normalisation', () => {
-  assert.equal(eventBookingIdentity.normalizePhone, normalizePhone);
+test('event booking identity utilities keep the shorter legacy phone range', () => {
+  // Event booking still accepts the 7 to 15 digit range it documented before the shared module.
+  assert.equal(eventBookingIdentity.normalizePhone('1234567'), '1234567');
+  assert.equal(eventBookingIdentity.normalizePhone('0901234567'), '84901234567');
+  // Room booking requires at least 10 digits.
+  assert.equal(normalizePhone('1234567'), null);
   assert.equal(eventBookingIdentity.normalizeEmail, normalizeEmail);
   assert.equal(eventBookingIdentity.storedPhoneFormats, storedPhoneFormats);
 });

@@ -40,23 +40,20 @@ export function createStaffAssistedBooking(
   const interval = roomWindowInterval(input.date, input.startTime, input.endTime);
   return bookingTransaction(async (tx) => {
     const actor = await authorizeAnyOf(tx, token, BOOKING_STAFF_PERMISSIONS);
-    const policy = await readBookingPolicy(tx);
-    return roomBookingView(
-      await createHeldRoomBooking(tx, {
-        roomId: input.roomId,
-        contactName: input.contactName,
-        phone: input.phone,
-        email: input.email ?? null,
-        guestCount: input.guestCount,
-        channel: 'STAFF_ASSISTED',
-        interval,
-        employeeId: actor.id,
-      }),
-      {
-        now: new Date(),
-        holdGraceMinutes: policy.holdGraceMinutes,
-      },
-    );
+    const created = await createHeldRoomBooking(tx, {
+      roomId: input.roomId,
+      contactName: input.contactName,
+      phone: input.phone,
+      email: input.email ?? null,
+      guestCount: input.guestCount,
+      channel: 'STAFF_ASSISTED',
+      interval,
+      employeeId: actor.id,
+    });
+    return roomBookingView(created, {
+      now: new Date(),
+      holdGraceMinutes: created.policy.holdGraceMinutes,
+    });
   });
 }
 
