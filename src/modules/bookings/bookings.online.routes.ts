@@ -4,6 +4,15 @@ import { rateLimit } from '../../common/middleware/rate-limit.ts';
 import { sendMail } from '../notifications/mail.service.ts';
 import { ROOM_BOOKING_REQUESTS_PER_MINUTE } from './bookings.online.constants.ts';
 import {
+  roomBookingCancellation,
+  roomBookingManagementConfirmation,
+} from './bookings.customer.schema.ts';
+import {
+  cancelVerifiedRoomBooking,
+  confirmRoomBookingManagement,
+  lookupVerifiedRoomBookings,
+} from './bookings.customer.service.ts';
+import {
   onlineRoomBooking,
   roomBookingChallengeRequest,
 } from './bookings.online.schema.ts';
@@ -12,6 +21,7 @@ import {
   requestRoomBookingChallenge,
   type RoomBookingMailer,
 } from './bookings.online.service.ts';
+import { verifiedRoomBookingEmail } from './bookings.online.verification.ts';
 
 /** Public booking errors: no session is involved, so only origin, input, and state can fail. */
 export const roomBookingOnlineErrorHandler: ErrorRequestHandler = createErrorHandler({
@@ -31,6 +41,9 @@ export const roomBookingOnlineErrorHandler: ErrorRequestHandler = createErrorHan
   VERIFICATION_INVALID:
     'The verification code is wrong, already used, or no longer accepted.',
   VERIFICATION_EXPIRED: 'The verification code has expired. Request a new one.',
+  BOOKING_ACCESS_REQUIRED: 'Verify your booking email to continue.',
+  BOOKING_NOT_FOUND: 'The room booking was not found.',
+  BOOKING_NOT_CANCELLABLE: 'This booking can no longer be cancelled.',
   ROOM_BOOKING_VERIFICATION_UNAVAILABLE:
     'Email verification is currently unavailable.',
   BOOKING_POLICY_INVALID: 'The configured booking policy is invalid.',
@@ -63,6 +76,40 @@ export function roomBookingOnlineRoutes(mailer: RoomBookingMailer = sendMail) {
       .status(201)
       .json(await createOnlineRoomBooking(onlineRoomBooking.parse(req.body), mailer));
   });
+  router.post(
+    '/management',
+    rateLimit(ROOM_BOOKING_REQUESTS_PER_MINUTE.management),
+    async (req, res) => {
+      res.json(
+        await confirmRoomBookingManagement(
+          roomBookingManagementConfirmation.parse(req.body),
+        ),
+      );
+    },
+  );
+  router.post(
+    '/lookup',
+    rateLimit(ROOM_BOOKING_REQUESTS_PER_MINUTE.lookup),
+    async (req, res) => {
+      res.json(
+        await lookupVerifiedRoomBookings(
+          verifiedRoomBookingEmail(req.headers.authorization),
+        ),
+      );
+    },
+  );
+  router.post(
+    '/cancel',
+    rateLimit(ROOM_BOOKING_REQUESTS_PER_MINUTE.cancel),
+    async (req, res) => {
+      res.json(
+        await cancelVerifiedRoomBooking(
+          verifiedRoomBookingEmail(req.headers.authorization),
+          roomBookingCancellation.parse(req.body),
+        ),
+      );
+    },
+  );
   router.use(roomBookingOnlineErrorHandler);
   return router;
 }

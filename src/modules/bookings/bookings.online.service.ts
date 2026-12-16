@@ -166,7 +166,7 @@ export async function consumeRoomBookingCode(
   return 'VERIFIED';
 }
 
-function verificationError(outcome: RoomBookingCodeOutcome): ApiError {
+export function verificationError(outcome: RoomBookingCodeOutcome): ApiError {
   return outcome === 'EXPIRED'
     ? new ApiError(400, 'VERIFICATION_EXPIRED')
     : new ApiError(400, 'VERIFICATION_INVALID');

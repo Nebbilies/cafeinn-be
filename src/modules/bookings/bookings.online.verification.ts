@@ -1,4 +1,5 @@
 import { createHmac, randomInt, timingSafeEqual } from 'node:crypto';
+import { z } from 'zod';
 import { ApiError } from '../../common/api-error.ts';
 import { normalizeEmail } from '../../common/booking-identity.ts';
 import { resourceIdValue } from '../../common/schemas/resource-id.schema.ts';
@@ -7,6 +8,7 @@ import {
   ROOM_BOOKING_CHALLENGE_LABEL,
   ROOM_BOOKING_CODE_LABEL,
   ROOM_BOOKING_HASH_PREFIX,
+  ROOM_BOOKING_MANAGEMENT_DURATION_MS,
   ROOM_BOOKING_OTP_DIGITS,
 } from './bookings.online.constants.ts';
 
@@ -86,4 +88,74 @@ export function roomBookingChallengeId(
   if (!id.success || !/^[1-9]\d*$/.test(idPart)) return null;
   const expected = sign(secret, ROOM_BOOKING_CHALLENGE_LABEL, idPart);
   return matchesDigest(signature, expected) ? id.data : null;
+}
+
+/** Domain label of the short-lived management token a verified address receives. */
+export const ROOM_BOOKING_ACCESS_LABEL = 'room-booking-management';
+
+const roomBookingAccessClaims = z.strictObject({
+  email: z.email().max(100),
+  expiresAt: z.int().positive(),
+});
+
+const ROOM_BOOKING_ACCESS_PATTERN = /^Bearer ([A-Za-z0-9_-]{1,400})\.([a-f0-9]{64})$/i;
+
+function roomBookingAccessRequired(): ApiError {
+  return new ApiError(
+    401,
+    'BOOKING_ACCESS_REQUIRED',
+    'Verify your booking email to continue.',
+  );
+}
+
+/**
+ * Exchanges a verified address for one short-lived bearer token. The token carries the normalized
+ * email and its expiry, signed with the room domain: a lookup or cancellation never accepts a
+ * token minted for another purpose or another key.
+ */
+export function issueRoomBookingAccess(email: string): {
+  accessToken: string;
+  expiresAt: string;
+} {
+  const verifiedEmail = normalizeEmail(email);
+  if (verifiedEmail === null) throw new ApiError(400, 'INVALID_INPUT');
+  const expiresAt = Date.now() + ROOM_BOOKING_MANAGEMENT_DURATION_MS;
+  const payload = Buffer.from(
+    JSON.stringify({ email: verifiedEmail, expiresAt }),
+    'utf8',
+  ).toString('base64url');
+  const signature = sign(roomBookingSecret(), ROOM_BOOKING_ACCESS_LABEL, payload);
+  return {
+    accessToken: `${payload}.${signature}`,
+    expiresAt: new Date(expiresAt).toISOString(),
+  };
+}
+
+/**
+ * Reads the verified email from a management token. A missing, malformed, mis-signed, or expired
+ * token is refused as `401 BOOKING_ACCESS_REQUIRED`; the caller learns nothing about bookings.
+ */
+export function verifiedRoomBookingEmail(header: string | undefined): string {
+  const match = ROOM_BOOKING_ACCESS_PATTERN.exec(header ?? '');
+  if (!match) throw roomBookingAccessRequired();
+  const [, payload, signature] = match;
+  if (
+    !matchesDigest(
+      signature,
+      sign(roomBookingSecret(), ROOM_BOOKING_ACCESS_LABEL, payload),
+    )
+  ) {
+    throw roomBookingAccessRequired();
+  }
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+  } catch {
+    throw roomBookingAccessRequired();
+  }
+  const claims = roomBookingAccessClaims.safeParse(decoded);
+  if (!claims.success || claims.data.expiresAt <= Date.now()) {
+    throw roomBookingAccessRequired();
+  }
+  return claims.data.email;
 }

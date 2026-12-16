@@ -10,8 +10,18 @@ import {
   ROOM_BOOKING_STATUSES,
 } from '../modules/bookings/bookings.constants.ts';
 import {
+  roomBookingCancellation,
+  roomBookingManagementConfirmation,
+} from '../modules/bookings/bookings.customer.schema.ts';
+import type {
+  RoomBookingAccess,
+  RoomBookingCustomerLookup,
+} from '../modules/bookings/bookings.customer.service.ts';
+import type { CustomerRoomBookingView } from '../modules/bookings/bookings.customer.presenter.ts';
+import {
   ROOM_BOOKING_BODY_LIMIT_BYTES,
   ROOM_BOOKING_DELIVERY_STATUSES,
+  ROOM_BOOKING_MANAGEMENT_DURATION_MINUTES,
   ROOM_BOOKING_OTP_ATTEMPTS,
   ROOM_BOOKING_OTP_DURATION_MINUTES,
 } from '../modules/bookings/bookings.online.constants.ts';
@@ -131,6 +141,43 @@ const roomBookingReceipt: z.ZodType<RoomBookingReceipt> = z.object({
     .describe('Result of the confirmation email sent after the booking committed.'),
 });
 
+/** The public bearer scheme a verified customer uses for lookup and self-cancellation. */
+export const roomBookingSecuritySchemes = {
+  roomBookingBearer: { type: 'http', scheme: 'bearer' },
+} as const;
+
+const roomBookingAccessOutput: z.ZodType<RoomBookingAccess> = z.object({
+  accessToken: z
+    .string()
+    .describe('Short-lived bearer token bound to the verified email.'),
+  expiresAt: z
+    .iso.datetime()
+    .describe('Instant the management token stops being accepted.'),
+});
+
+const customerBookingOutput: z.ZodType<CustomerRoomBookingView> = z.object({
+  bookingCode: z
+    .string()
+    .regex(BOOKING_CODE_PATTERN)
+    .describe('Counter-readable reference derived from the booking ID, for example `DP007`.'),
+  roomId: z.int(),
+  roomCode: z.string(),
+  roomName: z.string(),
+  guestCount: z.int().min(1).max(MAX_BOOKING_GUEST_COUNT),
+  status: z.enum(ROOM_BOOKING_STATUSES),
+  expectedCheckinAt: z.iso.datetime(),
+  expectedCheckoutAt: z.iso.datetime(),
+  cancellationDeadlineAt: z
+    .iso.datetime()
+    .describe('Instant after which this booking can no longer be cancelled online.'),
+  createdAt: z.iso.datetime(),
+});
+
+const customerLookupOutput: z.ZodType<RoomBookingCustomerLookup> = z.object({
+  email: z.email().describe('The verified address these bookings belong to.'),
+  bookings: z.array(customerBookingOutput),
+});
+
 const bookingCreateErrorDescriptions: Record<number, string> = {
   400: 'Invalid request body or interval (INVALID_INPUT).',
   401: 'Authentication session required or expired (SESSION_REQUIRED).',
@@ -196,6 +243,87 @@ export const bookingPaths = {
           422: 'Study room is not ACTIVE, for example in maintenance (ROOM_UNAVAILABLE).',
           429: 'Too many booking requests from this caller within the current minute (RATE_LIMITED).',
           500: 'A stored booking policy value (BOOKING_POLICY_INVALID) or room rounding policy value (ROOM_POLICY_INVALID) is invalid.',
+          503: 'Room booking email verification is not configured (ROOM_BOOKING_VERIFICATION_UNAVAILABLE).',
+        }),
+      },
+    },
+  },
+  '/api/v1/public/room-bookings/management': {
+    post: {
+      tags: ['Bookings'],
+      summary: 'Exchange a verified room booking email code for a management token',
+      description:
+        `Consumes a study-room booking verification code and returns a short-lived bearer token bound to the verified email. The submitted challenge and code are the same pair the online creation flow consumes, so a code is single-use across both flows. The token is valid for ${ROOM_BOOKING_MANAGEMENT_DURATION_MINUTES} minutes and authorizes \`lookup\` and \`cancel\` for exactly that address. Anonymous; a foreign origin is rejected with 403 ORIGIN_REJECTED and requests are rate-limited per caller address.`,
+      security: [],
+      requestBody: {
+        required: true,
+        content: jsonContent(roomBookingManagementConfirmation, 'input'),
+      },
+      responses: {
+        '200': {
+          description:
+            'Management token bound to the verified email and its expiry.',
+          content: jsonContent(roomBookingAccessOutput),
+        },
+        ...errorResponses([400, 403, 413, 429, 503], {
+          400: 'Invalid request body (INVALID_INPUT), a wrong, used, or attempt-exhausted code (VERIFICATION_INVALID), or an expired code (VERIFICATION_EXPIRED). No token is issued.',
+          403: 'Foreign origin (ORIGIN_REJECTED).',
+          413: `REQUEST_TOO_LARGE. Maximum JSON body size is ${ROOM_BOOKING_BODY_LIMIT_BYTES} bytes.`,
+          429: 'Too many management requests from this caller within the current minute (RATE_LIMITED).',
+          503: 'Room booking email verification is not configured (ROOM_BOOKING_VERIFICATION_UNAVAILABLE).',
+        }),
+      },
+    },
+  },
+  '/api/v1/public/room-bookings/lookup': {
+    post: {
+      tags: ['Bookings'],
+      summary: 'List room bookings for the verified email',
+      description:
+        'Lists every study-room booking whose stored email is the address proven by the bearer token, ordered by booked start with the booking ID as the unique tie-breaker. Each item carries the derived booking code, the room, the stay, and `cancellationDeadlineAt`, the instant self-cancellation closes. Representative contacts are never part of this shape, and a booking that belongs to another address is invisible: the response is indistinguishable from one with no bookings. Requires the management token issued by `/verification` plus `/management`; a missing or expired token answers 401 BOOKING_ACCESS_REQUIRED. Anonymous apart from the token; a foreign origin is rejected with 403 ORIGIN_REJECTED and requests are rate-limited per caller address.',
+      security: [{ roomBookingBearer: [] }],
+      responses: {
+        '200': {
+          description:
+            "The verified address and its bookings, each with its derived `bookingCode` and cancellation deadline.",
+          content: jsonContent(customerLookupOutput),
+        },
+        ...errorResponses([401, 403, 429, 500, 503], {
+          401: 'A management token is required, malformed, mis-signed, or expired (BOOKING_ACCESS_REQUIRED).',
+          403: 'Foreign origin (ORIGIN_REJECTED).',
+          429: 'Too many lookup requests from this caller within the current minute (RATE_LIMITED).',
+          500: 'A stored booking policy value is invalid (BOOKING_POLICY_INVALID).',
+          503: 'Room booking email verification is not configured (ROOM_BOOKING_VERIFICATION_UNAVAILABLE).',
+        }),
+      },
+    },
+  },
+  '/api/v1/public/room-bookings/cancel': {
+    post: {
+      tags: ['Bookings'],
+      summary: 'Cancel an own study-room booking before its deadline',
+      description:
+        'Cancels one `HELD` booking that carries the verified email, addressed by its derived `bookingCode` or its `bookingId` (exactly one). The cancellation is allowed strictly before the configured cancellation deadline, derived from the booking start and the stored booking policy; the interval is released for a new booking immediately. The booking row is locked, so a repeated cancellation returns the already-cancelled result with no second `BOOKING_CANCELLED` audit row and no refund effect, because nothing was prepaid. A `CHECKED_IN` booking is refused with `409 BOOKING_NOT_CANCELLABLE` and points the caller to the check-out flow; a `HELD` booking at or after its cancellation deadline is refused with the same code but a distinct message citing the missed deadline, never check-out. A booking owned by another address answers exactly like a missing one: `404 BOOKING_NOT_FOUND`. Requires the management token issued by `/verification` plus `/management`; a missing or expired token answers 401 BOOKING_ACCESS_REQUIRED. Anonymous apart from the token; a foreign origin is rejected with 403 ORIGIN_REJECTED and requests are rate-limited per caller address.',
+      security: [{ roomBookingBearer: [] }],
+      requestBody: {
+        required: true,
+        content: jsonContent(roomBookingCancellation, 'input'),
+      },
+      responses: {
+        '200': {
+          description:
+            'The cancelled booking with its derived `bookingCode`; a repeated cancellation returns the same result.',
+          content: jsonContent(customerBookingOutput),
+        },
+        ...errorResponses([400, 401, 403, 404, 409, 413, 429, 500, 503], {
+          400: 'Invalid body, or neither a canonical `bookingCode` nor a `bookingId` was supplied (INVALID_INPUT).',
+          401: 'A management token is required, malformed, mis-signed, or expired (BOOKING_ACCESS_REQUIRED).',
+          403: 'Foreign origin (ORIGIN_REJECTED).',
+          404: 'No booking with that code or ID belongs to the verified email (BOOKING_NOT_FOUND).',
+          409: 'The booking is checked in and must end through the check-out flow, is no longer held, or is at or past its cancellation deadline (BOOKING_NOT_CANCELLABLE); the messages differ so the caller can tell them apart.',
+          413: `REQUEST_TOO_LARGE. Maximum JSON body size is ${ROOM_BOOKING_BODY_LIMIT_BYTES} bytes.`,
+          429: 'Too many cancellation requests from this caller within the current minute (RATE_LIMITED).',
+          500: 'A stored booking policy value is invalid (BOOKING_POLICY_INVALID).',
           503: 'Room booking email verification is not configured (ROOM_BOOKING_VERIFICATION_UNAVAILABLE).',
         }),
       },
