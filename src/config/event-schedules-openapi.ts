@@ -54,7 +54,7 @@ const errorDescriptions = {
   401: "Staff session required. Code SESSION_REQUIRED.",
   403: "Permission or staff request origin rejected. Codes FORBIDDEN, ORIGIN_REJECTED.",
   404: "Program or scoped resource not found.",
-  409: "State or revision conflict, missing music cutoff, or failed checklist. PROGRAM_NOT_ELIGIBLE indicates an ended or cancelled program. PROGRAM_REVISION_LIMIT indicates an exhausted program revision. NOTIFICATION_SUPERSEDED indicates an obsolete publication notice.",
+  409: "State or revision conflict, missing music cutoff, or failed checklist. DRAFT_OWNER_CHANGED indicates that the authenticated staff account differs from the retained draft owner. PROGRAM_NOT_ELIGIBLE indicates an ended or cancelled program. PROGRAM_REVISION_LIMIT indicates an exhausted program revision. NOTIFICATION_SUPERSEDED indicates an obsolete publication notice.",
   413: "The request body exceeds the size limit.",
   422: "An interval, slot identity, program area, or matching proposal is invalid.",
   500: "An unexpected error occurred.",
@@ -64,7 +64,7 @@ function operation(
   operationId: string, summary: string, output: z.ZodType,
   options: { input?: z.ZodType; created?: boolean; optionalBody?: boolean; public?: boolean;
     page?: boolean; pathId?: "versionId" | "notificationId"; mutation?: boolean;
-    notFound?: string; maxBodyBytes?: number; image?: boolean } = {},
+    notFound?: string; maxBodyBytes?: number; imageFieldsDescription?: string } = {},
 ) {
   const parameters: Record<string, unknown>[] = ["programId", ...(options.pathId ? [options.pathId] : [])]
     .map((name) => ({ name, in: "path", required: true, schema: { type: "integer", minimum: 1, maximum: MAX_SIGNED_INT } }));
@@ -81,7 +81,7 @@ function operation(
     ...(options.public ? { security: [] } : { description: "Requires events.manage.", security: [{ staffCookie: [] }] }),
     ...(options.input && { requestBody: {
       required: !options.optionalBody,
-      content: { ...json(options.input, "input"), ...(options.image && imageMultipartContent) },
+      content: { ...json(options.input, "input"), ...(options.imageFieldsDescription && imageMultipartContent(options.imageFieldsDescription)) },
       ...(options.maxBodyBytes && { description: "Maximum JSON body size in bytes is " + options.maxBodyBytes + "." }),
     } }),
     responses: {
@@ -90,7 +90,7 @@ function operation(
         description: code === 404 && options.notFound ? options.notFound : errorDescriptions[code],
         content: json(errorEnvelope),
       }])),
-      ...(options.image && Object.fromEntries(Object.entries(imageErrorDescriptions).map(([code, description]) => [code, { description, content: json(errorEnvelope) }]))),
+      ...(options.imageFieldsDescription && Object.fromEntries(Object.entries(imageErrorDescriptions).map(([code, description]) => [code, { description, content: json(errorEnvelope) }]))),
     },
   };
 }
@@ -107,7 +107,9 @@ export const eventSchedulePaths = {
   },
   [version]: { get: operation("getScheduleVersion", "Read a schedule version", detail, scoped) },
   [version + "/draft"]: { put: operation("saveScheduleDraft", "Replace the latest draft contents", detail, {
-    ...scoped, input: saveDraft, mutation: true, maxBodyBytes: MAX_SCHEDULE_DRAFT_BODY_BYTES, image: true,
+    ...scoped, input: saveDraft, mutation: true, maxBodyBytes: MAX_SCHEDULE_DRAFT_BODY_BYTES,
+    imageFieldsDescription: "JSON encoded draft fields using the same schema as the JSON request, including required ownerAccountId. " +
+      "The ownerAccountId must match the authenticated staff account. Leave snapshot.program.coverImageUrl unset or null when sending a file.",
   }) },
   [version + "/checklist"]: { get: operation("getScheduleChecklist", "Review BM14 conditions and blocking reasons", z.strictObject({
     versionId: id, items: z.array(checklistItem), canFinalize: z.boolean(), canPublish: z.boolean(),
