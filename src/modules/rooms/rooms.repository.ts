@@ -597,8 +597,9 @@ export async function listRoomBusyIntervalRows(
       bookingId: rental.roomBookingId,
       rentalId: rental.id,
       startsAt: rental.checkedInAt,
-      endsAt:
-        rental.expectedCheckoutAt > now ? rental.expectedCheckoutAt : now,
+      endsAt: new Date(
+        Math.max(rental.expectedCheckoutAt.getTime(), now.getTime()),
+      ),
       contactName: rental.contactName ?? rental.roomBooking?.contactName ?? null,
       phone: rental.phone ?? rental.roomBooking?.phone ?? null,
     })),

@@ -1802,7 +1802,7 @@ test('study-room availability and interval conflict seam on isolated MySQL', asy
   const serviceable = await transaction((tx) =>
     findRoomAvailability(tx, { interval: dayInterval, guestCount: 3, now }),
   );
-  const listedCodes = serviceable.map((room) => room.code);
+  const listedCodes = new Set(serviceable.map((room) => room.code));
   for (const code of [
     'R201',
     'R202',
@@ -1814,10 +1814,10 @@ test('study-room availability and interval conflict seam on isolated MySQL', asy
     'R208',
     'R209',
   ]) {
-    assert.ok(listedCodes.includes(code), `expected ${code} in the serviceable list`);
+    assert.ok(listedCodes.has(code), `expected ${code} in the serviceable list`);
   }
   for (const code of ['R210', 'R211', 'R212', 'R213']) {
-    assert.equal(listedCodes.includes(code), false, `unexpected ${code} in the serviceable list`);
+    assert.equal(listedCodes.has(code), false, `unexpected ${code} in the serviceable list`);
   }
   // A room with effective busy intervals still lists; window filtering belongs to the lookup layer.
   const listedHeld = serviceable.find((room) => room.code === 'R202');

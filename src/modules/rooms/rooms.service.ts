@@ -150,9 +150,6 @@ export type RoomAvailabilityRoomFields = {
   estimate: RoomEstimate | null;
 };
 
-/** One room of the anonymous availability calendar: no contact fields and no stay identifiers. */
-export type PublicRoomAvailabilityItem = RoomAvailabilityRoomFields;
-
 /** An occupying stay as the assisted-booking screen sees it, with the occupant's representative contact. */
 export type StaffRoomBusyInterval = {
   kind: RoomBusyIntervalKind;
@@ -196,7 +193,7 @@ type RoomAvailabilityEnvelope<Item> = {
 };
 
 export type PublicRoomAvailabilityResponse =
-  RoomAvailabilityEnvelope<PublicRoomAvailabilityItem>;
+  RoomAvailabilityEnvelope<RoomAvailabilityRoomFields>;
 export type StaffRoomAvailabilityResponse =
   RoomAvailabilityEnvelope<StaffRoomAvailabilityItem>;
 
