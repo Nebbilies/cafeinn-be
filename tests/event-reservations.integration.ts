@@ -24,7 +24,7 @@ type HttpResult = { status: number; body: {
   challenge: string;
   accessToken: string;
   expiresAt: string;
-  booking: { bookingCode: string; bookingId: number; heldGuestCount: number };
+  booking: { bookingCode: string; bookingId: number; status: string; heldGuestCount: number; canCancel: boolean; cancellationReason: string | null };
   deliveryStatus: string;
   currentTerms: { surchargePerPerson: number; termsToken: string };
   items: { bookingCode: string; bookingId: number; deliveryStatus: string | null }[];
@@ -350,6 +350,50 @@ test("BL-052 reservations use the published program and enforce the shared capac
     }
   });
 
+  await context.test("the online receipt uses the clock after confirmation delivery", async (testContext) => {
+    const beforeCutoff = Date.now();
+    const cutoff = beforeCutoff + 1000;
+    testContext.mock.timers.enable({ apis: ["Date"], now: beforeCutoff });
+    const event = await fixture("Confirmation crosses cancellation cutoff", 8, new Date(cutoff));
+    const booking = { ...await intent(event.id), email: "confirmation-cutoff@example.test" };
+    const proof = await codeFor({ action: "CREATE", programId: event.id, booking });
+    confirmationOverride = async () => { testContext.mock.timers.setTime(cutoff); };
+    try {
+      const created = await post(publicProgram(event.id) + "/bookings", { ...booking, ...proof });
+      assert.equal(created.status, 201, JSON.stringify(created.body));
+      assert.equal(created.body.deliveryStatus, "SENT");
+      assert.equal(created.body.booking.canCancel, false);
+      assert.equal(created.body.booking.cancellationReason, "BOOKING_CANCELLATION_CLOSED");
+      assert.ok(created.body.accessToken);
+    } finally {
+      confirmationOverride = undefined;
+    }
+  });
+
+  await context.test("the online receipt reports an expired hold when confirmation delivery crosses its deadline", async (testContext) => {
+    testContext.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const event = await fixture("Confirmation crosses hold expiry");
+    const booking = { ...await intent(event.id), email: "confirmation-hold-expiry@example.test" };
+    const proof = await codeFor({ action: "CREATE", programId: event.id, booking });
+    confirmationOverride = async () => {
+      const committed = await db.eventBooking.findFirstOrThrow({ where: { specialEventId: event.id } });
+      assert.equal(committed.status, "HELD");
+      assert.ok(committed.holdUntil.getTime() > Date.now());
+      testContext.mock.timers.setTime(committed.holdUntil.getTime() + 1);
+    };
+    try {
+      const created = await post(publicProgram(event.id) + "/bookings", { ...booking, ...proof });
+      assert.equal(created.status, 201, JSON.stringify(created.body));
+      assert.equal(created.body.deliveryStatus, "SENT");
+      assert.equal(created.body.booking.status, "HOLD_EXPIRED");
+      assert.equal(created.body.booking.heldGuestCount, 0);
+      assert.equal(created.body.booking.canCancel, false);
+      assert.equal(created.body.booking.cancellationReason, "BOOKING_HOLD_UNAVAILABLE");
+    } finally {
+      confirmationOverride = undefined;
+    }
+  });
+
   await context.test("the online booking credential cannot self-cancel after the cutoff", async () => {
     const event = await fixture("Guest cancellation cutoff", 8, new Date(Date.now() - 1000));
     const booking = { ...await intent(event.id), email: "past-cutoff@example.test" };
@@ -401,7 +445,7 @@ test("BL-052 reservations use the published program and enforce the shared capac
   await context.test("staff create, legacy contacts, scoped lookup and cancellation after the guest deadline", async () => {
     const event = await fixture("Staff", 8, new Date(Date.now() - 1000));
     const another = await fixture("Different event");
-    const legacy = await addBooking(event.id, { guests: 1, email: " Legacy@example.test ", phone: "840901234567" });
+    const legacy = await addBooking(event.id, { guests: 1, email: " Legacy@example.test ", phone: "8400901234567" });
     const path = staffBookings(event.id);
     const request = { ...await intent(event.id), guestConfirmed: true };
     error(await post(path, request, sales), 403, "FORBIDDEN");
@@ -422,6 +466,7 @@ test("BL-052 reservations use the published program and enforce the shared capac
     assert.equal(cancelled.body.status, "CANCELLED");
     const replacement = await post(path, { ...request, email: "LEGACY@example.test" }, staff);
     assert.equal(replacement.status, 201, JSON.stringify(replacement.body));
+    error(await post(path, { ...request, phone: "+84 00090 123 4567" }, staff), 409, "EVENT_BOOKING_DUPLICATE");
     const audit = await db.auditLog.findFirstOrThrow({ where: { action: "BOOKING_CANCELLED", employeeId: operators[0].id } });
     assert.deepEqual(audit.entityKey, { id: legacy.id });
   });

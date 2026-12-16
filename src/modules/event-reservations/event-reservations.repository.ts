@@ -52,7 +52,10 @@ function searchCondition(search: Search) {
     return Prisma.sql`
       CAST(LOWER(REGEXP_REPLACE(email, '^[[:space:]]+|[[:space:]]+$', '')) AS BINARY) = CAST(${search.value} AS BINARY)
     `;
-  return Prisma.sql`REGEXP_REPLACE(phone, '[[:space:]().-]', '') IN (${Prisma.join(storedPhoneFormats(search.value))})`;
+  return Prisma.sql`
+    REGEXP_REPLACE(REGEXP_REPLACE(phone, '[[:space:]().-]', ''), '^([+]|00)?840+', '84')
+    IN (${Prisma.join(storedPhoneFormats(search.value))})
+  `;
 }
 
 export async function findBookingPage(

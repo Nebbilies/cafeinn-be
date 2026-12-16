@@ -21,16 +21,12 @@ export function normalizePhone(value: string | null | undefined) {
   if (compact.startsWith("+")) digits = compact.slice(1);
   else if (compact.startsWith("00")) digits = compact.slice(2);
   else if (compact.startsWith("0")) digits = `84${compact.slice(1)}`;
-  if (digits.startsWith("840")) digits = `84${digits.slice(3)}`;
+  digits = digits.replace(/^840+/, "84");
   return /^[1-9]\d{6,14}$/.test(digits) ? digits : null;
 }
 
 export function storedPhoneFormats(phone: string) {
   const formats = [phone, `+${phone}`, `00${phone}`];
-  if (phone.startsWith("84")) {
-    const local = `0${phone.slice(2)}`;
-    const internationalWithTrunk = `84${local}`;
-    formats.push(local, internationalWithTrunk, `+${internationalWithTrunk}`, `00${internationalWithTrunk}`);
-  }
+  if (phone.startsWith("84")) formats.push(`0${phone.slice(2)}`);
   return formats;
 }

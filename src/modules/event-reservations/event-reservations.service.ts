@@ -91,15 +91,16 @@ async function book(tx: Transaction, program: Program, input: BookingInput, now:
 }
 
 export async function createOnlineBooking(programId: number, input: OnlineCreation, mailer = sendMail) {
-  const result = await bookingTransaction(async (tx) => {
+  const row = await bookingTransaction(async (tx) => {
     const program = await publishedBookingProgram(tx, programId, "WRITE");
     const now = await consumeBookingCode(tx, creationProof(programId, input), input);
     if (!now) return null;
-    return { row: await book(tx, program, input, now), now };
+    return book(tx, program, input, now);
   });
-  if (!result) throw invalidBookingCode();
-  const deliveryStatus = await sendAndRecordConfirmation(result.row, mailer);
-  return { booking: bookingView(result.row, result.now), deliveryStatus, ...issueBookingAccess(input.email) };
+  if (!row) throw invalidBookingCode();
+  const deliveryStatus = await sendAndRecordConfirmation(row, mailer);
+  const receiptTime = new Date();
+  return { booking: bookingView(row, receiptTime), deliveryStatus, ...issueBookingAccess(input.email) };
 }
 
 export async function createStaffBooking(token: string, programId: number, input: StaffCreation, mailer = sendMail) {

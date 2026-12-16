@@ -35,6 +35,10 @@ test("event booking references and phone normalization follow the agreed formats
   assert.equal(normalizePhone("+84 (0) 90 123 4567"), "84901234567");
   assert.equal(normalizePhone("0084 (0) 90 123 4567"), "84901234567");
   assert.equal(normalizePhone("840901234567"), "84901234567");
+  const canonical = normalizePhone("+84 00090 123 4567");
+  assert.equal(canonical, "84901234567");
+  assert.equal(normalizePhone(canonical), canonical);
+  assert.equal(normalizePhone("0084 00090 123 4567"), canonical);
   assert.equal(normalizePhone("+44 (0) 123456789"), null);
   assert.equal(normalizePhone(null), null);
   assert.equal(guestLookup.safeParse({ page: 2147483647, pageSize: 50 }).success, false);
