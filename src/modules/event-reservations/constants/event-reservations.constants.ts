@@ -29,3 +29,4 @@ export const CANCELLATION_BLOCKS = [
   "BOOKING_HOLD_UNAVAILABLE", "BOOKING_CANCELLATION_CLOSED",
 ] as const;
 export const DELIVERY_STATES = ["SENT", "FAILED", "UNCERTAIN", "NO_EMAIL"] as const;
+export const BOOKING_DELIVERY_ENTITY = "EventBookingDelivery";

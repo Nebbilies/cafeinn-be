@@ -2,7 +2,7 @@ import { z } from "zod";
 import { MAX_SIGNED_INT, MAX_UNSIGNED_SMALLINT } from "../../common/constants/database-limits.constants.ts";
 import { paginationParameters, validPageOffset } from "../../common/pagination.ts";
 import { resourceIdValue } from "../../common/schemas/resource-id.schema.ts";
-import { BOOKING_CODE_MIN_DIGITS, BOOKING_CODE_PREFIX, OTP_DIGITS } from "./constants/event-reservations.constants.ts";
+import { BOOKING_CODE_MIN_DIGITS, BOOKING_CODE_PREFIX, DELIVERY_STATES, OTP_DIGITS } from "./constants/event-reservations.constants.ts";
 import { bookingCode, bookingId, normalizePhone } from "./utils/booking-identity.ts";
 
 const maxBookingIdDigits = String(MAX_SIGNED_INT).length;
@@ -15,6 +15,8 @@ export const bookingCodeInput = z.string().regex(bookingCodePattern).refine((cod
 }, "Use the booking reference shown on the receipt.");
 
 export const bookingEmail = z.string().trim().toLowerCase().pipe(z.email().max(100));
+export const confirmationAttemptStatus = z.enum(DELIVERY_STATES).exclude(["NO_EMAIL"]);
+export type ConfirmationAttemptStatus = z.output<typeof confirmationAttemptStatus>;
 const phone = z.string().trim().min(7).max(32).refine((value) => normalizePhone(value) !== null, "Use a valid phone number.");
 const bookingIntent = z.strictObject({
   contactName: z.string().trim().min(1).max(100),

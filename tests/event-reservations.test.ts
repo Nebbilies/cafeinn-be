@@ -80,6 +80,12 @@ test("event booking routes enforce origin, guest access, strict input, staff ses
     .responses["201"].content["application/json"].schema;
   assert.ok(onlineReceipt.required.includes("accessToken"));
   assert.ok(onlineReceipt.required.includes("expiresAt"));
+  assert.deepEqual(onlineReceipt.properties.deliveryStatus.enum, ["SENT", "FAILED", "UNCERTAIN", "NO_EMAIL"]);
+  for (const path of [publicRoot + "/lookup", "/api/v1/programs/{programId}/bookings/lookup"]) {
+    const item = docs.paths[path].post.responses["200"].content["application/json"].schema.properties.items.items;
+    assert.ok(item.required.includes("deliveryStatus"));
+    assert.ok(item.properties.deliveryStatus.nullable);
+  }
   assert.deepEqual(guestOperation.security, [{ eventBookingBearer: [] }]);
   assert.ok(staffOperation.responses["201"].content["application/json"].schema);
   assert.ok(staffOperation.responses["409"].content["application/json"].schema);

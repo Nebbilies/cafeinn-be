@@ -1,10 +1,12 @@
+import { audit } from "../../common/audit/audit.ts";
 import { pageOffset } from "../../common/pagination.ts";
 import type { Transaction } from "../../database/transaction.ts";
 import { Prisma } from "../../generated/prisma/client.ts";
 import { storedPhoneFormats } from "./utils/booking-identity.ts";
 import {
-  ACTIVE_HOLD_STATES, RECONCILIATION_BOOKING_LIMIT, RECONCILIATION_EVENT_LIMIT,
+  ACTIVE_HOLD_STATES, BOOKING_DELIVERY_ENTITY, RECONCILIATION_BOOKING_LIMIT, RECONCILIATION_EVENT_LIMIT,
 } from "./constants/event-reservations.constants.ts";
+import { confirmationAttemptStatus, type ConfirmationAttemptStatus } from "./event-reservations.schema.ts";
 
 const attendance = {
   select: { eventCheckIns: { select: { guestCount: true } } },
@@ -74,6 +76,48 @@ export async function findBookingPage(
     orderBy: [{ createdAt: "desc" }, { id: "desc" }],
   });
   return { rows, total: Number(counts[0]?.total ?? 0) };
+}
+
+export function recordBookingDelivery(
+  tx: Transaction,
+  bookingId: number,
+  details: { deliveryStatus: ConfirmationAttemptStatus; startedAt: string },
+  employeeId?: number,
+) {
+  return audit(tx, {
+    action: "RECORD_UPDATED",
+    entityType: BOOKING_DELIVERY_ENTITY,
+    entityKey: { bookingId },
+    details,
+    employeeId,
+  });
+}
+
+export async function latestBookingDeliveryStatuses(tx: Transaction, bookingIds: number[]) {
+  const statuses = new Map<number, ConfirmationAttemptStatus>();
+  if (bookingIds.length === 0) return statuses;
+
+  const bookingId = Prisma.sql`CAST(JSON_UNQUOTE(JSON_EXTRACT(entity_key, '$.bookingId')) AS UNSIGNED)`;
+  const rows = await tx.$queryRaw<{ bookingId: bigint; deliveryStatus: unknown }[]>`
+    SELECT bookingId, deliveryStatus
+    FROM (
+      SELECT ${bookingId} AS bookingId,
+        JSON_UNQUOTE(JSON_EXTRACT(details, '$.deliveryStatus')) AS deliveryStatus,
+        ROW_NUMBER() OVER (
+          PARTITION BY ${bookingId}
+          ORDER BY JSON_UNQUOTE(JSON_EXTRACT(details, '$.startedAt')) DESC, id DESC
+        ) AS delivery_rank
+      FROM audit_logs
+      WHERE entity_type = ${BOOKING_DELIVERY_ENTITY} AND action = 'RECORD_UPDATED'
+        AND ${bookingId} IN (${Prisma.join(bookingIds)})
+    ) AS ranked_deliveries
+    WHERE delivery_rank = 1
+  `;
+  for (const row of rows) {
+    const parsed = confirmationAttemptStatus.safeParse(row.deliveryStatus);
+    if (parsed.success) statuses.set(Number(row.bookingId), parsed.data);
+  }
+  return statuses;
 }
 
 function reconciliationCandidates(now: Date, concluded: boolean): Prisma.EventBookingWhereInput {

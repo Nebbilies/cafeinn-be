@@ -27,7 +27,7 @@ type HttpResult = { status: number; body: {
   booking: { bookingCode: string; bookingId: number; heldGuestCount: number };
   deliveryStatus: string;
   currentTerms: { surchargePerPerson: number; termsToken: string };
-  items: { bookingCode: string; bookingId: number }[];
+  items: { bookingCode: string; bookingId: number; deliveryStatus: string | null }[];
   pagination: { totalItems: number };
   heldGuestCount: number;
   status: string;
@@ -106,11 +106,13 @@ test("BL-052 reservations use the published program and enforce the shared capac
 
   const emails: { to: string; subject: string; text: string }[] = [];
   let failConfirmation = false;
+  let confirmationOverride: (() => Promise<void>) | undefined;
   const base = await serve(createApp({
     trustedProxyIp: "127.0.0.1",
     bookingMailer: async (mail) => {
       if (failConfirmation && mail.subject.includes("SK-"))
         throw Object.assign(new Error("Test SMTP refusal"), { code: "ECONNREFUSED" });
+      if (mail.subject.includes("SK-")) await confirmationOverride?.();
       emails.push(mail);
     },
   }), context);
@@ -228,7 +230,7 @@ test("BL-052 reservations use the published program and enforce the shared capac
     assert.equal(created.status, 201, JSON.stringify(created.body));
     assert.equal(created.body.deliveryStatus, "FAILED");
     assert.equal(created.body.booking.heldGuestCount, 1);
-    const { phone: storedPhone } = await db.eventBooking.findFirstOrThrow({ where: { specialEventId: event.id } });
+    const { id: bookingRowId, phone: storedPhone } = await db.eventBooking.findFirstOrThrow({ where: { specialEventId: event.id } });
     assert.equal(storedPhone, "84901234567");
     const code = created.body.booking.bookingCode;
     error(await post(createPath, { ...booking, ...verification }), 400, "INVALID_BOOKING_CODE");
@@ -242,8 +244,13 @@ test("BL-052 reservations use the published program and enforce the shared capac
     const lookup = await post(publicRoot + "/lookup", {}, access);
     assert.equal(lookup.body.pagination.totalItems, 1);
     assert.equal(lookup.body.items[0].bookingCode, code);
+    assert.equal(lookup.body.items[0].deliveryStatus, "FAILED");
+    const staffLookup = () => post(staffBookings(event.id) + "/lookup", { search: { by: "CODE", value: code } }, staff);
+    assert.equal((await staffLookup()).body.items[0].deliveryStatus, "FAILED");
     const resent = await post(publicRoot + "/resend", { bookingCode: code }, access);
     assert.deepEqual(resent, { status: 200, body: { deliveryStatus: "SENT" } });
+    assert.equal((await post(publicRoot + "/lookup", {}, access)).body.items[0].deliveryStatus, "SENT");
+    assert.equal((await staffLookup()).body.items[0].deliveryStatus, "SENT");
     assert.equal(await db.eventBooking.count({ where: { specialEventId: event.id } }), 1);
     const cancelled = await post(publicRoot + "/cancel", { bookingCode: code }, access);
     assert.equal(cancelled.body.status, "CANCELLED");
@@ -255,6 +262,92 @@ test("BL-052 reservations use the published program and enforce the shared capac
     assert.doesNotMatch(auditDetails, /guest-online/);
     assert.equal(auditDetails.includes(booking.phone), false, "Audit includes the submitted phone");
     assert.equal(auditDetails.includes(storedPhone), false, "Audit includes the normalized phone");
+    const deliveryRecords = await db.auditLog.findMany({ where: { entityType: "EventBookingDelivery" }, orderBy: { id: "asc" } });
+    assert.deepEqual(deliveryRecords.map((row) => row.entityKey), [{ bookingId: bookingRowId }, { bookingId: bookingRowId }]);
+    assert.doesNotMatch(JSON.stringify(deliveryRecords.map((row) => row.details)), /guest-online|Acoustic|0901234567|84901234567/);
+  });
+
+  await context.test("looks up missing and uncertain results and orders concurrent sends by start time", async () => {
+    const event = await fixture("Confirmation delivery lookup");
+    const path = staffBookings(event.id);
+    const lookup = async (code: string) => {
+      const response = await post(path + "/lookup", { search: { by: "CODE", value: code } }, staff);
+      assert.equal(response.status, 200);
+      return response.body.items[0].deliveryStatus;
+    };
+    const legacy = await addBooking(event.id, { guests: 1, email: "legacy-delivery@example.test" });
+    assert.equal(await lookup(bookingCode(legacy.id)), null);
+    const withoutEmail = await post(path, await intent(event.id, { guestConfirmed: true }), staff);
+    assert.equal(withoutEmail.status, 201);
+    assert.equal(withoutEmail.body.deliveryStatus, "NO_EMAIL");
+    assert.equal(await lookup(withoutEmail.body.booking.bookingCode), "NO_EMAIL");
+
+    const reference = { bookingCode: bookingCode(legacy.id) };
+    confirmationOverride = async () => { throw new Error("Test incomplete SMTP reply"); };
+    try {
+      const result = await post(path + "/resend", reference, staff);
+      assert.equal(result.status, 200);
+      assert.equal(result.body.deliveryStatus, "UNCERTAIN");
+      assert.equal(await lookup(reference.bookingCode), "UNCERTAIN");
+    } finally {
+      confirmationOverride = undefined;
+    }
+
+    let signalFirstAtMailer!: () => void;
+    const firstAtMailer = new Promise<void>((resolve) => { signalFirstAtMailer = resolve; });
+    let releaseFirst!: () => void;
+    const firstReleased = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    confirmationOverride = async () => {
+      confirmationOverride = undefined;
+      signalFirstAtMailer();
+      await firstReleased;
+      throw Object.assign(new Error("Test delayed SMTP refusal"), { code: "ECONNREFUSED" });
+    };
+    const first = post(path + "/resend", reference, staff);
+    try {
+      await Promise.race([
+        firstAtMailer,
+        first.then(({ status }) => { throw new Error("First resend returned before SMTP: " + status); }),
+        delay(5000, undefined, { ref: false }).then(() => { throw new Error("First resend did not reach SMTP"); }),
+      ]);
+      await delay(5); // Ensure the next SMTP attempt has a distinct millisecond timestamp.
+      const second = await post(path + "/resend", reference, secondStaff);
+      assert.equal(second.status, 200);
+      assert.equal(second.body.deliveryStatus, "SENT");
+    } finally {
+      releaseFirst();
+      await Promise.allSettled([first]);
+      confirmationOverride = undefined;
+    }
+    const completedFirst = await first;
+    assert.equal(completedFirst.status, 200);
+    assert.equal(completedFirst.body.deliveryStatus, "FAILED");
+    assert.equal(await lookup(reference.bookingCode), "SENT");
+  });
+
+  await context.test("a confirmation audit failure preserves the staff receipt and booking", async () => {
+    const event = await fixture("Confirmation audit failure");
+    const path = staffBookings(event.id);
+    const email = "audit-delivery@example.test";
+    const connection = await mariadb.createConnection(createDatabaseOptions(target));
+    try {
+      await connection.query("CREATE TRIGGER bl052_delivery_fail BEFORE INSERT ON audit_logs FOR EACH ROW BEGIN IF NEW.entity_type = 'EventBookingDelivery' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'BL052 test delivery audit'; END IF; END");
+      const response = await post(path, await intent(event.id, { email, guestConfirmed: true }), staff);
+      assert.equal(response.status, 201);
+      assert.equal(response.body.deliveryStatus, "SENT");
+      const code = response.body.booking.bookingCode;
+      assert.ok(emails.some((mail) => mail.to === email && mail.subject.includes(code)));
+      const lookup = await post(path + "/lookup", { search: { by: "CODE", value: code } }, staff);
+      assert.equal(lookup.status, 200);
+      assert.equal(lookup.body.items[0].deliveryStatus, null);
+      assert.equal(await db.eventBooking.count({ where: { specialEventId: event.id, status: "HELD" } }), 1);
+    } finally {
+      try {
+        await connection.query("DROP TRIGGER IF EXISTS bl052_delivery_fail");
+      } finally {
+        await connection.end();
+      }
+    }
   });
 
   await context.test("the online booking credential cannot self-cancel after the cutoff", async () => {

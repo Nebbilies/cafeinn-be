@@ -63,6 +63,11 @@ const staffBooking = booking.extend({
   notes: z.string().nullable(),
 });
 const delivery = z.strictObject({ deliveryStatus: z.enum(DELIVERY_STATES) });
+const lookupDelivery = {
+  deliveryStatus: z.enum(DELIVERY_STATES).nullable().describe(
+    "Result of the latest recorded confirmation attempt. NO_EMAIL means no booking email; null means no result was recorded.",
+  ),
+};
 const guestAccess = z.strictObject({ accessToken: z.string(), expiresAt: instant });
 const errorEnvelope = z.strictObject({
   error: z.strictObject({ code: z.string(), message: z.string() }),
@@ -260,7 +265,7 @@ export const eventReservationPaths = {
     post: operation(
       "lookupOwnEventBookings",
       "List reservations for the verified email",
-      paginatedResponse(booking),
+      paginatedResponse(booking.extend(lookupDelivery)),
       {
         ...guest,
         input: guestLookup,
@@ -319,7 +324,7 @@ export const eventReservationPaths = {
     post: operation(
       "lookupStaffEventBookings",
       "Find bookings for a selected event",
-      paginatedResponse(staffBooking),
+      paginatedResponse(staffBooking.extend(lookupDelivery)),
       {
         ...staff,
         input: staffLookup,

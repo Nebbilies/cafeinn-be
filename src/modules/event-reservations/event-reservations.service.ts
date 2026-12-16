@@ -1,6 +1,7 @@
 import { ApiError } from "../../common/api-error.ts";
 import { audit } from "../../common/audit/audit.ts";
 import { EVENTS_MANAGE_PERMISSION } from "../../common/constants/permissions.constants.ts";
+import { createLogger } from "../../common/logger.ts";
 import { pageResult } from "../../common/pagination.ts";
 import { transaction, type Transaction } from "../../database/transaction.ts";
 import { authorize } from "../auth/auth.service.ts";
@@ -14,14 +15,38 @@ import {
   offeredBookingTerms, publishedBookingProgram,
 } from "./event-reservations.policy.ts";
 import { bookingView, staffBookingView } from "./event-reservations.presenter.ts";
-import { activeBookingPhones, cancelBooking, createBooking, findBooking, findBookingPage, type BookingRow } from "./event-reservations.repository.ts";
-import type { OnlineCreation, StaffCreation, StaffLookup } from "./event-reservations.schema.ts";
+import {
+  activeBookingPhones, cancelBooking, createBooking, findBooking, findBookingPage,
+  latestBookingDeliveryStatuses, recordBookingDelivery, type BookingRow,
+} from "./event-reservations.repository.ts";
+import type { ConfirmationAttemptStatus, OnlineCreation, StaffCreation, StaffLookup } from "./event-reservations.schema.ts";
 import { bookingTransaction } from "./event-reservations.transaction.ts";
 
 type Actor = { email: string } | { token: string; programId: number };
 type BookingInput = Omit<StaffCreation, "guestConfirmed">;
 type Pagination = { page: number; pageSize: number };
 type Program = Awaited<ReturnType<typeof publishedBookingProgram>>;
+let deliveryLogger: ReturnType<typeof createLogger> | undefined;
+
+async function sendAndRecordConfirmation(row: BookingRow, mailer: typeof sendMail, employeeId?: number) {
+  const startedAt = new Date().toISOString();
+  const deliveryStatus = await sendConfirmation(row, mailer);
+  if (deliveryStatus !== "NO_EMAIL") {
+    try {
+      await transaction((tx) => recordBookingDelivery(tx, row.id, { deliveryStatus, startedAt }, employeeId));
+    } catch {
+      (deliveryLogger ??= createLogger(process.env.LOG_LEVEL)).warn(
+        { bookingId: row.id },
+        "Unable to record event booking confirmation delivery.",
+      );
+    }
+  }
+  return deliveryStatus;
+}
+
+function lookupDeliveryStatus(row: BookingRow, status: ConfirmationAttemptStatus | undefined) {
+  return normalizeEmail(row.email) ? status ?? null : "NO_EMAIL";
+}
 
 export function getBookingTerms(programId: number) {
   return transaction(async (tx) => {
@@ -73,7 +98,7 @@ export async function createOnlineBooking(programId: number, input: OnlineCreati
     return { row: await book(tx, program, input, now), now };
   });
   if (!result) throw invalidBookingCode();
-  const deliveryStatus = await sendConfirmation(result.row, mailer);
+  const deliveryStatus = await sendAndRecordConfirmation(result.row, mailer);
   return { booking: bookingView(result.row, result.now), deliveryStatus, ...issueBookingAccess(input.email) };
 }
 
@@ -82,16 +107,21 @@ export async function createStaffBooking(token: string, programId: number, input
     const staff = await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
     const program = await publishedBookingProgram(tx, programId, "WRITE");
     const now = new Date();
-    return { row: await book(tx, program, input, now, staff.id), now };
+    return { row: await book(tx, program, input, now, staff.id), now, employeeId: staff.id };
   });
-  return { booking: staffBookingView(result.row, result.now), deliveryStatus: await sendConfirmation(result.row, mailer) };
+  const deliveryStatus = await sendAndRecordConfirmation(result.row, mailer, result.employeeId);
+  return { booking: staffBookingView(result.row, result.now), deliveryStatus };
 }
 
 export function lookupOwnBookings(email: string, page: Pagination) {
   return transaction(async (tx) => {
     const { rows, total } = await findBookingPage(tx, { by: "EMAIL", value: email }, page);
+    const statuses = await latestBookingDeliveryStatuses(tx, rows.map(({ id }) => id));
     const now = new Date();
-    return pageResult(rows.map((row) => bookingView(row, now)), page, total);
+    return pageResult(rows.map((row) => ({
+      ...bookingView(row, now),
+      deliveryStatus: lookupDeliveryStatus(row, statuses.get(row.id)),
+    })), page, total);
   }, "RepeatableRead");
 }
 
@@ -113,8 +143,12 @@ export function lookupStaffBookings(token: string, programId: number, input: Sta
         break;
     }
     const { rows, total } = await findBookingPage(tx, condition, input, programId);
+    const statuses = await latestBookingDeliveryStatuses(tx, rows.map(({ id }) => id));
     const now = new Date();
-    return pageResult(rows.map((row) => staffBookingView(row, now)), input, total);
+    return pageResult(rows.map((row) => ({
+      ...staffBookingView(row, now),
+      deliveryStatus: lookupDeliveryStatus(row, statuses.get(row.id)),
+    })), input, total);
   }, "RepeatableRead");
 }
 
@@ -156,14 +190,14 @@ export function cancelEventBooking(actor: Actor, code: string, reason?: string) 
 }
 
 export async function resendEventConfirmation(actor: Actor, code: string, mailer = sendMail) {
-  const row = await bookingTransaction(async (tx) => {
-    const { booking, now } = await lockedScopedBooking(tx, actor, code);
+  const result = await bookingTransaction(async (tx) => {
+    const { booking, employeeId, now } = await lockedScopedBooking(tx, actor, code);
     const { program } = booking.specialEvent;
     if (program.status !== "PUBLISHED" || program.scheduleDisruptedAt ||
         !holdsPlaces(effectiveBookingStatus(booking, program, now, arrivedGuestCount(booking)))) {
       throw new ApiError(409, "BOOKING_CONFIRMATION_UNAVAILABLE");
     }
-    return booking;
+    return { booking, employeeId };
   });
-  return { deliveryStatus: await sendConfirmation(row, mailer) };
+  return { deliveryStatus: await sendAndRecordConfirmation(result.booking, mailer, result.employeeId) };
 }
