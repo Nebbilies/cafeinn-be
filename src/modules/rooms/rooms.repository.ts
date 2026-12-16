@@ -3,6 +3,10 @@ import type { Transaction } from '../../database/transaction.ts';
 import { pageOffset, pageResult } from '../../common/pagination.ts';
 import { escapeLike } from '../../common/utils/escape-like.ts';
 import {
+  holdCutoff,
+  readBookingPolicy,
+} from '../bookings/bookings.public.ts';
+import {
   GLOBAL_ROUNDING_SETTING_KEY,
   roomRoundingSettingKey,
   type RoomAvailabilitySort,
@@ -525,10 +529,10 @@ function overlapsWindow(
 
 /**
  * Reads the effective busy intervals intersecting `[interval.start, interval.end)` for the
- * requested rooms: HELD bookings, CHECKED_IN bookings that never opened a rental, and active
- * rentals. A CHECKED_IN booking with a rental is represented by that rental alone, so its stay
- * blocks once instead of twice. Adjacent intervals do not intersect, and cancelled, no-show, and
- * completed stays do not block.
+ * requested rooms: HELD bookings still inside their hold grace, CHECKED_IN bookings that never
+ * opened a rental, and active rentals. A CHECKED_IN booking with a rental is represented by that
+ * rental alone, so its stay blocks once instead of twice. Adjacent intervals do not intersect, and
+ * cancelled, no-show, expired-hold, and completed stays do not block.
  */
 export async function listRoomBusyIntervalRows(
   tx: Transaction,
@@ -539,12 +543,19 @@ export async function listRoomBusyIntervalRows(
   const ids = [...new Set(roomIds)];
   if (ids.length === 0) return [];
 
+  const policy = await readBookingPolicy(tx);
   const bookings = await tx.roomBooking.findMany({
     where: {
       roomId: { in: ids },
       expectedCheckinAt: { lt: interval.end },
       expectedCheckoutAt: { gt: interval.start },
-      OR: [{ status: 'HELD' }, { status: 'CHECKED_IN', roomRentals: { none: {} } }],
+      OR: [
+        {
+          status: 'HELD',
+          expectedCheckinAt: { gt: holdCutoff(now, policy.holdGraceMinutes) },
+        },
+        { status: 'CHECKED_IN', roomRentals: { none: {} } },
+      ],
     },
     select: {
       id: true,
