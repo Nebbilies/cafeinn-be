@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import express from 'express';
 import { createApp } from '../src/app.ts';
-import { MILLISECONDS_PER_DAY } from '../src/common/constants/time.constants.ts';
+import { ApiError } from '../src/common/api-error.ts';
+import {
+  MILLISECONDS_PER_DAY,
+  MILLISECONDS_PER_MINUTE,
+} from '../src/common/constants/time.constants.ts';
+import { rateLimit, type RateLimitLogDetails, type RateLimitLogger } from '../src/common/middleware/rate-limit.ts';
 import { vietnamDate } from '../src/common/utils/time-interval.ts';
 import {
   DEFAULT_ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT,
@@ -720,6 +726,7 @@ test('availability rate-limit budgets default to a stricter public budget and re
     defaults.ROOM_AVAILABILITY_STAFF_RATE_LIMIT_PER_MINUTE,
     DEFAULT_ROOM_AVAILABILITY_STAFF_RATE_LIMIT,
   );
+  assert.equal(DEFAULT_ROOM_AVAILABILITY_STAFF_RATE_LIMIT, 720);
   assert.ok(
     defaults.ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT_PER_MINUTE <
       defaults.ROOM_AVAILABILITY_STAFF_RATE_LIMIT_PER_MINUTE,
@@ -823,11 +830,65 @@ test('public and staff availability enforce independent per-minute budgets', asy
   });
   assert.equal(publicLimited.headers.get('cache-control'), 'private, no-store');
 
-  // Anonymous traffic must not consume the staff budget, and the staff budget counts only staff reads.
+  // The staff budget keeps its own bucket; each trip is warned once per window.
   const staffLimited = await readStaff();
   assert.equal(staffLimited.status, 429);
   assert.deepEqual(await staffLimited.json(), {
     error: { code: 'RATE_LIMITED', message: 'RATE_LIMITED' },
   });
   assert.equal(staffLimited.headers.get('cache-control'), 'private, no-store');
+});
+
+test('an exhausted rate limit logs one warning per bucket window', async (context) => {
+  const warnings: { details: RateLimitLogDetails; message: string }[] = [];
+  const logger: RateLimitLogger = {
+    warn: (details, message) => warnings.push({ details, message }),
+  };
+  const router = express.Router();
+  router.get('/availability', rateLimit(2, logger), (_req, res) => {
+    res.json({ ok: true });
+  });
+  const app = express();
+  app.use('/api/v1/rooms', router);
+  app.use(
+    (error: ApiError, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+      res.status(error.status).json({ error: { code: error.code, message: error.code } });
+    },
+  );
+  const base = await serve(app, context);
+  const startedAt = Date.now();
+  context.mock.timers.enable({ apis: ['Date'], now: new Date(startedAt) });
+  const read = () => fetch(`${base}/api/v1/rooms/availability`);
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const allowed = await read();
+    assert.equal(allowed.status, 200);
+    await allowed.text();
+  }
+  const limited = await read();
+  assert.equal(limited.status, 429);
+  assert.deepEqual(await limited.json(), {
+    error: { code: 'RATE_LIMITED', message: 'RATE_LIMITED' },
+  });
+  assert.equal(warnings.length, 1);
+  assert.equal(warnings[0].details.event, 'rate_limit_exceeded');
+  assert.equal(warnings[0].details.method, 'GET');
+  assert.equal(warnings[0].details.route, '/api/v1/rooms/availability');
+  assert.equal(warnings[0].details.limit, 2);
+  assert.ok(warnings[0].details.address.length > 0);
+  assert.match(warnings[0].message, /Rate limit exceeded/);
+
+  // Further rejections in the same window do not repeat the warning.
+  assert.equal((await read()).status, 429);
+  assert.equal(warnings.length, 1);
+
+  // The next window admits traffic again and warns on its own first rejection.
+  context.mock.timers.setTime(startedAt + MILLISECONDS_PER_MINUTE + 1);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const allowed = await read();
+    assert.equal(allowed.status, 200);
+    await allowed.text();
+  }
+  assert.equal((await read()).status, 429);
+  assert.equal(warnings.length, 2);
 });

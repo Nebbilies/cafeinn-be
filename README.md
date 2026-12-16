@@ -87,7 +87,7 @@ For `test:rooms:db`, apply migrations to a fresh, unseeded loopback MySQL schema
 | `EVENT_INVITATION_SECRET` | Required for artist invitations. Set a unique random key containing at least 32 characters. |
 | `RECOVERY_SECRET` | Required for staff password recovery. Use a separate key. |
 | `ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT_PER_MINUTE` | Optional positive integer, default `60`. Anonymous study-room availability requests per caller address per minute. Must stay lower than the staff budget. |
-| `ROOM_AVAILABILITY_STAFF_RATE_LIMIT_PER_MINUTE` | Optional positive integer, default `240`. Staff study-room availability requests per caller address per minute, on a limiter independent from the anonymous budget. |
+| `ROOM_AVAILABILITY_STAFF_RATE_LIMIT_PER_MINUTE` | Optional positive integer, default `720`. Staff study-room availability requests per caller address per minute, on a limiter independent from the anonymous budget. The shared address bucket is sized as a flood gate for three counter machines at 240 requests each; the first rejection in a window logs a warning. |
 | `ROOM_BOOKING_HORIZON_DAYS` | Optional integer from `1` to `365`, default `7`. Availability publishes the booking window as today through `ROOM_BOOKING_HORIZON_DAYS - 1` days ahead in `Asia/Ho_Chi_Minh`. |
 | `DATABASE_URL` | Optional for startup/liveness; required when database access is explicitly requested. |
 

@@ -15,7 +15,9 @@ const portalOriginSchema = trustedOriginSchema;
  * anonymous and scrapeable, so it receives the stricter budget; staff reads drive assisted booking.
  */
 export const DEFAULT_ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT = 60;
-export const DEFAULT_ROOM_AVAILABILITY_STAFF_RATE_LIMIT = 240;
+// One shared bucket per caller address: three counter machines at 240 requests each. Trips are
+// treated as floods and logged, not as a staff-only quota.
+export const DEFAULT_ROOM_AVAILABILITY_STAFF_RATE_LIMIT = 720;
 const perMinuteLimitSchema = z.coerce.number().int().min(1);
 
 /**
