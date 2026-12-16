@@ -65,6 +65,7 @@ Development executes erasable TypeScript natively through Node. Production execu
 | `npm test` | Run real loopback HTTP tests through Node's test runner. |
 | `npm run test:menu:db` | Verify menu writes, permissions, audit, and order price snapshots on isolated MySQL. |
 | `npm run test:rooms:db` | Verify study-room directory, pricing seam, maintenance workflow, and audit rows on isolated MySQL. |
+| `npm run test:event-bookings:db` | Verify event reservations, guest management, and lock contention on isolated MySQL. |
 | `npm run db:validate` | Validate the local Prisma schema. |
 | `npm run db:generate` | Generate the local client without connecting to the database. |
 
@@ -73,6 +74,8 @@ Generate the Prisma Client before type checking a fresh checkout. Generated code
 For `test:menu:db`, apply migrations to a fresh loopback MySQL schema named `cafeinn_menu_test_*`, then point `MENU_TEST_DATABASE_URL` to that schema. The test writes its own staff and order fixtures. Each run uses a fresh schema.
 
 For `test:rooms:db`, apply migrations to a fresh, unseeded loopback MySQL schema named `cafeinn_rooms_test_*`, set `ROOMS_TEST_DATABASE_URL` to that schema, and run `npm run test:rooms:db`. Each run uses a fresh schema.
+
+For `test:event-bookings:db`, run the Prisma generation step above, then apply the existing migrations to a fresh, unseeded loopback MySQL schema named `cafeinn_bl052_*`. Set `EVENT_BOOKING_TEST_DATABASE_URL` to that schema and run `npm run test:event-bookings:db`. The connection needs read access to MySQL's `performance_schema.data_locks` and `performance_schema.data_lock_waits`. The suite leaves its fixtures behind and rejects nonempty schemas, so use a fresh schema for every run.
 
 ## Environment
 

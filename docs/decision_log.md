@@ -26,6 +26,13 @@ Booking and admission writers must acquire the shared program lock before evalua
 
 Hold expiry releases every unadmitted place, including the remainder of a partially arrived booking. Only unexpired holds are eligible for cancellation and reservation-impact notifications. Fully arrived bookings can receive event updates as attendees. Existing check-ins remain recorded.
 
+## BL-052 Special-event reservations
+
+- Use the normalized phone number for duplicate detection within one event across online and staff-assisted reservations. Both channels require a phone number. Serialize this check and the seat limit under the existing program lock. Use an `SK-` display reference derived from the booking ID. Guest lookup and management require verified email.
+- Guests can self-cancel before their cancellation deadline if no check-in has been recorded. Authorized staff may also cancel an unexpired hold after that deadline for a group that has not checked in. Early release after partial arrival belongs to the event change or cancellation workflow. Expiry releases the unadmitted remainder.
+- The admission workflow opens 15 minutes early by default via a code constant. Guests joining after the original booking reached `ARRIVED` use separate direct admission and general capacity.
+- BL-052 reuses existing storage. Review any proposed DB changes with the owner before editing schema or migration files. See the [OpenAPI contract](../src/config/event-reservations-openapi.ts) and [environment configuration](../.env.example) for the reservation API and email verification settings.
+
 ## BL-064 Collection and Refund Reporting and Operational Audit History
 
 Accepted on 2026-12-06. BL-064 reads collection, refund and item-adjustment facts from their source workflows. Those workflows own cancellation, approval, refund execution and reconciliation. BL-065 remains responsible for BM28 profit reporting.
