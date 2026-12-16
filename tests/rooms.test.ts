@@ -8,13 +8,16 @@ import {
 } from '../src/modules/rooms/rooms-notifier.ts';
 import { resolveEffectiveRoundingMinutes } from '../src/modules/rooms/rooms.public.ts';
 import {
+  amenitiesFilterWhere,
   buildStudyRoomWhere,
   studyRoomDto,
   studyRoomOrderBy,
 } from '../src/modules/rooms/rooms.repository.ts';
 import {
+  createStudyRoom,
   enterMaintenanceBody,
   parseRoundingMinutesSetting,
+  patchStudyRoom,
 } from '../src/modules/rooms/rooms.schema.ts';
 import {
   expectForeignOriginRejected,
@@ -105,6 +108,8 @@ test('room create, patch, and enter-maintenance reject invalid bodies before sto
       { code: 'R1', name: 'A', capacity: 2, hourlyRate: 10, minimumDurationMinutes: 0 },
       { code: 'R1', name: 'A', capacity: 2, hourlyRate: 10, minimumDurationMinutes: 65_536 },
       { code: 'R1', name: 'A', capacity: 2, hourlyRate: 10, minimumDurationMinutes: 30, extra: 1 },
+      { code: 'R1', name: 'A', capacity: 2, hourlyRate: 10, minimumDurationMinutes: 30, amenities: 'a'.repeat(201) },
+      { code: 'R1', name: 'A', capacity: 2, hourlyRate: 10, minimumDurationMinutes: 30, amenities: 42 },
     ],
     VALID_COOKIE,
   );
@@ -113,7 +118,13 @@ test('room create, patch, and enter-maintenance reject invalid bodies before sto
     base,
     'PATCH',
     '/api/v1/rooms/1',
-    [{}, { status: 'MAINTENANCE' }, { extra: true }],
+    [
+      {},
+      { status: 'MAINTENANCE' },
+      { extra: true },
+      { amenities: 'a'.repeat(201) },
+      { amenities: 42 },
+    ],
     VALID_COOKIE,
   );
 
@@ -159,6 +170,33 @@ test('room create, patch, and enter-maintenance reject invalid bodies before sto
   assert.equal((await unknown.json()).error.code, 'NOT_FOUND');
 });
 
+test('room create and edit validate amenities as trimmed free text up to 200 characters', () => {
+  const base = {
+    code: 'R1',
+    name: 'A',
+    capacity: 2,
+    hourlyRate: 10,
+    minimumDurationMinutes: 30,
+  };
+  assert.equal(
+    createStudyRoom.parse({ ...base, amenities: '  WiFi, Projector  ' }).amenities,
+    'WiFi, Projector',
+  );
+  assert.equal(createStudyRoom.parse(base).amenities, undefined);
+  assert.equal(createStudyRoom.parse({ ...base, amenities: null }).amenities, null);
+  // An empty edit is accepted and clears the stored value in the data layer.
+  assert.equal(patchStudyRoom.parse({ amenities: '' }).amenities, '');
+  assert.equal(patchStudyRoom.parse({ amenities: null }).amenities, null);
+  assert.equal(patchStudyRoom.parse({ amenities: 'WiFi' }).amenities, 'WiFi');
+  for (const amenities of ['a'.repeat(201), 42, ['WiFi']]) {
+    assert.equal(
+      createStudyRoom.safeParse({ ...base, amenities }).success,
+      false,
+      String(amenities),
+    );
+  }
+});
+
 test('room DTO excludes deletedAt, LIKE search escapes wildcards, and sort appends id tie-breaker', () => {
   const now = new Date('2026-12-10T00:00:00.000Z');
   const dto = studyRoomDto({
@@ -168,12 +206,15 @@ test('room DTO excludes deletedAt, LIKE search escapes wildcards, and sort appen
     capacity: 6,
     hourlyRate: 80_000,
     minimumDurationMinutes: 60,
+    amenities: 'WiFi, Projector',
     status: 'ACTIVE',
     createdAt: now,
     updatedAt: now,
     deletedAt: null,
   });
+  assert.equal(dto.amenities, 'WiFi, Projector');
   assert.deepEqual(Object.keys(dto).sort((a, b) => a.localeCompare(b)), [
+    'amenities',
     'capacity',
     'code',
     'createdAt',
@@ -199,6 +240,18 @@ test('room DTO excludes deletedAt, LIKE search escapes wildcards, and sort appen
     { hourlyRate: 'desc' },
     { id: 'asc' },
   ]);
+  // Every amenity term becomes its own required condition, and wildcards match literally.
+  assert.deepEqual(amenitiesFilterWhere(['wifi', 'Projector']), {
+    AND: [
+      { amenities: { contains: 'wifi' } },
+      { amenities: { contains: 'Projector' } },
+    ],
+  });
+  assert.deepEqual(amenitiesFilterWhere([String.raw`50%_\a`]), {
+    AND: [{ amenities: { contains: String.raw`50\%\_\\a` } }],
+  });
+  assert.deepEqual(amenitiesFilterWhere([]), {});
+  assert.deepEqual(amenitiesFilterWhere(undefined), {});
 });
 
 test('rounding policy parser and precedence enforce positive uint16 and 15-minute fallback', () => {
@@ -319,6 +372,16 @@ test('OpenAPI documents all study-room endpoints with staff cookie security and 
   assert.ok(listParams.search);
   assert.ok(listParams.status);
   assert.ok(listParams.sort);
+
+  // Amenities appear on both the room write contract and the room response.
+  const createRoomSchema =
+    document.paths['/api/v1/rooms'].post.requestBody.content['application/json'].schema;
+  assert.ok(createRoomSchema.properties.amenities);
+  const roomResponseSchema =
+    document.paths['/api/v1/rooms'].post.responses['201'].content['application/json'].schema;
+  assert.equal(roomResponseSchema.properties.amenities.type, 'string');
+  assert.equal(roomResponseSchema.properties.amenities.nullable, true);
+  assert.equal(roomResponseSchema.properties.amenities.maxLength, 200);
 
   const impact = document.paths['/api/v1/rooms/{id}/maintenance-impact'].get;
   assert.deepEqual(impact.parameters.map((parameter: { name: string }) => parameter.name), ['id']);

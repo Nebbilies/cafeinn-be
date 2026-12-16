@@ -1,5 +1,4 @@
-import { createLogger } from '../../common/logger.ts';
-import { readEnvironment } from '../../config/env.ts';
+import { createLogger, resolveLogLevel } from '../../common/logger.ts';
 import { sendMail } from '../notifications/mail.service.ts';
 
 export type MailSender = typeof sendMail;
@@ -36,31 +35,6 @@ export type MaintenanceNotificationFailure = {
 
 function formatInterval(start: Date, end: Date): string {
   return `${start.toISOString()} to ${end.toISOString()}`;
-}
-
-/** Reads the configured level without failing when the process environment is minimal or invalid. */
-const LOG_LEVELS = [
-  'fatal',
-  'error',
-  'warn',
-  'info',
-  'debug',
-  'trace',
-  'silent',
-] as const;
-
-type LogLevel = (typeof LOG_LEVELS)[number];
-
-function isLogLevel(value: string | undefined): value is LogLevel {
-  return value !== undefined && (LOG_LEVELS as readonly string[]).includes(value);
-}
-
-function resolveLogLevel(): LogLevel {
-  try {
-    return readEnvironment().LOG_LEVEL;
-  } catch {
-    return isLogLevel(process.env.LOG_LEVEL) ? process.env.LOG_LEVEL : 'info';
-  }
 }
 
 let cachedLogger: ReturnType<typeof createLogger> | undefined;

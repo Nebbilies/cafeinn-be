@@ -12,7 +12,12 @@ import swaggerUi from "swagger-ui-express";
 import { openApiDocument } from "./config/openapi.ts";
 import { healthRoutes } from "./modules/health/health.routes.ts";
 import { errorHandler } from "./common/middleware/error-handler.ts";
-import { localPortalOrigin } from "./config/env.ts";
+import {
+  DEFAULT_ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT,
+  DEFAULT_ROOM_AVAILABILITY_STAFF_RATE_LIMIT,
+  DEFAULT_ROOM_BOOKING_HORIZON_DAYS,
+  localPortalOrigin,
+} from "./config/env.ts";
 import {
   programsRoutes,
   recurringBatchRoutes,
@@ -36,15 +41,33 @@ import { menuRoutes } from "./modules/menu/menu.routes.ts";
 import { publicMenuRoutes } from "./modules/menu/public-menu.routes.ts";
 import { serviceAreaRoutes } from "./modules/tables/service-areas.routes.ts";
 import { diningTableRoutes } from "./modules/tables/dining-tables.routes.ts";
-import { roomRoutes } from "./modules/rooms/rooms.routes.ts";
+import {
+  createRoomRoutes,
+  type RoomAvailabilityRateLimits,
+} from "./modules/rooms/rooms.routes.ts";
 import { preparationRoutes } from "./modules/preparation-queue/preparation-queue.routes.ts";
 
 const programSchedulePath = "/api/v1/programs/:programId";
+const defaultRoomAvailabilityRateLimits: RoomAvailabilityRateLimits = {
+  publicPerMinute: DEFAULT_ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT,
+  staffPerMinute: DEFAULT_ROOM_AVAILABILITY_STAFF_RATE_LIMIT,
+};
 
 export function createApp({
   corsOrigin = localPortalOrigin,
   trustedProxyIp,
-}: { corsOrigin?: string; trustedProxyIp?: string } = {}) {
+  roomAvailabilityRateLimits = defaultRoomAvailabilityRateLimits,
+  roomBookingHorizonDays = DEFAULT_ROOM_BOOKING_HORIZON_DAYS,
+}: {
+  corsOrigin?: string;
+  trustedProxyIp?: string;
+  roomAvailabilityRateLimits?: RoomAvailabilityRateLimits;
+  roomBookingHorizonDays?: number;
+} = {}) {
+  const { roomRoutes, publicRoomRoutes } = createRoomRoutes({
+    ...roomAvailabilityRateLimits,
+    bookingHorizonDays: roomBookingHorizonDays,
+  });
   const app = express();
   const staffOrigin = corsOrigin === "*" ? localPortalOrigin : corsOrigin;
   app.disable("x-powered-by");
@@ -93,6 +116,7 @@ export function createApp({
       "/api/v1/areas",
       "/api/v1/tables",
       "/api/v1/rooms",
+      "/api/v1/public/rooms",
       "/api/v1/preparation-queue",
     ],
     (req, res, next) => {
@@ -143,6 +167,7 @@ export function createApp({
   app.use("/api/v1/areas", serviceAreaRoutes);
   app.use("/api/v1/tables", diningTableRoutes);
   app.use("/api/v1/rooms", roomRoutes);
+  app.use("/api/v1/public/rooms", publicRoomRoutes);
   app.use("/api/v1/preparation-queue", preparationRoutes);
   app.use((_request, response) => {
     response

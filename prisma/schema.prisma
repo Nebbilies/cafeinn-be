@@ -498,6 +498,7 @@ model StudyRoom {
   capacity               Int             @db.UnsignedTinyInt
   hourlyRate             Int             @map("hourly_rate") @db.UnsignedInt
   minimumDurationMinutes Int             @map("minimum_duration_minutes") @db.UnsignedSmallInt
+  amenities              String?         @db.VarChar(200)
   status                 StudyRoomStatus
   createdAt              DateTime        @default(now()) @map("created_at") @db.Timestamp(3)
   updatedAt              DateTime        @default(now()) @updatedAt @map("updated_at") @db.Timestamp(3)
