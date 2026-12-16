@@ -6,7 +6,7 @@ import { calendarDate } from '../../common/schemas/calendar-date.schema.ts';
 import { positiveIntId } from '../../common/schemas/positive-int-id.schema.ts';
 import { resourceIdValue } from '../../common/schemas/resource-id.schema.ts';
 import { vietnamDate } from '../../common/utils/time-interval.ts';
-import { maintenanceCancellationReason } from '../bookings/bookings.schema.ts';
+import { bookingCancellationReason } from '../bookings/bookings.schema.ts';
 import {
   ROOM_CLOSING_MINUTES,
   ROOM_OPENING_MINUTES,
@@ -195,7 +195,7 @@ const cancelResolution = z
   .object({
     bookingId: resourceIdValue,
     action: z.literal('CANCEL'),
-    reason: maintenanceCancellationReason,
+    reason: bookingCancellationReason,
   })
   .strict();
 

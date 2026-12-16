@@ -171,31 +171,35 @@ test('assisted booking schema normalises the contact and keeps the interval insi
 
 test('assisted booking response exposes a derived booking code and a labelled estimate', () => {
   const createdAt = new Date('2027-01-02T03:00:00.000Z');
-  const view = roomBookingView({
-    booking: {
-      id: 12,
-      roomId: 3,
-      contactName: 'Nguyen An',
-      phone: '84901234567',
-      email: null,
-      guestCount: 2,
-      channel: 'STAFF_ASSISTED',
-      status: 'HELD',
-      expectedCheckinAt: new Date('2027-01-10T03:00:00.000Z'),
-      expectedCheckoutAt: new Date('2027-01-10T04:30:00.000Z'),
-      createdAt,
+  const view = roomBookingView(
+    {
+      booking: {
+        id: 12,
+        roomId: 3,
+        contactName: 'Nguyen An',
+        phone: '84901234567',
+        email: null,
+        guestCount: 2,
+        channel: 'STAFF_ASSISTED',
+        status: 'HELD',
+        expectedCheckinAt: new Date('2027-01-10T03:00:00.000Z'),
+        expectedCheckoutAt: new Date('2027-01-10T04:30:00.000Z'),
+        createdAt,
+      },
+      room: { id: 3, code: 'R101', name: 'Quiet Pod' },
+      estimate: {
+        amount: 90_000,
+        billableMinutes: 90,
+        roundingMinutes: 15,
+        minimumDurationMinutes: 60,
+        estimated: true,
+      },
     },
-    room: { id: 3, code: 'R101', name: 'Quiet Pod' },
-    estimate: {
-      amount: 90_000,
-      billableMinutes: 90,
-      roundingMinutes: 15,
-      minimumDurationMinutes: 60,
-      estimated: true,
-    },
-  });
+    { now: new Date('2027-01-09T03:00:00.000Z'), holdGraceMinutes: 45 },
+  );
 
   assert.deepEqual(Object.keys(view).sort((left, right) => left.localeCompare(right)), [
+    'allowedActions',
     'bookingCode',
     'channel',
     'contactName',

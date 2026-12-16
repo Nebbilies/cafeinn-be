@@ -5,10 +5,13 @@ import {
   bookingId,
   listStaffBookingsQuery,
   staffAssistedBooking,
+  staffBookingCancellation,
 } from './bookings.schema.ts';
 import {
+  cancelStaffRoomBooking,
   createStaffAssistedBooking,
   listStaffRoomBookings,
+  markStaffRoomBookingNoShow,
   staffRoomBookingDetail,
 } from './bookings.service.ts';
 
@@ -30,6 +33,8 @@ const bookingErrors = createErrorHandler({
   BOOKING_POLICY_INVALID: 'The configured booking policy is invalid.',
   ROOM_POLICY_INVALID: 'The configured room pricing policy is invalid.',
   BOOKING_NOT_FOUND: 'The room booking was not found.',
+  BOOKING_NOT_CANCELLABLE:
+    'This booking can no longer be cancelled or marked no-show: it is checked in, already settled, or still inside its hold grace.',
 });
 
 export function bookingRoutes() {
@@ -59,6 +64,23 @@ export function bookingRoutes() {
           staffAssistedBooking.parse(req.body),
         ),
       );
+  });
+  router.post('/:bookingId/cancel', async (req, res) => {
+    res.json(
+      await cancelStaffRoomBooking(
+        requireToken(req),
+        bookingId.parse(req.params.bookingId),
+        staffBookingCancellation.parse(req.body),
+      ),
+    );
+  });
+  router.post('/:bookingId/no-show', async (req, res) => {
+    res.json(
+      await markStaffRoomBookingNoShow(
+        requireToken(req),
+        bookingId.parse(req.params.bookingId),
+      ),
+    );
   });
   router.use(bookingErrors);
   return router;

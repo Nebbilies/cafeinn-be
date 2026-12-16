@@ -6,6 +6,7 @@ import type { RoomBookingStatus } from '../../generated/prisma/enums.ts';
 import {
   BOOKING_CANCELLATION_DEADLINE_SETTING_KEY,
   BOOKING_HOLD_GRACE_SETTING_KEY,
+  type BookingStaffAction,
   DEFAULT_BOOKING_CANCELLATION_DEADLINE_MINUTES,
   DEFAULT_BOOKING_HOLD_GRACE_MINUTES,
 } from './bookings.constants.ts';
@@ -116,4 +117,20 @@ export function isEffectiveHold(
     booking.status === 'HELD' &&
     effectiveHoldExpiry(booking.expectedCheckinAt, holdGraceMinutes) > now
   );
+}
+
+/**
+ * The staff actions the server would accept for one booking right now. A `HELD` booking can always
+ * be cancelled; marking it no-show unlocks only once its start plus the configured grace has
+ * elapsed. Checked-in, cancelled, and no-show bookings are settled by their own flow, so they offer
+ * no action at all.
+ */
+export function allowedBookingActions(
+  booking: { status: RoomBookingStatus; expectedCheckinAt: Date },
+  now: Date,
+  holdGraceMinutes: number,
+): BookingStaffAction[] {
+  if (booking.status !== 'HELD') return [];
+  if (isEffectiveHold(booking, now, holdGraceMinutes)) return ['CANCEL'];
+  return ['CANCEL', 'MARK_NO_SHOW'];
 }

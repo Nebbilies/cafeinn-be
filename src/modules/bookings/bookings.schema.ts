@@ -19,7 +19,8 @@ import {
   ROOM_SLOT_TIME_PATTERN,
 } from '../rooms/rooms-calendar.ts';
 
-export const maintenanceCancellationReason = z
+/** A cancellation reason: required, trimmed, and stored in the matching audit row. */
+export const bookingCancellationReason = z
   .string()
   .trim()
   .min(1)
@@ -77,6 +78,18 @@ export const staffAssistedBooking = z
   });
 
 export type StaffAssistedBookingInput = z.output<typeof staffAssistedBooking>;
+
+/**
+ * Staff cancellation body. The reason is mandatory because the decision must be explainable, and
+ * it is stored verbatim in the `BOOKING_CANCELLED` audit row.
+ */
+export const staffBookingCancellation = z.strictObject({
+  reason: bookingCancellationReason,
+});
+
+export type StaffBookingCancellationInput = z.output<
+  typeof staffBookingCancellation
+>;
 
 const queryInteger = (value: unknown) =>
   typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;

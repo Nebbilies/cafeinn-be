@@ -19,6 +19,7 @@ const DETAIL_PATH = '/api/v1/bookings/{bookingId}';
 const VALID_COOKIE = 'cafeinn_session=' + 'c'.repeat(64);
 
 const CALENDAR_ITEM_PROPERTIES = [
+  'allowedActions',
   'bookingCode',
   'channel',
   'contactName',
@@ -117,23 +118,27 @@ test('well-formed staff calendar reads pass validation and reach storage', async
 });
 
 test('the staff calendar item derives the booking code and keeps the representative contact', () => {
-  const view = roomBookingCalendarView({
-    id: 12,
-    roomId: 3,
-    contactName: 'Nguyen An',
-    phone: '84901234567',
-    email: 'guest@example.test',
-    channel: 'STAFF_ASSISTED',
-    guestCount: 2,
-    status: 'HELD',
-    expectedCheckinAt: new Date('2027-01-10T03:00:00.000Z'),
-    expectedCheckoutAt: new Date('2027-01-10T04:30:00.000Z'),
-    createdAt: new Date('2027-01-02T03:00:00.000Z'),
-    room: { code: 'R101', name: 'Quiet Pod' },
-  });
+  const view = roomBookingCalendarView(
+    {
+      id: 12,
+      roomId: 3,
+      contactName: 'Nguyen An',
+      phone: '84901234567',
+      email: 'guest@example.test',
+      channel: 'STAFF_ASSISTED',
+      guestCount: 2,
+      status: 'HELD',
+      expectedCheckinAt: new Date('2027-01-10T03:00:00.000Z'),
+      expectedCheckoutAt: new Date('2027-01-10T04:30:00.000Z'),
+      createdAt: new Date('2027-01-02T03:00:00.000Z'),
+      room: { code: 'R101', name: 'Quiet Pod' },
+    },
+    { now: new Date('2027-01-09T03:00:00.000Z'), holdGraceMinutes: 45 },
+  );
 
   assert.deepEqual(sortedKeys(view), CALENDAR_ITEM_PROPERTIES);
   assert.equal(view.bookingCode, 'DP012');
+  assert.deepEqual(view.allowedActions, ['CANCEL']);
   assert.equal(view.contactName, 'Nguyen An');
   assert.equal(view.phone, '84901234567');
   assert.equal(view.email, 'guest@example.test');
