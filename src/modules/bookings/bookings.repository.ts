@@ -1,7 +1,10 @@
 import { Prisma } from '../../generated/prisma/client.ts';
+import { MILLISECONDS_PER_DAY } from '../../common/constants/time.constants.ts';
+import { pageOffset } from '../../common/pagination.ts';
 import type { Transaction } from '../../database/transaction.ts';
-import type { TimeWindow } from '../../common/utils/time-interval.ts';
+import { vietnamMidnight, type TimeWindow } from '../../common/utils/time-interval.ts';
 import { holdCutoff, readBookingPolicy } from './bookings.policy.ts';
+import type { RoomBookingListQuery } from './bookings.schema.ts';
 
 const maintenanceBookingSelect = {
   id: true,
@@ -163,4 +166,86 @@ export function lockEffectiveCustomerBookingRows(
       AND (status = 'CHECKED_IN' OR (status = 'HELD' AND expected_checkin_at > ${cutoff}))
     ORDER BY id FOR UPDATE
   `;
+}
+
+const bookingCalendarSelect = {
+  id: true,
+  roomId: true,
+  contactName: true,
+  phone: true,
+  email: true,
+  channel: true,
+  guestCount: true,
+  expectedCheckinAt: true,
+  expectedCheckoutAt: true,
+  status: true,
+  createdAt: true,
+  room: { select: { code: true, name: true } },
+} as const;
+
+export type RoomBookingCalendarRow = Prisma.RoomBookingGetPayload<{
+  select: typeof bookingCalendarSelect;
+}>;
+
+/**
+ * Staff calendar filters. A date range keeps every booking whose stay overlaps the range, so a
+ * stay ending on the first day and one starting on the last both match. Each boundary is
+ * optional, and booking stays are a single opening day long, so one business date selects that
+ * day's bookings. The room and status filters narrow the same set before paging.
+ */
+function roomBookingCalendarWhere(
+  query: RoomBookingListQuery,
+): Prisma.RoomBookingWhereInput {
+  const stay: Prisma.RoomBookingWhereInput = {};
+  if (query.fromDate !== undefined) {
+    stay.expectedCheckoutAt = { gt: vietnamMidnight(query.fromDate) };
+  }
+  if (query.toDate !== undefined) {
+    stay.expectedCheckinAt = {
+      lt: new Date(
+        vietnamMidnight(query.toDate).getTime() + MILLISECONDS_PER_DAY,
+      ),
+    };
+  }
+  return {
+    ...(query.roomId === undefined ? {} : { roomId: query.roomId }),
+    ...(query.status === undefined ? {} : { status: query.status }),
+    ...stay,
+  };
+}
+
+/**
+ * Counts and pages the staff calendar with the same filters, so the caller can read both inside
+ * one snapshot. The booked start ascending orders the calendar, and the booking ID is the unique
+ * tie-breaker that keeps every page of one snapshot disjoint and gap-free.
+ */
+export async function listRoomBookingCalendarPage(
+  tx: Transaction,
+  query: RoomBookingListQuery,
+): Promise<{ rows: RoomBookingCalendarRow[]; totalItems: number }> {
+  const where = roomBookingCalendarWhere(query);
+  const totalItems = await tx.roomBooking.count({ where });
+  const skip = pageOffset(query);
+  const rows =
+    skip < totalItems
+      ? await tx.roomBooking.findMany({
+          where,
+          orderBy: [{ expectedCheckinAt: 'asc' }, { id: 'asc' }],
+          skip,
+          take: query.pageSize,
+          select: bookingCalendarSelect,
+        })
+      : [];
+  return { rows, totalItems };
+}
+
+/** One booking with the room it occupies, for the staff calendar detail. */
+export function findRoomBookingCalendarRow(
+  tx: Transaction,
+  id: number,
+): Promise<RoomBookingCalendarRow | null> {
+  return tx.roomBooking.findUnique({
+    where: { id },
+    select: bookingCalendarSelect,
+  });
 }

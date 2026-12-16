@@ -9,7 +9,10 @@ import { vietnamDate } from '../src/common/utils/time-interval.ts';
 import { disconnectDatabase, getPrisma } from '../src/database/prisma.ts';
 import { type Transaction, transaction } from '../src/database/transaction.ts';
 import { hashPassword } from '../src/modules/auth/auth-password.ts';
-import { bookingCodeFor } from '../src/modules/bookings/bookings.constants.ts';
+import {
+  bookingCodeFor,
+  type RoomBookingStatusValue,
+} from '../src/modules/bookings/bookings.constants.ts';
 import { bookingIdentityLockName } from '../src/modules/bookings/bookings.identity-locks.ts';
 import {
   isRowLockOn,
@@ -28,6 +31,41 @@ process.env.DATABASE_URL = target;
 /** Half-hour grid boundary of an Asia/Ho_Chi_Minh calendar date, as an instant. */
 function vietnamInstant(date: string, time: string) {
   return new Date(`${date}T${time}:00${VIETNAM_OFFSET}`);
+}
+
+/** Seeds one booking with an explicit status so calendar filters can be exercised. */
+function seedCalendarBooking(
+  db: ReturnType<typeof getPrisma>,
+  input: {
+    roomId: number;
+    startsAt: Date;
+    endsAt: Date;
+    status: RoomBookingStatusValue;
+    phone: string;
+    contactName: string;
+  },
+) {
+  return db.roomBooking.create({
+    data: {
+      roomId: input.roomId,
+      contactName: input.contactName,
+      phone: input.phone,
+      guestCount: 2,
+      channel: 'STAFF_ASSISTED',
+      status: input.status,
+      expectedCheckinAt: input.startsAt,
+      expectedCheckoutAt: input.endsAt,
+    },
+  });
+}
+
+/** True when any object in the response tree carries the named property. */
+function hasKey(value: unknown, key: string): boolean {
+  if (Array.isArray(value)) return value.some((item) => hasKey(item, key));
+  if (typeof value !== 'object' || value === null) return false;
+  return Object.entries(value).some(
+    ([name, child]) => name === key || hasKey(child, key),
+  );
 }
 
 test('staff assisted study-room booking on isolated MySQL', async (context) => {
@@ -598,4 +636,310 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
     releaseStuckLock();
     await stuckHolder;
   }
+
+  // --- 10. Staff calendar authorization: 401 without a session, 403 without a grant ---
+  const anonymousCalendar = await fetch(`${base}/api/v1/bookings`);
+  assert.equal(anonymousCalendar.status, 401);
+  assert.equal((await anonymousCalendar.json()).error.code, 'SESSION_REQUIRED');
+
+  const forbiddenCalendar = await requestJson(base, 'GET', '/api/v1/bookings', floorSession.cookie);
+  assert.equal(forbiddenCalendar.status, 403);
+  assert.equal(forbiddenCalendar.body.error.code, 'FORBIDDEN');
+
+  const forbiddenDetail = await requestJson(
+    base,
+    'GET',
+    `/api/v1/bookings/${created.body.id}`,
+    floorSession.cookie,
+  );
+  assert.equal(forbiddenDetail.status, 403);
+  assert.equal(forbiddenDetail.body.error.code, 'FORBIDDEN');
+
+  // --- 11. Staff detail carries the representative contact and the room identity ---
+  const calendarDetail = await requestJson(
+    base,
+    'GET',
+    `/api/v1/bookings/${created.body.id}`,
+    salesSession.cookie,
+  );
+  assert.equal(calendarDetail.status, 200, JSON.stringify(calendarDetail.body));
+  assert.equal(calendarDetail.body.id, created.body.id);
+  assert.equal(calendarDetail.body.bookingCode, bookingCodeFor(created.body.id));
+  assert.equal(calendarDetail.body.contactName, 'Guest Representative');
+  assert.equal(calendarDetail.body.phone, '84900000001');
+  assert.equal(calendarDetail.body.roomId, roomA.id);
+  assert.equal(calendarDetail.body.roomCode, 'R201');
+  assert.equal(calendarDetail.body.roomName, 'Room R201');
+  assert.equal(calendarDetail.body.status, 'HELD');
+  assert.equal(
+    calendarDetail.body.expectedCheckinAt,
+    vietnamInstant(tomorrow, '08:00').toISOString(),
+  );
+  assert.equal(
+    calendarDetail.body.expectedCheckoutAt,
+    vietnamInstant(tomorrow, '09:30').toISOString(),
+  );
+
+  const missingDetail = await requestJson(
+    base,
+    'GET',
+    '/api/v1/bookings/999999',
+    salesSession.cookie,
+  );
+  assert.equal(missingDetail.status, 404);
+  assert.equal(missingDetail.body.error.code, 'BOOKING_NOT_FOUND');
+
+  // --- 12. Staff calendar filters, stable ordering, and paging ---
+  const calendar = (query: string) =>
+    requestJson(base, 'GET', `/api/v1/bookings?${query}`, salesSession.cookie);
+  const dayAfter = vietnamDate(new Date(Date.now() + 2 * MILLISECONDS_PER_DAY));
+  const dayFour = vietnamDate(new Date(Date.now() + 4 * MILLISECONDS_PER_DAY));
+
+  const dayAfterBooking = await seedCalendarBooking(db, {
+    roomId: roomA.id,
+    startsAt: vietnamInstant(dayAfter, '10:00'),
+    endsAt: vietnamInstant(dayAfter, '11:00'),
+    status: 'HELD',
+    phone: '84977700001',
+    contactName: 'Day After Guest',
+  });
+  const cancelledBooking = await seedCalendarBooking(db, {
+    roomId: roomA.id,
+    startsAt: vietnamInstant(tomorrow, '12:00'),
+    endsAt: vietnamInstant(tomorrow, '13:00'),
+    status: 'CANCELLED',
+    phone: '84977700002',
+    contactName: 'Cancelled Guest',
+  });
+  const noShowBooking = await seedCalendarBooking(db, {
+    roomId: roomA.id,
+    startsAt: vietnamInstant(tomorrow, '13:00'),
+    endsAt: vietnamInstant(tomorrow, '14:00'),
+    status: 'NO_SHOW',
+    phone: '84977700003',
+    contactName: 'No Show Guest',
+  });
+
+  const roomPage = await calendar(`roomId=${roomA.id}&pageSize=50`);
+  assert.equal(roomPage.status, 200, JSON.stringify(roomPage.body));
+  assert.ok(roomPage.body.items.every((item: { roomId: number }) => item.roomId === roomA.id));
+  assert.equal(
+    roomPage.body.pagination.totalItems,
+    await db.roomBooking.count({ where: { roomId: roomA.id } }),
+  );
+  assert.equal(
+    roomPage.body.pagination.totalPages,
+    Math.ceil(roomPage.body.pagination.totalItems / 50),
+  );
+
+  // Each date boundary is optional and independent; the stay's opening day selects it.
+  const dayAfterPage = await calendar(
+    `roomId=${roomA.id}&fromDate=${dayAfter}&toDate=${dayAfter}&pageSize=50`,
+  );
+  assert.deepEqual(
+    dayAfterPage.body.items.map((item: { id: number }) => item.id),
+    [dayAfterBooking.id],
+  );
+  assert.equal(dayAfterPage.body.pagination.totalItems, 1);
+
+  const tomorrowPage = await calendar(
+    `roomId=${roomA.id}&fromDate=${tomorrow}&toDate=${tomorrow}&pageSize=50`,
+  );
+  const tomorrowIds: number[] = tomorrowPage.body.items.map((item: { id: number }) => item.id);
+  assert.ok(tomorrowIds.includes(created.body.id));
+  assert.equal(tomorrowIds.includes(dayAfterBooking.id), false);
+  assert.equal(tomorrowPage.body.pagination.totalItems, tomorrowIds.length);
+
+  const openStartPage = await calendar(`roomId=${roomA.id}&fromDate=${dayAfter}&pageSize=50`);
+  assert.deepEqual(
+    openStartPage.body.items.map((item: { id: number }) => item.id),
+    [dayAfterBooking.id],
+  );
+  const openEndPage = await calendar(`roomId=${roomA.id}&toDate=${tomorrow}&pageSize=50`);
+  assert.equal(openEndPage.body.pagination.totalItems, tomorrowIds.length);
+
+  // A status filter composes with the range and room filters before paging.
+  const cancelledPage = await calendar(`roomId=${roomA.id}&status=CANCELLED&pageSize=50`);
+  assert.deepEqual(
+    cancelledPage.body.items.map((item: { id: number }) => item.id),
+    [cancelledBooking.id],
+  );
+  const heldPage = await calendar(`roomId=${roomA.id}&status=HELD&pageSize=50`);
+  assert.ok(heldPage.body.items.every((item: { status: string }) => item.status === 'HELD'));
+  const heldIds = new Set(heldPage.body.items.map((item: { id: number }) => item.id));
+  assert.equal(heldIds.has(cancelledBooking.id), false);
+  assert.equal(heldIds.has(noShowBooking.id), false);
+  assert.equal(
+    heldPage.body.pagination.totalItems,
+    await db.roomBooking.count({ where: { roomId: roomA.id, status: 'HELD' } }),
+  );
+
+  const composedPage = await calendar(
+    `roomId=${roomA.id}&status=HELD&fromDate=${tomorrow}&toDate=${tomorrow}&pageSize=50`,
+  );
+  assert.ok(
+    composedPage.body.items.every(
+      (item: { roomId: number; status: string }) =>
+        item.roomId === roomA.id && item.status === 'HELD',
+    ),
+  );
+  assert.equal(
+    composedPage.body.pagination.totalItems,
+    await db.roomBooking.count({
+      where: {
+        roomId: roomA.id,
+        status: 'HELD',
+        expectedCheckinAt: { lt: vietnamInstant(dayAfter, '00:00') },
+        expectedCheckoutAt: { gt: vietnamInstant(tomorrow, '00:00') },
+      },
+    }),
+  );
+
+  // The calendar orders by booked start, then booking ID, so equal starts stay stable.
+  const allPage = await calendar('pageSize=50');
+  assert.equal(allPage.status, 200, JSON.stringify(allPage.body));
+  const orderedItems: { id: number; at: string }[] = allPage.body.items.map(
+    (item: { id: number; expectedCheckinAt: string }) => ({
+      id: item.id,
+      at: item.expectedCheckinAt,
+    }),
+  );
+  for (let index = 1; index < orderedItems.length; index += 1) {
+    const previous = orderedItems[index - 1];
+    const current = orderedItems[index];
+    assert.ok(
+      previous.at < current.at || (previous.at === current.at && previous.id < current.id),
+      `unstable order at index ${index}`,
+    );
+  }
+
+  const firstSlice = await calendar(`roomId=${roomA.id}&page=1&pageSize=2`);
+  const secondSlice = await calendar(`roomId=${roomA.id}&page=2&pageSize=2`);
+  const pagedIds = [...firstSlice.body.items, ...secondSlice.body.items].map(
+    (item: { id: number }) => item.id,
+  );
+  assert.deepEqual(
+    pagedIds,
+    roomPage.body.items.slice(0, 4).map((item: { id: number }) => item.id),
+  );
+  assert.equal(new Set(pagedIds).size, pagedIds.length);
+  assert.equal(firstSlice.body.pagination.totalItems, roomPage.body.pagination.totalItems);
+  assert.equal(secondSlice.body.pagination.totalItems, roomPage.body.pagination.totalItems);
+
+  // A page past the end keeps the filtered totals and returns no rows.
+  const pastEnd = await calendar(`roomId=${roomA.id}&page=99`);
+  assert.deepEqual(pastEnd.body.items, []);
+  assert.equal(pastEnd.body.pagination.page, 99);
+  assert.equal(pastEnd.body.pagination.totalItems, roomPage.body.pagination.totalItems);
+  assert.equal(
+    pastEnd.body.pagination.totalPages,
+    Math.ceil(roomPage.body.pagination.totalItems / 10),
+  );
+
+  // --- 13. No public response in this suite carries a representative contact ---
+  const publicCalendar = await fetch(
+    `${base}/api/v1/public/rooms/availability?date=${tomorrow}&guestCount=2&pageSize=50`,
+  );
+  assert.equal(publicCalendar.status, 200);
+  const publicBody = await publicCalendar.json();
+  for (const banned of [
+    'bookingCode',
+    'bookingId',
+    'busyIntervals',
+    'contactName',
+    'email',
+    'phone',
+    'status',
+  ]) {
+    assert.equal(hasKey(publicBody, banned), false, banned);
+  }
+  const publicSerialised = JSON.stringify(publicBody);
+  for (const contact of [
+    'Guest Representative',
+    '84900000001',
+    '84977700001',
+    '84977700002',
+  ]) {
+    assert.equal(publicSerialised.includes(contact), false, contact);
+  }
+
+  // --- 14. Count and page rows share one snapshot ---
+  // Gated on the real count read: the list pauses after counting, another session inserts a
+  // booking into the same filtered set, and the page must still answer from the first snapshot.
+  const roomSnapshot = await createRoom('R214', 4, 60_000, 30);
+  const anchorBooking = await seedCalendarBooking(db, {
+    roomId: roomSnapshot.id,
+    startsAt: vietnamInstant(dayFour, '09:00'),
+    endsAt: vietnamInstant(dayFour, '10:00'),
+    status: 'HELD',
+    phone: '84977700010',
+    contactName: 'Snapshot Anchor',
+  });
+  let releaseCountGate!: () => void;
+  const countGate = new Promise<void>((resolve) => {
+    releaseCountGate = resolve;
+  });
+  let signalCounted!: () => void;
+  const counted = new Promise<void>((resolve) => {
+    signalCounted = resolve;
+  });
+  let armedCounts = 0;
+
+  function armListCountSnapshot(tx: Transaction) {
+    return new Proxy(tx, {
+      get(target, prop, receiver) {
+        if (prop !== 'roomBooking') return Reflect.get(target, prop, receiver);
+        const model = Reflect.get(target, prop, receiver) as {
+          count: (args: unknown) => Promise<number>;
+        };
+        return new Proxy(model, {
+          get(modelTarget, modelProp) {
+            if (modelProp !== 'count') return Reflect.get(modelTarget, modelProp);
+            return async (args: unknown) => {
+              const totalItems = await modelTarget.count(args);
+              armedCounts += 1;
+              signalCounted();
+              await countGate;
+              return totalItems;
+            };
+          },
+        });
+      },
+    });
+  }
+
+  const snapshotQuery = `/api/v1/bookings?roomId=${roomSnapshot.id}&fromDate=${dayFour}&toDate=${dayFour}&pageSize=10`;
+  let snapshotResponse: Awaited<ReturnType<typeof requestJson>> | undefined;
+  let insertedBooking: { id: number } | undefined;
+  await withArmedTransactions(armListCountSnapshot, async () => {
+    const worker = requestJson(base, 'GET', snapshotQuery, salesSession.cookie);
+    await waitForLockPoint(counted, worker, 'staff calendar count read');
+    insertedBooking = await seedCalendarBooking(db, {
+      roomId: roomSnapshot.id,
+      startsAt: vietnamInstant(dayFour, '11:00'),
+      endsAt: vietnamInstant(dayFour, '12:00'),
+      status: 'HELD',
+      phone: '84977700011',
+      contactName: 'Snapshot Insert',
+    });
+    releaseCountGate();
+    snapshotResponse = await worker;
+  });
+
+  if (!snapshotResponse || !insertedBooking) {
+    throw new Error('staff calendar snapshot request was not started');
+  }
+  const snapshotPage = snapshotResponse;
+  const snapshotInsert = insertedBooking;
+  assert.equal(armedCounts, 1);
+  assert.equal(snapshotPage.body.pagination.totalItems, 1);
+  assert.deepEqual(
+    snapshotPage.body.items.map((item: { id: number }) => item.id),
+    [anchorBooking.id],
+  );
+  assert.equal(
+    snapshotPage.body.items.some((item: { id: number }) => item.id === snapshotInsert.id),
+    false,
+    'the page rows must come from the same snapshot as the count',
+  );
 });
