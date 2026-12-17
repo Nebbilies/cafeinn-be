@@ -106,10 +106,10 @@ export function shiftHistoryRowDto(row: ShiftReportRecord): ShiftHistoryRowDto {
 export function shiftDetailDto(
   row: ShiftReportRecord,
   cash: ShiftCash,
-  preserved: ShiftClosedDetailsDto | null,
+  preservedExpectedCash: number | null,
   handover: PendingHandoverDto | null,
 ): ShiftDetailDto {
-  const expectedCash = preserved?.expectedCash ?? cash.expectedCash;
+  const expectedCash = preservedExpectedCash ?? cash.expectedCash;
   return {
     shift: shiftDto(row, cash.openingBalance),
     employee: { id: row.employee.id, fullName: row.employee.fullName },

@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { ApiError } from "../../common/api-error.ts";
 import { audit } from "../../common/audit/audit.ts";
 import { pageResult } from "../../common/pagination.ts";
@@ -170,16 +171,27 @@ function normalizedShiftExplanation(value: string | undefined) {
   return trimmed.length === 0 ? null : trimmed;
 }
 
+const legacyExpectedCash = z.object({ expectedCash: z.int() });
+
+function recordedExpectedCash(details: unknown): number | null {
+  const parsed = legacyExpectedCash.safeParse(details);
+  return parsed.success ? parsed.data.expectedCash : null;
+}
+
 /**
- * The reconciliation a close preserved, plus the handover summary whenever the
- * snapshot carries one. A shift closed outside the close endpoint, or a partial
- * snapshot, leaves the frozen ledger as the only available evidence.
+ * The reconciliation a close preserved, plus the recorded expected cash and
+ * handover summary whenever the audit carries them. Full snapshot validation
+ * stays required for close replay; report detail reads honor a legacy
+ * `expectedCash` independently and fall back to the frozen ledger otherwise.
  */
 async function findShiftCloseEvidence(tx: Transaction, shiftId: number) {
   const details = (await findShiftClosedAuditDetails(tx, shiftId))?.details;
   const stored = shiftClosedDetails.safeParse(details);
   return {
     reconciliation: stored.success ? stored.data : null,
+    expectedCash: stored.success
+      ? stored.data.expectedCash
+      : recordedExpectedCash(details),
     handover: preservedHandoverDto(details),
   };
 }
@@ -221,7 +233,6 @@ async function replayShiftClose(
   shift: ShiftRecord,
   countedCash: number,
   explanation: string | null,
-  closedByEmployeeId: number,
 ) {
   if (
     shift.countedCash !== countedCash ||
@@ -230,22 +241,8 @@ async function replayShiftClose(
     throw new ApiError(409, "SHIFT_ALREADY_CLOSED");
   }
   const stored = await findShiftCloseEvidence(tx, shift.id);
-  if (stored.reconciliation) return shiftCloseDto(shift, stored.reconciliation);
-  // A shift closed outside this endpoint has no snapshot; the frozen ledger and
-  // the live pending work are the only available evidence.
-  const cash = await readShiftCash(tx, shift);
-  const handover = pendingHandoverDto(await findPendingHandover(tx));
-  return shiftCloseDto(
-    shift,
-    shiftClosedDetailsPayload(
-      shift,
-      cash,
-      handover,
-      countedCash,
-      explanation,
-      closedByEmployeeId,
-    ),
-  );
+  if (!stored.reconciliation) throw new ApiError(409, "SHIFT_ALREADY_CLOSED");
+  return shiftCloseDto(shift, stored.reconciliation);
 }
 
 /**
@@ -312,7 +309,7 @@ export function closeShift(token: string, shiftId: number, input: CloseShiftInpu
     if (shift === null) throw new ApiError(404, "SHIFT_NOT_FOUND");
     const explanation = normalizedShiftExplanation(input.explanation);
     if (shift.closedAt !== null) {
-      return replayShiftClose(tx, shift, input.countedCash, explanation, actor.id);
+      return replayShiftClose(tx, shift, input.countedCash, explanation);
     }
     return writeShiftClose(tx, shift, actor.id, input.countedCash, explanation);
   });
@@ -348,6 +345,6 @@ export async function readShiftReportDetail(token: string, shiftId: number) {
     const cash = await readShiftCash(tx, row, row.previousShift?.countedCash ?? 0);
     if (row.closedAt === null) return shiftDetailDto(row, cash, null, null);
     const evidence = await findShiftCloseEvidence(tx, row.id);
-    return shiftDetailDto(row, cash, evidence.reconciliation, evidence.handover);
+    return shiftDetailDto(row, cash, evidence.expectedCash, evidence.handover);
   }, "RepeatableRead");
 }

@@ -89,16 +89,16 @@ function gatedDrawerTransaction(tx: Transaction, gate: DrawerGate): Transaction 
   });
 }
 
-async function withGatedDrawer<T>(
+async function withTransactionProxy<T>(
   db: Database,
-  gate: DrawerGate,
+  wrap: (tx: Transaction) => Transaction,
   run: () => Promise<T>,
 ): Promise<T> {
   const original = db.$transaction;
   db.$transaction = ((work: (tx: Transaction) => Promise<unknown>, options?: unknown) =>
     original.call(
       db,
-      (tx: Transaction) => work(gatedDrawerTransaction(tx, gate)),
+      (tx: Transaction) => work(wrap(tx)),
       options as Parameters<typeof original>[1],
     )) as unknown as typeof db.$transaction;
   try {
@@ -106,6 +106,14 @@ async function withGatedDrawer<T>(
   } finally {
     db.$transaction = original;
   }
+}
+
+function withGatedDrawer<T>(
+  db: Database,
+  gate: DrawerGate,
+  run: () => Promise<T>,
+): Promise<T> {
+  return withTransactionProxy(db, (tx) => gatedDrawerTransaction(tx, gate), run);
 }
 
 /**
@@ -372,12 +380,42 @@ async function assertShiftStillOpen(db: Database, shiftId: number) {
   assert.equal(await countShiftClosedAudits(db, shiftId), 0);
 }
 
+/** Signal when a close transaction reaches its shift-row `FOR UPDATE` query. */
+function isShiftRowLockQuery(sql: string) {
+  return (
+    /from\s+cashier_shifts\b/i.test(sql) &&
+    /\bfor\s+update\b/i.test(sql) &&
+    !/\bnowait\b/i.test(sql)
+  );
+}
+
+function shiftRowLockProxy(tx: Transaction, onReach: () => void): Transaction {
+  return new Proxy(tx, {
+    get(target, property, receiver) {
+      if (property !== "$queryRaw") return Reflect.get(target, property, receiver);
+      return (strings: TemplateStringsArray, ...values: unknown[]) => {
+        if (isShiftRowLockQuery(strings.join("?"))) onReach();
+        return target.$queryRaw(strings, ...values);
+      };
+    },
+  });
+}
+
+function withShiftRowLockSignal<T>(
+  db: Database,
+  onReach: () => void,
+  run: () => Promise<T>,
+): Promise<T> {
+  return withTransactionProxy(db, (tx) => shiftRowLockProxy(tx, onReach), run);
+}
+
 /** Structured `SHIFT_CLOSED` details, read as a plain object for field assertions. */
 function auditDetailsObject(details: unknown) {
   return details as Record<string, unknown>;
 }
 
 test("cashier shift open chains the drawer handover without moving prior money", async (context) => {
+  const testStart = Date.now();
   const db = getPrisma();
   context.after(disconnectDatabase);
   assert.equal(
@@ -524,7 +562,7 @@ test("cashier shift open chains the drawer handover without moving prior money",
   );
 
   const firstShift = await db.cashierShift.findFirstOrThrow({ where: { closedAt: null } });
-  const closedAt = new Date("2026-12-17T09:00:00.000Z");
+  const closedAt = new Date(testStart - 4 * 3_600_000);
   await db.cashierShift.update({
     where: { id: firstShift.id },
     data: { closedAt, countedCash: 130_000 },
@@ -584,7 +622,7 @@ test("cashier shift open chains the drawer handover without moving prior money",
       const secondShift = await db.cashierShift.findFirstOrThrow({ where: { closedAt: null } });
       await db.cashierShift.update({
         where: { id: secondShift.id },
-        data: { closedAt: new Date("2026-12-17T12:00:00.000Z"), countedCash: 200_000 },
+        data: { closedAt: new Date(testStart - 3 * 3_600_000), countedCash: 200_000 },
       });
 
       const responses = await raceConcurrentShiftWrites(db, "open", [
@@ -945,7 +983,7 @@ test("cashier shift open chains the drawer handover without moving prior money",
 
   await db.cashierShift.update({
     where: { id: drawerShift.id },
-    data: { closedAt: new Date("2026-12-17T13:00:00.000Z"), countedCash: 285_000 },
+    data: { closedAt: new Date(testStart - 2 * 3_600_000), countedCash: 285_000 },
   });
 
   await context.test(
@@ -1407,13 +1445,26 @@ test("cashier shift open chains the drawer handover without moving prior money",
           "FOR UPDATE NOWAIT must conflict while requireOpenShift holds its shared lock",
         );
 
-        closeWorker = closeShiftRequest(base, firstCookie, seamShift.id, {
-          countedCash: 387_000,
+        let resolveCloseReachedLock!: () => void;
+        const closeReachedLock = new Promise<void>((resolve) => {
+          resolveCloseReachedLock = resolve;
         });
-        releaseSeam();
+        const activeClose = await withShiftRowLockSignal(
+          db,
+          resolveCloseReachedLock,
+          async () => {
+            const pending = closeShiftRequest(base, firstCookie, seamShift.id, {
+              countedCash: 387_000,
+            });
+            closeWorker = pending;
+            await awaitGateSignal(closeReachedLock, pending, "close shift-row lock");
+            releaseSeam();
+            return pending;
+          },
+        );
         assert.equal(await paymentWorker, seamShift.id);
 
-        const closed = shiftCloseOutput.parse(await readJson(await closeWorker, 200));
+        const closed = shiftCloseOutput.parse(await readJson(activeClose, 200));
         assert.equal(closed.expectedCash, 387_000);
         assert.equal(closed.difference, 0);
       } finally {
@@ -1808,10 +1859,16 @@ test("cashier shift open chains the drawer handover without moving prior money",
         drawerShift.previousShiftId!,
       );
       assert.equal(preservedOnly.countedCash, 200_000);
-      assert.equal(preservedOnly.expectedCash, 130_000);
-      assert.equal(preservedOnly.difference, 70_000);
+      assert.equal(preservedOnly.expectedCash, 200_000);
+      assert.equal(preservedOnly.difference, 0);
       assert.equal(preservedOnly.handover?.orders.length, 1);
       assert.equal(preservedOnly.handover?.roomRentals.length, 1);
+
+      const legacyReplay = await closeShiftRequest(base, firstCookie, drawerShift.id, {
+        countedCash: 285_000,
+      });
+      assert.equal(legacyReplay.status, 409);
+      assert.equal((await legacyReplay.json()).error.code, "SHIFT_ALREADY_CLOSED");
     },
   );
 });
