@@ -1,4 +1,3 @@
-import { MAX_SIGNED_INT } from '../../common/constants/database-limits.constants.ts';
 import { ROOMS_MANAGE_PERMISSION } from '../rooms/rooms.constants.ts';
 
 export const ROOM_BOOKING_ENTITY_TYPE = 'room_bookings';
@@ -45,22 +44,10 @@ export const BOOKING_STAFF_PERMISSIONS = [
  */
 export const BOOKING_CODE_PREFIX = 'DP';
 export const BOOKING_CODE_MIN_DIGITS = 3;
+export const ROOM_BOOKING_LIST_SORTS = ['start-asc', 'start-desc', 'code-asc', 'code-desc'] as const;
+export const MAX_BOOKING_SEARCH_LENGTH = 100;
+export const MIN_BOOKING_PHONE_SEARCH_DIGITS = 3;
 export const BOOKING_CODE_PATTERN = /^DP\d{3,}$/;
-
-export function bookingCodeFor(bookingId: number): string {
-  return BOOKING_CODE_PREFIX + String(bookingId).padStart(BOOKING_CODE_MIN_DIGITS, '0');
-}
-
-/**
- * Resolves a booking code back to its booking ID. Only the canonical form the server derives is
- * accepted, so `DP0007` and `DP7` never address booking 7.
- */
-export function bookingIdFromCode(code: string): number | null {
-  if (!BOOKING_CODE_PATTERN.test(code)) return null;
-  const id = Number(code.slice(BOOKING_CODE_PREFIX.length));
-  if (!Number.isSafeInteger(id) || id < 1 || id > MAX_SIGNED_INT) return null;
-  return bookingCodeFor(id) === code ? id : null;
-}
 
 /** The created booking never carries a final price; the estimate is advisory and priced at check-in. */
 export const ROOM_BOOKING_ESTIMATE_NOTE =
@@ -80,7 +67,7 @@ export const DEFAULT_BOOKING_HOLD_GRACE_MINUTES = 45;
 export const DEFAULT_BOOKING_CANCELLATION_DEADLINE_MINUTES = 6 * 60;
 
 /** Booking writes retry this many times when InnoDB reports a deadlock or lock-wait timeout. */
-export const BOOKING_WRITE_ATTEMPTS = 3;
+export const BOOKING_WRITE_RETRY_DELAYS_MS = [250, 750] as const;
 
 /**
  * The hold expiry sweep converts due `HELD` bookings to `NO_SHOW` on this cadence, and releases at

@@ -77,6 +77,8 @@ For `test:menu:db`, apply migrations to a fresh loopback MySQL schema named `caf
 
 For `test:rooms:db`, apply migrations to a fresh, unseeded loopback MySQL schema named `cafeinn_rooms_test_*`, set `ROOMS_TEST_DATABASE_URL` to that schema, and run `npm run test:rooms:db`. Each run uses a fresh schema.
 
+Room-booking creation uses one InnoDB lock row shared by assisted and online requests. Apply the room-booking lock migration before deploying the API. The migration inserts the internal row; demo seeding is independent. A busy creation lock is retried and then returns `409 BOOKING_CONFLICT`.
+
 For `test:bookings:db`, apply migrations to a fresh, unseeded loopback MySQL schema named `cafeinn_rooms_test_*` and run `npm run test:bookings:db` against it through the shared `ROOMS_TEST_DATABASE_URL` guard. The suite writes its own permission, employee, and study-room fixtures and rejects a nonempty schema, so use a schema that `test:rooms:db` has not used.
 
 For `test:bookings-online:db`, use the same `ROOMS_TEST_DATABASE_URL` guard and another fresh, unseeded `cafeinn_rooms_test_*` schema, then run `npm run test:bookings-online:db`. The suite seeds its own study rooms and booking policy, sets `ROOM_BOOKING_SECRET` itself, and rejects a nonempty schema. Online room booking needs `ROOM_BOOKING_SECRET` (at least 32 characters) in the running environment; without it the public challenge endpoint answers 503 `ROOM_BOOKING_VERIFICATION_UNAVAILABLE`.

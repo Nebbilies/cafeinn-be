@@ -4,9 +4,8 @@ import test from 'node:test';
 import { createApp } from '../src/app.ts';
 import { ApiError } from '../src/common/api-error.ts';
 import {
-  bookingCodeFor,
-  bookingIdFromCode,
 } from '../src/modules/bookings/bookings.constants.ts';
+import { bookingCodeFor, bookingIdFromCode } from '../src/modules/bookings/utils/booking-code.ts';
 import {
   ROOM_BOOKING_MANAGEMENT_DURATION_MINUTES,
   ROOM_BOOKING_REQUESTS_PER_MINUTE,

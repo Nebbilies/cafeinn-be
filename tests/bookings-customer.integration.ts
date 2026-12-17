@@ -10,8 +10,8 @@ import { disconnectDatabase, getPrisma } from '../src/database/prisma.ts';
 import {
   BOOKING_CANCELLATION_DEADLINE_SETTING_KEY,
   BOOKING_HOLD_GRACE_SETTING_KEY,
-  bookingCodeFor,
 } from '../src/modules/bookings/bookings.constants.ts';
+import { bookingCodeFor } from '../src/modules/bookings/utils/booking-code.ts';
 import type { RoomBookingStatusValue } from '../src/modules/bookings/bookings.constants.ts';
 import {
   createPublicBookingClient,

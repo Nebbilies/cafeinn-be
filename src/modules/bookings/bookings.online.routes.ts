@@ -30,6 +30,7 @@ export const roomBookingOnlineErrorHandler: ErrorRequestHandler = createErrorHan
   ORIGIN_REJECTED: 'This request came from an untrusted website.',
   REQUEST_TOO_LARGE: 'The request body exceeds the size limit.',
   RATE_LIMITED: 'Wait before trying again.',
+  EMAIL_SEND_FAILED: 'Unable to send the verification email. Wait a minute and try again.',
   ROOM_NOT_FOUND: 'The study room was not found.',
   ROOM_UNAVAILABLE: 'The study room is unavailable for booking.',
   ROOM_CAPACITY_EXCEEDED: 'The guest count exceeds the study room capacity.',
@@ -38,7 +39,7 @@ export const roomBookingOnlineErrorHandler: ErrorRequestHandler = createErrorHan
   CUSTOMER_BOOKING_CONFLICT:
     'You already have an overlapping study-room booking in that interval.',
   BOOKING_CONFLICT:
-    'Another booking for this guest is being processed. Reload and retry.',
+    'Booking is busy. Try again shortly.',
   VERIFICATION_INVALID:
     'The verification code is wrong, already used, or no longer accepted.',
   VERIFICATION_EXPIRED: 'The verification code has expired. Request a new one.',

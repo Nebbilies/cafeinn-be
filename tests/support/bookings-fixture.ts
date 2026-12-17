@@ -87,30 +87,31 @@ export function gate() {
   return { opened, release };
 }
 
-type IdentityLockRace = {
-  lockName: string;
+type BookingWriteLockRace = {
   matched: number;
   signalFirst: () => void;
   signalSecond: () => void;
   gate: Promise<void>;
 };
 
-/** `$queryRaw` proxy that parks the first real `GET_LOCK` call until the second reaches it. */
-function armIdentityLock(race: IdentityLockRace) {
+/** Holds the acquired row until the second real NOWAIT query completes. */
+function armBookingWriteLock(race: BookingWriteLockRace) {
   return (tx: Transaction) =>
     new Proxy(tx, {
       get(target, property, receiver) {
         if (property !== '$queryRaw') return Reflect.get(target, property, receiver);
         return async (strings: TemplateStringsArray, ...values: unknown[]) => {
           const rendered = strings.join('?');
-          if (!/\bGET_LOCK\b/.test(rendered) || values[0] !== race.lockName) {
+          if (!rendered.includes('FROM room_booking_write_locks')) {
             return target.$queryRaw(strings, ...values);
           }
           race.matched += 1;
           if (race.matched > 1) {
-            const query = target.$queryRaw(strings, ...values);
-            race.signalSecond();
-            return query;
+            try {
+              return await target.$queryRaw(strings, ...values);
+            } finally {
+              race.signalSecond();
+            }
           }
           const rows = await target.$queryRaw(strings, ...values);
           race.signalFirst();
@@ -121,37 +122,30 @@ function armIdentityLock(race: IdentityLockRace) {
     });
 }
 
-export type IdentityLockRaceOptions<First, Second> = {
-  lockName: string;
+export type BookingWriteLockRaceOptions<First, Second> = {
   first: () => Promise<First>;
   second: () => Promise<Second>;
   firstLabel: string;
   secondLabel: string;
 };
 
-/**
- * Runs two HTTP workers through one gated advisory lock, so both are inside the critical section
- * at the same time. The wait signals the real `GET_LOCK` query, the gate is released inside the
- * `finally` that also settles every started worker, and the number of matched lock queries is
- * returned so a caller can prove both workers really passed through it.
- */
-export async function raceAtIdentityLock<First, Second>(
-  options: IdentityLockRaceOptions<First, Second>,
+/** Runs both workers against the same InnoDB creation row and settles them after the gate opens. */
+export async function raceAtBookingWriteLock<First, Second>(
+  options: BookingWriteLockRaceOptions<First, Second>,
 ): Promise<{ matched: number; first: First; second: Second }> {
   const firstReached = gatedSignal();
   const secondReached = gatedSignal();
-  const identityGate = gate();
-  const race: IdentityLockRace = {
-    lockName: options.lockName,
+  const writeGate = gate();
+  const race: BookingWriteLockRace = {
     matched: 0,
     signalFirst: firstReached.signal,
     signalSecond: secondReached.signal,
-    gate: identityGate.opened,
+    gate: writeGate.opened,
   };
   let firstWorker: Promise<First> | undefined;
   let secondWorker: Promise<Second> | undefined;
   try {
-    await withArmedTransactions(armIdentityLock(race), async () => {
+    await withArmedTransactions(armBookingWriteLock(race), async () => {
       firstWorker = options.first();
       await waitForLockPoint(firstReached.reached, firstWorker, options.firstLabel);
       secondWorker = options.second();
@@ -162,11 +156,11 @@ export async function raceAtIdentityLock<First, Second>(
         `${options.firstLabel} or ${options.secondLabel} was not started`,
       );
     }
-    identityGate.release();
+    writeGate.release();
     const [first, second] = await Promise.all([firstWorker, secondWorker]);
     return { matched: race.matched, first, second };
   } finally {
-    identityGate.release();
+    writeGate.release();
     await Promise.allSettled([firstWorker, secondWorker]);
   }
 }

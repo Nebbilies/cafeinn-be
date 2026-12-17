@@ -1,5 +1,5 @@
 import type { RoomBookingStatus } from '../../generated/prisma/enums.ts';
-import { bookingCodeFor } from './bookings.constants.ts';
+import { bookingCodeFor } from './utils/booking-code.ts';
 import { cancellationDeadline, type BookingPolicy } from './bookings.policy.ts';
 import type { CustomerRoomBookingRow } from './bookings.customer.repository.ts';
 

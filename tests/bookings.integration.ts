@@ -8,15 +8,11 @@ import { disconnectDatabase, getPrisma } from '../src/database/prisma.ts';
 import { type Transaction, transaction } from '../src/database/transaction.ts';
 import { hashPassword } from '../src/modules/auth/auth-password.ts';
 import {
-  bookingCodeFor,
   BOOKING_HOLD_GRACE_SETTING_KEY,
   type RoomBookingStatusValue,
 } from '../src/modules/bookings/bookings.constants.ts';
-import {
-  BOOKING_IDENTITY_LOCK_TIMEOUT_SECONDS,
-  bookingIdentityLockName,
-  withBookingIdentityLocks,
-} from '../src/modules/bookings/bookings.identity-locks.ts';
+import { bookingCodeFor } from '../src/modules/bookings/utils/booking-code.ts';
+import { lockRoomBookingCreation } from '../src/modules/bookings/bookings.repository.ts';
 import { hasRoomIntervalConflict } from '../src/modules/rooms/rooms.public.ts';
 import { releaseDueHeldBookings } from '../src/modules/bookings/bookings.public.ts';
 import {
@@ -24,12 +20,11 @@ import {
   createRoom,
   gate,
   gatedSignal,
-  raceAtIdentityLock,
+  raceAtBookingWriteLock,
   vietnamInstant,
   type RoomInput,
 } from './support/bookings-fixture.ts';
 import {
-  isRowLockOn,
   login,
   requestJson,
   waitForLockPoint,
@@ -83,39 +78,6 @@ function hasKey(value: unknown, key: string): boolean {
   );
 }
 
-type RoomLockRace = {
-  roomId: number;
-  matched: number;
-  signalFirst: () => void;
-  signalSecond: () => void;
-  gate: Promise<void>;
-};
-
-/** `$queryRaw` proxy that parks the first study_rooms row lock until the second reaches it. */
-function armRoomLock(race: RoomLockRace) {
-  return (tx: Transaction) =>
-    new Proxy(tx, {
-      get(target, prop, receiver) {
-        if (prop !== '$queryRaw') return Reflect.get(target, prop, receiver);
-        return async (strings: TemplateStringsArray, ...values: unknown[]) => {
-          if (!isRowLockOn(strings, values, 'FROM study_rooms', race.roomId)) {
-            return target.$queryRaw(strings, ...values);
-          }
-          race.matched += 1;
-          if (race.matched > 1) {
-            const query = target.$queryRaw(strings, ...values);
-            race.signalSecond();
-            return query;
-          }
-          const rows = await target.$queryRaw(strings, ...values);
-          race.signalFirst();
-          await race.gate;
-          return rows;
-        };
-      },
-    });
-}
-
 type ListCountProbe = {
   matched: number;
   signal: () => void;
@@ -127,22 +89,16 @@ function armListCountSnapshot(probe: ListCountProbe) {
   return (tx: Transaction) =>
     new Proxy(tx, {
       get(target, prop, receiver) {
-        if (prop !== 'roomBooking') return Reflect.get(target, prop, receiver);
-        const model = Reflect.get(target, prop, receiver) as {
-          count: (args: unknown) => Promise<number>;
+        if (prop !== '$queryRaw') return Reflect.get(target, prop, receiver);
+        return async (strings: TemplateStringsArray, ...values: unknown[]) => {
+          const result = await target.$queryRaw(strings, ...values);
+          if (strings[0].includes('SELECT COUNT(*) AS total')) {
+            probe.matched += 1;
+            probe.signal();
+            await probe.gate;
+          }
+          return result;
         };
-        return new Proxy(model, {
-          get(modelTarget, modelProp) {
-            if (modelProp !== 'count') return Reflect.get(modelTarget, modelProp);
-            return async (args: unknown) => {
-              const totalItems = await modelTarget.count(args);
-              probe.matched += 1;
-              probe.signal();
-              await probe.gate;
-              return totalItems;
-            };
-          },
-        });
       },
     });
 }
@@ -494,51 +450,23 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
   assert.equal(laterSameCustomer.status, 201, JSON.stringify(laterSameCustomer.body));
 
   // --- 7. Concurrent same-room creates: exactly one HELD booking ---
-  // Gated on the real study_rooms row lock. The first worker holds the lock, the second blocks
-  // on it, then observes the committed booking and is refused with BOOKING_SLOT_TAKEN.
-  const firstLocked = gatedSignal();
-  const secondLocked = gatedSignal();
-  const firstLockGate = gate();
-  const roomLockRace: RoomLockRace = {
-    roomId: roomRace.id,
-    matched: 0,
-    signalFirst: firstLocked.signal,
-    signalSecond: secondLocked.signal,
-    gate: firstLockGate.opened,
-  };
-
   const raceInterval = { startTime: '19:00', endTime: '20:00' };
-  let firstRoomRace: ReturnType<typeof book> | undefined;
-  let secondRoomRace: ReturnType<typeof book> | undefined;
-  try {
-    await withArmedTransactions(armRoomLock(roomLockRace), async () => {
-      firstRoomRace = book(
-        managerSession.cookie,
-        bookingBody(roomRace.id, raceInterval, { phone: '0900000020' }),
-      );
-      await waitForLockPoint(firstLocked.reached, firstRoomRace, 'first same-room booking attempt');
-      secondRoomRace = book(
-        salesSession.cookie,
-        bookingBody(roomRace.id, raceInterval, { phone: '0900000021' }),
-      );
-      await waitForLockPoint(secondLocked.reached, secondRoomRace, 'second same-room booking attempt');
-    });
-    if (!firstRoomRace || !secondRoomRace) {
-      throw new Error('same-room booking workers were not started');
-    }
-    firstLockGate.release();
-    const [roomRaceOne, roomRaceTwo] = await Promise.all([firstRoomRace, secondRoomRace]);
-    assert.deepEqual(
-      [roomRaceOne.status, roomRaceTwo.status].sort((left, right) => left - right),
-      [201, 409],
-    );
-    const roomRaceConflict = roomRaceOne.status === 409 ? roomRaceOne.body : roomRaceTwo.body;
-    assert.equal(roomRaceConflict.error.code, 'BOOKING_SLOT_TAKEN');
-  } finally {
-    firstLockGate.release();
-    await Promise.allSettled([firstRoomRace, secondRoomRace]);
-  }
-  assert.equal(roomLockRace.matched, 2);
+  const roomRaceResult = await raceAtBookingWriteLock({
+    first: () => book(
+      managerSession.cookie,
+      bookingBody(roomRace.id, raceInterval, { phone: '0900000020' }),
+    ),
+    second: () => book(
+      salesSession.cookie,
+      bookingBody(roomRace.id, raceInterval, { phone: '0900000021' }),
+    ),
+    firstLabel: 'first same-room booking attempt',
+    secondLabel: 'second same-room booking attempt',
+  });
+  assert.equal(roomRaceResult.first.status, 201, JSON.stringify(roomRaceResult.first.body));
+  assert.equal(roomRaceResult.second.status, 409, JSON.stringify(roomRaceResult.second.body));
+  assert.equal(roomRaceResult.second.body.error.code, 'BOOKING_SLOT_TAKEN');
+  assert.equal(roomRaceResult.matched, 2);
   assert.equal(
     await db.roomBooking.count({
       where: {
@@ -550,11 +478,9 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
   );
 
   // --- 8. Concurrent cross-room creates for one customer: exactly one booking ---
-  // Gated on the real identity advisory lock. Both workers share the normalised phone key though
-  // they write different rooms, so only the identity lock serialises them.
+  // Both workers share a normalized phone and acquire the same creation row.
   const identityInterval = { startTime: '21:00', endTime: '22:00' };
-  const identityRace = await raceAtIdentityLock({
-    lockName: bookingIdentityLockName('phone:84912345678'),
+  const identityRace = await raceAtBookingWriteLock({
     first: () =>
       book(
         managerSession.cookie,
@@ -587,57 +513,41 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
     }),
     1,
   );
-  // No advisory lock survives the requests: a third create for the same customer now resolves
-  // against stored data instead of waiting.
+  // The previous transactions released the row and adjacent intervals remain bookable.
   const afterRace = await book(
     secondSalesSession.cookie,
     bookingBody(roomCrossB.id, { startTime: '22:00', endTime: '22:30' }, { phone: '0912345678' }),
   );
   assert.equal(afterRace.status, 201, JSON.stringify(afterRace.body));
 
-  // --- 9. A stuck identity lock holder bounds the wait instead of hanging the request ---
-  // Another session keeps the guest's identity lock; the create must give up after the documented
-  // timeout and answer with the stable BOOKING_CONFLICT code.
+  // --- 9. A held creation row bounds contention and rolls back cleanly ---
   const stuckPhone = '0999000009';
-  const stuckLock = bookingIdentityLockName('phone:84999000009');
   const stuckLockGate = gate();
   const stuckLockHeld = gatedSignal();
   const stuckHolder = transaction(async (tx) => {
-    const rows = await tx.$queryRaw`SELECT GET_LOCK(${stuckLock}, 0) AS acquired`;
-    const acquired = (rows as { acquired?: unknown }[])[0]?.acquired;
-    assert.equal(Number(acquired), 1, 'stuck holder must acquire the identity lock');
-    try {
-      stuckLockHeld.signal();
-      await stuckLockGate.opened;
-    } finally {
-      await tx.$queryRaw`SELECT RELEASE_LOCK(${stuckLock})`.catch(() => undefined);
-    }
+    await lockRoomBookingCreation(tx);
+    stuckLockHeld.signal();
+    await stuckLockGate.opened;
+    throw new Error('Roll back the test holder.');
   });
+  const blockedPayload = bookingBody(
+    roomCrossA.id, { startTime: '22:30', endTime: '23:00' }, { phone: stuckPhone },
+  );
   try {
-    await waitForLockPoint(stuckLockHeld.reached, stuckHolder, 'stuck identity lock holder');
+    await waitForLockPoint(stuckLockHeld.reached, stuckHolder, 'creation lock holder');
     const startedAt = Date.now();
-    const blocked = await book(
-      salesSession.cookie,
-      bookingBody(roomCrossB.id, { startTime: '22:30', endTime: '23:00' }, { phone: stuckPhone }),
-    );
+    const blocked = await book(salesSession.cookie, blockedPayload);
     const elapsedMs = Date.now() - startedAt;
-    const maxWaitMs = BOOKING_IDENTITY_LOCK_TIMEOUT_SECONDS * 1_000 + 4_000;
-    assert.equal(blocked.status, 409);
+    assert.equal(blocked.status, 409, JSON.stringify(blocked.body));
     assert.equal(blocked.body.error.code, 'BOOKING_CONFLICT');
-    assert.ok(elapsedMs >= 4_500, `the wait must be bounded, not immediate (took ${elapsedMs} ms)`);
-    assert.ok(
-      elapsedMs <= maxWaitMs,
-      `the wait must finish near the ${BOOKING_IDENTITY_LOCK_TIMEOUT_SECONDS}s lock timeout (took ${elapsedMs} ms)`,
-    );
-    assert.equal(
-      await db.roomBooking.count({ where: { phone: '84999000009' } }),
-      0,
-      'a bounded lock wait creates no booking',
-    );
+    assert.ok(elapsedMs >= 950 && elapsedMs < 5_000, `bounded retry took ${elapsedMs} ms`);
+    assert.equal(await db.roomBooking.count({ where: { phone: '84999000009' } }), 0);
   } finally {
     stuckLockGate.release();
     await Promise.allSettled([stuckHolder]);
   }
+  const afterRollbackLock = await book(salesSession.cookie, blockedPayload);
+  assert.equal(afterRollbackLock.status, 201, JSON.stringify(afterRollbackLock.body));
 
   // --- 10. Staff calendar authorization: 401 without a session, 403 without a grant ---
   const anonymousCalendar = await fetch(`${base}/api/v1/bookings`);
@@ -837,6 +747,49 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
     pastEnd.body.pagination.totalPages,
     Math.ceil(roomPage.body.pagination.totalItems / 10),
   );
+
+  const searchMatch = await seedCalendarBooking(db, {
+    roomId: roomA.id,
+    startsAt: vietnamInstant(dayFour, '15:00'),
+    endsAt: vietnamInstant(dayFour, '16:00'),
+    status: 'HELD',
+    phone: '84911981234',
+    contactName: 'Đặng Mỹ 100%',
+  });
+  const secondSearchMatch = await seedCalendarBooking(db, {
+    roomId: roomA.id,
+    startsAt: vietnamInstant(dayFour, '15:00'),
+    endsAt: vietnamInstant(dayFour, '16:00'),
+    status: 'HELD',
+    phone: '84911981235',
+    contactName: 'Đặng Mỹ 100x',
+  });
+  for (const [query, expected] of [
+    ['search=dang+my&sort=start-desc&pageSize=1', secondSearchMatch.id],
+    ['search=dang+my&sort=start-desc&pageSize=1&page=2', searchMatch.id],
+    ['search=dang+my&sort=start-asc&pageSize=1', searchMatch.id],
+    ['search=dang+my&sort=code-desc&pageSize=1', secondSearchMatch.id],
+    ['search=dang+my&sort=code-asc&pageSize=1', searchMatch.id],
+  ] as const) {
+    const result = await calendar(`roomId=${roomA.id}&status=HELD&${query}`);
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    assert.equal(result.body.pagination.totalItems, 2, query);
+    assert.equal(result.body.items[0].id, expected, query);
+  }
+  for (const search of [bookingCodeFor(searchMatch.id), '0911981234', '100%']) {
+    const result = await calendar(`roomId=${roomA.id}&search=${encodeURIComponent(search)}`);
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    assert.deepEqual(result.body.items.map(({ id }: { id: number }) => id), [searchMatch.id], search);
+  }
+  const phonePrefix = await calendar(`roomId=${roomA.id}&search=0911981&sort=code-asc`);
+  assert.equal(phonePrefix.status, 200, JSON.stringify(phonePrefix.body));
+  assert.deepEqual(
+    phonePrefix.body.items.map(({ id }: { id: number }) => id),
+    [searchMatch.id, secondSearchMatch.id],
+  );
+  const byRoom = await calendar(`roomId=${roomA.id}&search=${roomA.code}`);
+  assert.equal(byRoom.status, 200, JSON.stringify(byRoom.body));
+  assert.ok(byRoom.body.items.some(({ roomId }: { roomId: number }) => roomId === roomA.id));
 
   // --- 13. No public response in this suite carries a representative contact ---
   const publicCalendar = await fetch(
@@ -1442,42 +1395,26 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
     await db.systemSetting.delete({ where: { key: BOOKING_HOLD_GRACE_SETTING_KEY } });
   }
 
-  // --- 23. Timed-out identity-lock transaction releases its lock on pool return and keeps UTC ---
-  let timedOutConnectionId: number | undefined;
+  // --- 23. A timed-out booking transaction releases the InnoDB creation row ---
   const timedOutPhone = '0999000010';
-  const timedOutIdentityKey = 'phone:84999000010';
-  const timedOutLock = bookingIdentityLockName(timedOutIdentityKey);
   const timedOutHeld = gatedSignal();
   const timeoutAbort = new AbortController();
   let timedOutTx: Promise<unknown> | undefined;
   try {
     timedOutTx = db.$transaction(
       async (tx) => {
-        const rows = await tx.$queryRaw`SELECT CONNECTION_ID() AS id`;
-        timedOutConnectionId = Number((rows as { id?: unknown }[])[0]?.id);
-        return withBookingIdentityLocks(tx, [timedOutIdentityKey], async () => {
-          timedOutHeld.signal();
-          await delay(400, undefined, { signal: timeoutAbort.signal }).catch(() => undefined);
-        });
+        await lockRoomBookingCreation(tx);
+        timedOutHeld.signal();
+        await delay(1_000, undefined, { signal: timeoutAbort.signal }).catch(() => undefined);
       },
-      { timeout: 50 },
+      { timeout: 250 },
     );
-    await waitForLockPoint(timedOutHeld.reached, timedOutTx, 'timed-out identity lock holder');
-    await assert.rejects(timedOutTx);
+    await waitForLockPoint(timedOutHeld.reached, timedOutTx, 'timed-out creation lock holder');
+    await assert.rejects(timedOutTx, { code: 'P2028' });
   } finally {
     timeoutAbort.abort();
     await Promise.allSettled([timedOutTx]);
   }
-  assert.ok(
-    timedOutConnectionId !== undefined,
-    'timed-out transaction must record its connection id',
-  );
-  const lockState = await db.$queryRaw`SELECT IS_USED_LOCK(${timedOutLock}) AS holder`;
-  assert.equal(
-    (lockState as { holder?: unknown }[])[0]?.holder ?? null,
-    null,
-    'timed-out pooled connection must not retain its advisory lock',
-  );
   const poolSessions = await Promise.all(
     Array.from({ length: 10 }, () =>
       db.$queryRaw`SELECT CONNECTION_ID() AS id, @@session.time_zone AS timeZone`,
@@ -1495,6 +1432,6 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
   assert.equal(afterTimeout.status, 201, JSON.stringify(afterTimeout.body));
   assert.ok(
     Date.now() - afterTimeoutStartedAt < 2_000,
-    'a booking after a timed-out identity-lock transaction must succeed without waiting',
+    'a booking after a timed-out creation transaction must succeed without waiting',
   );
 });

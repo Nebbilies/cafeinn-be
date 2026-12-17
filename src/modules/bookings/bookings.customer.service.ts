@@ -2,7 +2,8 @@ import { ApiError } from '../../common/api-error.ts';
 import { audit } from '../../common/audit/audit.ts';
 import { transaction } from '../../database/transaction.ts';
 import type { RoomBookingStatus } from '../../generated/prisma/enums.ts';
-import { bookingIdFromCode, ROOM_BOOKING_ENTITY_TYPE } from './bookings.constants.ts';
+import { ROOM_BOOKING_ENTITY_TYPE } from './bookings.constants.ts';
+import { bookingIdFromCode } from './utils/booking-code.ts';
 import {
   cancellationDeadline,
   readBookingPolicy,

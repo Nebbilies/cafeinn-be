@@ -2,15 +2,13 @@ import { ApiError } from '../../common/api-error.ts';
 import { normalizeEmail } from '../../common/booking-identity.ts';
 import { VIETNAM_OFFSET_MS } from '../../common/constants/time.constants.ts';
 import { createLogger, resolveLogLevel } from '../../common/logger.ts';
-import { vietnamDate } from '../../common/utils/time-interval.ts';
 import type { Transaction } from '../../database/transaction.ts';
 import { sendMail } from '../notifications/mail.service.ts';
 import { safeMailError } from '../notifications/utils/mail-outcome.ts';
-import {
-  addVietnamDays,
-  roomWindowInterval,
-} from '../rooms/rooms.public.ts';
-import { bookingCodeFor, ROOM_BOOKING_ESTIMATE_NOTE } from './bookings.constants.ts';
+import { roomWindowInterval } from '../rooms/rooms.public.ts';
+import { ROOM_BOOKING_ESTIMATE_NOTE } from './bookings.constants.ts';
+import { bookingCodeFor } from './utils/booking-code.ts';
+import { assertOnlineBookingWindow } from './utils/online-booking-window.ts';
 import { createHeldRoomBooking, type CreatedRoomBooking } from './bookings.creation.ts';
 import {
   cancellationDeadline,
@@ -90,7 +88,7 @@ function vietnamStamp(instant: Date): string {
 /**
  * Issues one room-scoped email challenge. The code is six digits, hashed with the room HMAC
  * domain, expiring, attempt-limited, and rate-limited per recipient by a one-minute cooldown.
- * A mail failure never fails the request: the customer can resend after the cooldown.
+ * A failed delivery returns an error and still counts toward the recipient cooldown.
  */
 export async function requestRoomBookingChallenge(
   input: RoomBookingChallengeInput,
@@ -137,6 +135,7 @@ export async function requestRoomBookingChallenge(
       { challengeId: issued.id, error: safeMailError(error) },
       'Unable to send study-room booking verification email.',
     );
+    throw new ApiError(503, 'EMAIL_SEND_FAILED');
   }
 
   return {
@@ -232,21 +231,8 @@ export async function sendRoomBookingConfirmation(
 }
 
 /**
- * The public availability calendar advertises the booking window as Asia/Ho_Chi_Minh dates from
- * today through `bookingHorizonDays - 1` days ahead; online creation refuses anything later
- * before touching storage, so the last bookable day stays the same across both endpoints.
- */
-function assertWithinBookingHorizon(date: string, bookingHorizonDays: number): void {
-  const lastBookableDate = addVietnamDays(
-    vietnamDate(new Date()),
-    bookingHorizonDays - 1,
-  );
-  if (date > lastBookableDate) throw new ApiError(400, 'INVALID_INPUT');
-}
-
-/**
  * Creates one online study-room booking. The verified code is consumed in the same transaction
- * that locks the room and the guest identity, so a refused creation rolls the consumption back and
+ * that serializes booking creation and locks the room, so a refused creation rolls consumption back and
  * leaves the code usable. The confirmation email is sent only after commit.
  */
 export async function createOnlineRoomBooking(
@@ -255,8 +241,8 @@ export async function createOnlineRoomBooking(
   mailer: RoomBookingMailer = sendMail,
   loggerOverride?: RoomBookingLogger,
 ): Promise<RoomBookingReceipt> {
-  assertWithinBookingHorizon(input.date, bookingHorizonDays);
   const interval = roomWindowInterval(input.date, input.startTime, input.endTime);
+  assertOnlineBookingWindow(interval.start, bookingHorizonDays);
   const email = normalizeEmail(input.email);
   const outcome = await bookingTransaction(async (tx) => {
     const verification = await consumeRoomBookingCode(tx, {
@@ -272,6 +258,7 @@ export async function createOnlineRoomBooking(
       email: input.email,
       guestCount: input.guestCount,
       channel: 'ONLINE',
+      bookingHorizonDays,
       interval,
     });
     return { verified: true as const, created };

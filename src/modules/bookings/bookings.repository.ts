@@ -1,10 +1,25 @@
 import { Prisma } from '../../generated/prisma/client.ts';
+import { normalizePhone } from '../../common/booking-identity.ts';
 import { MILLISECONDS_PER_DAY } from '../../common/constants/time.constants.ts';
 import { pageOffset } from '../../common/pagination.ts';
 import type { Transaction } from '../../database/transaction.ts';
+import { escapeLike } from '../../common/utils/escape-like.ts';
 import { vietnamMidnight, type TimeWindow } from '../../common/utils/time-interval.ts';
+import {
+  BOOKING_CODE_MIN_DIGITS,
+  BOOKING_CODE_PREFIX,
+  MIN_BOOKING_PHONE_SEARCH_DIGITS,
+} from './bookings.constants.ts';
 import { holdCutoff, readBookingPolicy } from './bookings.policy.ts';
 import type { RoomBookingListQuery } from './bookings.schema.ts';
+
+/** InnoDB releases this row automatically when the booking transaction ends. */
+export async function lockRoomBookingCreation(tx: Transaction): Promise<void> {
+  const [row] = await tx.$queryRaw<{ id: number }[]>`
+    SELECT id FROM room_booking_write_locks WHERE id = 1 FOR UPDATE NOWAIT
+  `;
+  if (row === undefined) throw new Error('The room booking write lock row is missing.');
+}
 
 const maintenanceBookingSelect = {
   id: true,
@@ -277,59 +292,75 @@ export type RoomBookingCalendarRow = Prisma.RoomBookingGetPayload<{
   select: typeof bookingCalendarSelect;
 }>;
 
-/**
- * Staff calendar filters. A date range keeps every booking whose stay overlaps the range, so a
- * stay ending on the first day and one starting on the last both match. Each boundary is
- * optional, and booking stays are a single opening day long, so one business date selects that
- * day's bookings. The room and status filters narrow the same set before paging.
- */
-function roomBookingCalendarWhere(
-  query: RoomBookingListQuery,
-): Prisma.RoomBookingWhereInput {
-  const stay: Prisma.RoomBookingWhereInput = {};
-  if (query.fromDate !== undefined) {
-    stay.expectedCheckoutAt = { gt: vietnamMidnight(query.fromDate) };
+const calendarSort = {
+  'start-asc': Prisma.sql`booking.expected_checkin_at ASC, booking.id ASC`,
+  'start-desc': Prisma.sql`booking.expected_checkin_at DESC, booking.id DESC`,
+  'code-asc': Prisma.sql`booking.id ASC`,
+  'code-desc': Prisma.sql`booking.id DESC`,
+} satisfies Record<RoomBookingListQuery['sort'], Prisma.Sql>;
+
+function calendarSearch(search: string): Prisma.Sql {
+  const text = search.replaceAll(/[đĐ]/g, 'd');
+  const code = Prisma.sql`CONCAT(
+    ${BOOKING_CODE_PREFIX},
+    LPAD(booking.id, GREATEST(${BOOKING_CODE_MIN_DIGITS}, CHAR_LENGTH(booking.id)), '0')
+  )`;
+  const searchableText = Prisma.sql`REPLACE(REPLACE(
+    CONCAT_WS(' ', ${code}, room.code, room.name, booking.contact_name), 'đ', 'd'
+  ), 'Đ', 'd') COLLATE utf8mb4_unicode_ci`;
+  const matches = [Prisma.sql`${searchableText} LIKE ${`%${escapeLike(text)}%`}`];
+  const digits = search.replaceAll(/[\s()+.-]/g, '');
+  if (/^\d+$/.test(digits) && digits.length >= MIN_BOOKING_PHONE_SEARCH_DIGITS) {
+    const canonical = normalizePhone(search)
+      ?? digits.replace(/^0(?!0)/, '84').replace(/^00(?=\d{3,}$)/, '');
+    const phone = Prisma.sql`REGEXP_REPLACE(booking.phone, '[^0-9]', '')`;
+    for (const value of new Set([digits, canonical])) {
+      matches.push(Prisma.sql`${phone} LIKE ${`%${value}%`}`);
+    }
   }
-  if (query.toDate !== undefined) {
-    stay.expectedCheckinAt = {
-      lt: new Date(
-        vietnamMidnight(query.toDate).getTime() + MILLISECONDS_PER_DAY,
-      ),
-    };
-  }
-  return {
-    ...(query.roomId === undefined ? {} : { roomId: query.roomId }),
-    ...(query.status === undefined ? {} : { status: query.status }),
-    ...stay,
-  };
+  return Prisma.sql`(${Prisma.join(matches, ' OR ')})`;
 }
 
-/**
- * Counts and pages the staff calendar with the same filters, so the caller can read both inside
- * one snapshot. The booked start ascending orders the calendar, and the booking ID is the unique
- * tie-breaker that keeps every page of one snapshot disjoint and gap-free.
- */
+/** Both pagination queries share the filters and the caller's RepeatableRead snapshot. */
+function roomBookingCalendarFrom(query: RoomBookingListQuery): Prisma.Sql {
+  const filters: Prisma.Sql[] = [];
+  if (query.fromDate !== undefined) {
+    filters.push(Prisma.sql`booking.expected_checkout_at > ${vietnamMidnight(query.fromDate)}`);
+  }
+  if (query.toDate !== undefined) {
+    const end = new Date(vietnamMidnight(query.toDate).getTime() + MILLISECONDS_PER_DAY);
+    filters.push(Prisma.sql`booking.expected_checkin_at < ${end}`);
+  }
+  if (query.roomId !== undefined) filters.push(Prisma.sql`booking.room_id = ${query.roomId}`);
+  if (query.status !== undefined) filters.push(Prisma.sql`booking.status = ${query.status}`);
+  if (query.search) filters.push(calendarSearch(query.search));
+  const where = filters.length ? Prisma.sql`WHERE ${Prisma.join(filters, ' AND ')}` : Prisma.empty;
+  return Prisma.sql`FROM room_bookings booking JOIN study_rooms room ON room.id = booking.room_id ${where}`;
+}
+
 export async function listRoomBookingCalendarPage(
   tx: Transaction,
   query: RoomBookingListQuery,
 ): Promise<{ rows: RoomBookingCalendarRow[]; totalItems: number }> {
-  const where = roomBookingCalendarWhere(query);
-  const totalItems = await tx.roomBooking.count({ where });
+  const from = roomBookingCalendarFrom(query);
+  const [count] = await tx.$queryRaw<{ total: bigint }[]>`SELECT COUNT(*) AS total ${from}`;
+  const totalItems = Number(count?.total ?? 0);
   const skip = pageOffset(query);
-  const rows =
-    skip < totalItems
-      ? await tx.roomBooking.findMany({
-          where,
-          orderBy: [{ expectedCheckinAt: 'asc' }, { id: 'asc' }],
-          skip,
-          take: query.pageSize,
-          select: bookingCalendarSelect,
-        })
-      : [];
-  return { rows, totalItems };
+  if (skip >= totalItems) return { rows: [], totalItems };
+
+  const page = await tx.$queryRaw<{ id: number }[]>`
+    SELECT booking.id ${from} ORDER BY ${calendarSort[query.sort]}
+    LIMIT ${query.pageSize} OFFSET ${skip}
+  `;
+  const ids = page.map(({ id }) => Number(id));
+  const rows = await tx.roomBooking.findMany({
+    where: { id: { in: ids } },
+    select: bookingCalendarSelect,
+  });
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  return { rows: ids.flatMap((id) => byId.get(id) ?? []), totalItems };
 }
 
-/** One booking with the room it occupies, for the staff calendar detail. */
 export function findRoomBookingCalendarRow(
   tx: Transaction,
   id: number,

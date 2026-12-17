@@ -33,6 +33,8 @@ export {
   type BookingTransition,
 } from './bookings.lifecycle.ts';
 
+export { bookingCodeFor } from './utils/booking-code.ts';
+
 export { ROOM_BOOKING_HASH_PREFIX } from './bookings.online.constants.ts';
 
 export type HeldBookingMaintenanceSummary = {

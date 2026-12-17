@@ -510,6 +510,13 @@ model StudyRoom {
   @@map("study_rooms")
 }
 
+/// Serializes room booking creation across all API processes.
+model RoomBookingWriteLock {
+  id Int @id @db.UnsignedTinyInt
+
+  @@map("room_booking_write_locks")
+}
+
 /// Source ERD: DAT_PHONG
 model RoomBooking {
   id                 Int               @id @default(autoincrement()) @db.Int

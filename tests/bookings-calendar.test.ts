@@ -43,6 +43,8 @@ const LIST_PARAMETER_NAMES = [
   'page',
   'pageSize',
   'roomId',
+  'search',
+  'sort',
   'status',
   'toDate',
 ];
@@ -75,6 +77,10 @@ test('staff calendar rejects malformed list queries and booking identifiers befo
       'fromDate=2027-02-30',
       'toDate=not-a-date',
       'fromDate=2027-03-02&toDate=2027-03-01',
+      'search=one&search=two',
+      'search=' + 'x'.repeat(101),
+      'sort=unknown',
+      'sort=start-asc&sort=code-desc',
       'unknown=1',
     ],
     VALID_COOKIE,
@@ -158,6 +164,9 @@ test('OpenAPI documents the staff calendar list with filters, contacts, and pagi
   assert.equal(parameters.pageSize?.maximum, 50);
   assert.equal(parameters.roomId?.type, 'integer');
   assert.equal(parameters.roomId?.minimum, 1);
+  assert.equal(parameters.search?.maxLength, 100);
+  assert.equal(parameters.sort?.default, 'start-asc');
+  assert.deepEqual(parameters.sort?.enum, ['start-asc', 'start-desc', 'code-asc', 'code-desc']);
   assert.equal(parameters.fromDate?.format, 'date');
   assert.equal(parameters.toDate?.format, 'date');
   assert.deepEqual(parameters.status?.enum, [...ROOM_BOOKING_STATUSES]);

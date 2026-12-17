@@ -5,17 +5,17 @@ import { MILLISECONDS_PER_DAY } from '../src/common/constants/time.constants.ts'
 import { vietnamDate } from '../src/common/utils/time-interval.ts';
 import { disconnectDatabase, getPrisma } from '../src/database/prisma.ts';
 import { transaction } from '../src/database/transaction.ts';
+import { withArmedTransactions } from './support/db-integration.ts';
 import { consumeBookingCode } from '../src/modules/event-reservations/event-booking-verification.service.ts';
 import {
   BOOKING_CANCELLATION_DEADLINE_SETTING_KEY,
   BOOKING_HOLD_GRACE_SETTING_KEY,
-  bookingCodeFor,
 } from '../src/modules/bookings/bookings.constants.ts';
-import { bookingIdentityLockName } from '../src/modules/bookings/bookings.identity-locks.ts';
+import { bookingCodeFor } from '../src/modules/bookings/utils/booking-code.ts';
 import {
   type BookingMail,
   createPublicBookingClient,
-  raceAtIdentityLock,
+  raceAtBookingWriteLock,
   seedRoom,
   vietnamInstant,
 } from './support/bookings-fixture.ts';
@@ -53,11 +53,12 @@ test('online study-room booking with email verification on isolated MySQL', asyn
 
   const mails: BookingMail[] = [];
   let failConfirmation = false;
+  const unavailableOtpEmail = 'guest-otp-refused@example.test';
   const base = await serve(
     createApp({
       trustedProxyIp: '127.0.0.1',
       bookingMailer: async (mail) => {
-        if (failConfirmation && mail.subject.includes('Xác nhận')) {
+        if (mail.to === unavailableOtpEmail || (failConfirmation && mail.subject.includes('Xác nhận'))) {
           throw Object.assign(new Error('Test SMTP refusal'), { code: 'ECONNREFUSED' });
         }
         mails.push(mail);
@@ -107,6 +108,14 @@ test('online study-room booking with email verification on isolated MySQL', asyn
   const tooSoon = await challenge(policyEmail);
   assert.equal(tooSoon.status, 429);
   assert.equal(tooSoon.body.error.code, 'RATE_LIMITED');
+
+  const unavailableOtp = await challenge(unavailableOtpEmail);
+  assert.equal(unavailableOtp.status, 503, JSON.stringify(unavailableOtp.body));
+  assert.equal(unavailableOtp.body.error.code, 'EMAIL_SEND_FAILED');
+  assert.equal(unavailableOtp.body.challenge, undefined);
+  const cooldown = await challenge(unavailableOtpEmail);
+  assert.equal(cooldown.status, 429);
+  assert.equal(cooldown.body.error.code, 'RATE_LIMITED');
 
   // --- 2. Wrong, missing, expired, and exhausted codes create no booking row ---
   const wrongInterval = { startTime: '09:00', endTime: '10:00' };
@@ -411,8 +420,7 @@ test('online study-room booking with email verification on isolated MySQL', asyn
   const raceProofA = await proof(raceEmailA);
   const raceProofB = await proof(raceEmailB);
   const raceInterval = { startTime: '20:00', endTime: '21:00' };
-  const race = await raceAtIdentityLock({
-    lockName: bookingIdentityLockName('phone:84933333333'),
+  const race = await raceAtBookingWriteLock({
     first: () =>
       post(
         createPath,
@@ -449,4 +457,60 @@ test('online study-room booking with email verification on isolated MySQL', asyn
     1,
     'exactly one cross-room online booking is stored',
   );
+
+  // Move the clock while the real creation-row query is returning.
+  const boundaryEmail = 'guest-window-boundary@example.test';
+  const boundaryDay = vietnamDate(new Date());
+  const startsAt = vietnamInstant(boundaryDay, '09:00');
+  context.mock.timers.enable({ apis: ['Date'], now: startsAt.getTime() - 1_000 });
+  try {
+    const boundaryProof = await proof(boundaryEmail);
+    const payload = {
+      ...onlineBooking(roomConflict.id, { startTime: '09:00', endTime: '10:00' }, {
+        phone: '0900000117', email: boundaryEmail, proof: boundaryProof,
+      }),
+      date: boundaryDay,
+    };
+    const postOptions = { address: addressFor(boundaryEmail) };
+    const whileWaiting = await withArmedTransactions((tx) => new Proxy(tx, {
+      get(target, property, receiver) {
+        if (property !== '$queryRaw') return Reflect.get(target, property, receiver);
+        return async (strings: TemplateStringsArray, ...values: unknown[]) => {
+          const rows = await target.$queryRaw(strings, ...values);
+          if (strings[0].includes('FROM room_booking_write_locks')) context.mock.timers.tick(2_000);
+          return rows;
+        };
+      },
+    }), () => post(createPath, payload, postOptions));
+    assert.equal(whileWaiting.status, 400, JSON.stringify(whileWaiting.body));
+    assert.equal(whileWaiting.body.error.code, 'INVALID_INPUT');
+    const todayPast = await post(createPath, payload, postOptions);
+    assert.equal(todayPast.status, 400, JSON.stringify(todayPast.body));
+    assert.equal(todayPast.body.error.code, 'INVALID_INPUT');
+    assert.equal(await db.roomBooking.count({ where: { email: boundaryEmail } }), 0);
+    assert.equal(mails.filter(({ to }) => to === boundaryEmail).length, 1);
+    const rebooked = await post(createPath, { ...payload, startTime: '10:00', endTime: '11:00' }, postOptions);
+    assert.equal(rebooked.status, 201, JSON.stringify(rebooked.body));
+  } finally {
+    context.mock.timers.reset();
+  }
+
+  const windowEmail = 'guest-booking-window@example.test';
+  const windowProof = await proof(windowEmail);
+  const windowPayload = onlineBooking(roomConflict.id, { startTime: '07:00', endTime: '08:00' }, {
+    phone: '0900000118',
+    email: windowEmail,
+    proof: windowProof,
+  });
+  const yesterday = vietnamDate(new Date(Date.now() - MILLISECONDS_PER_DAY));
+  const lastDay = vietnamDate(new Date(Date.now() + 6 * MILLISECONDS_PER_DAY));
+  const options = { address: addressFor(windowEmail) };
+  const old = await post(createPath, { ...windowPayload, date: yesterday }, options);
+  assert.equal(old.status, 400, JSON.stringify(old.body));
+  assert.equal(old.body.error.code, 'INVALID_INPUT');
+  assert.equal(await db.roomBooking.count({ where: { email: windowEmail } }), 0);
+  assert.equal(mails.filter(({ to }) => to === windowEmail).length, 1);
+  const lastDayBooking = await post(createPath, { ...windowPayload, date: lastDay }, options);
+  assert.equal(lastDayBooking.status, 201, JSON.stringify(lastDayBooking.body));
+
 });

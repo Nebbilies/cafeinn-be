@@ -10,6 +10,8 @@ import {
   MAX_BOOKING_EMAIL_LENGTH,
   MAX_BOOKING_GUEST_COUNT,
   MAX_BOOKING_PHONE_INPUT_LENGTH,
+  MAX_BOOKING_SEARCH_LENGTH,
+  ROOM_BOOKING_LIST_SORTS,
   ROOM_BOOKING_STATUSES,
 } from './bookings.constants.ts';
 import {
@@ -128,6 +130,8 @@ export const roomBookingListParameters = {
   status: z.enum(ROOM_BOOKING_STATUSES).optional(),
   fromDate: calendarDate.optional(),
   toDate: calendarDate.optional(),
+  search: z.string().trim().max(MAX_BOOKING_SEARCH_LENGTH).optional(),
+  sort: z.enum(ROOM_BOOKING_LIST_SORTS).default('start-asc'),
 };
 
 /** One-based paged staff calendar query; filters compose before paging. */

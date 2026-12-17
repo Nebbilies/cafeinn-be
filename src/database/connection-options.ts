@@ -24,7 +24,6 @@ export function createDatabaseOptions(databaseUrl: string): Omit<PoolConfig, 'ty
       Array.isArray(options.initSql) ? options.initSql : [options.initSql];
     return {
       ...options,
-      resetAfterUse: true,
       timezone: '+00:00',
       sessionVariables: { ...options.sessionVariables, time_zone: '+00:00' },
       initSql: [...initialization, "SET SESSION time_zone = '+00:00'"],

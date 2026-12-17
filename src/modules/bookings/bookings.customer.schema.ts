@@ -1,9 +1,7 @@
 import { z } from 'zod';
 import { resourceIdValue } from '../../common/schemas/resource-id.schema.ts';
-import {
-  BOOKING_CODE_PATTERN,
-  bookingIdFromCode,
-} from './bookings.constants.ts';
+import { BOOKING_CODE_PATTERN } from './bookings.constants.ts';
+import { bookingIdFromCode } from './utils/booking-code.ts';
 import {
   challengeReference,
   verificationCode,

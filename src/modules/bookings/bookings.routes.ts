@@ -29,7 +29,7 @@ const bookingErrors = createErrorHandler({
   CUSTOMER_BOOKING_CONFLICT:
     'The guest already has an overlapping study-room booking in that interval.',
   BOOKING_CONFLICT:
-    'Another booking for this guest is being processed. Reload and retry.',
+    'Booking is busy. Try again shortly.',
   BOOKING_POLICY_INVALID: 'The configured booking policy is invalid.',
   ROOM_POLICY_INVALID: 'The configured room pricing policy is invalid.',
   BOOKING_NOT_FOUND: 'The room booking was not found.',

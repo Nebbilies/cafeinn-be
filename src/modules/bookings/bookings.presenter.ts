@@ -1,10 +1,10 @@
 import type { RoomBookingStatus } from '../../generated/prisma/enums.ts';
 import {
-  bookingCodeFor,
   type BookingStaffAction,
   ROOM_BOOKING_ESTIMATE_NOTE,
   type RoomBookingChannel,
 } from './bookings.constants.ts';
+import { bookingCodeFor } from './utils/booking-code.ts';
 import type { CreatedRoomBooking } from './bookings.creation.ts';
 import {
   customerRoomBookingView,

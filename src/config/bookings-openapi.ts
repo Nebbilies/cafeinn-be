@@ -86,6 +86,8 @@ const createdBookingOutput: z.ZodType<RoomBookingView> =
 const bookingPageOutput = paginatedResponse(bookingCalendarOutput);
 
 const bookingListQueryDescriptions: Record<string, string> = {
+  search: 'Case- and accent-insensitive search by booking code, room code or name, representative name, or at least three phone digits.',
+  sort: 'Sort by booked start or numeric booking code; ID breaks ties in the same direction. Defaults to start-asc.',
   page: 'One-based page number.',
   pageSize: 'Number of bookings per page.',
   roomId: 'Only bookings that occupy this study room.',
@@ -200,7 +202,7 @@ const bookingCreateErrorDescriptions: Record<number, string> = {
   401: 'Authentication session required or expired (SESSION_REQUIRED).',
   403: 'Origin rejected, or the staff account holds neither rooms.manage nor sales.manage (FORBIDDEN).',
   404: 'Study room not found or already soft-deleted (ROOM_NOT_FOUND).',
-  409: 'Guest count above room capacity (ROOM_CAPACITY_EXCEEDED), effective booking or active rental in the interval (BOOKING_SLOT_TAKEN), the same guest already holds an overlapping booking in any room (CUSTOMER_BOOKING_CONFLICT), or a concurrent booking for the same guest is in progress (BOOKING_CONFLICT).',
+  409: 'Guest count above room capacity (ROOM_CAPACITY_EXCEEDED), effective booking or active rental in the interval (BOOKING_SLOT_TAKEN), the same guest already holds an overlapping booking in any room (CUSTOMER_BOOKING_CONFLICT), or booking writes remain busy after retries (BOOKING_CONFLICT).',
   422: 'Study room is not ACTIVE, for example in maintenance (ROOM_UNAVAILABLE).',
   500: 'A stored booking policy value (BOOKING_POLICY_INVALID) or room rounding policy value (ROOM_POLICY_INVALID) is invalid.',
 };
@@ -229,7 +231,7 @@ export const bookingPaths = {
       responses: {
         '202': {
           description:
-            'Challenge reference, expiry, and the booking policy the customer must see before confirming.',
+            'SMTP accepted the verification email. Returns the challenge reference, expiry, and booking policy.',
           content: jsonContent(roomBookingChallengeOutput),
         },
         ...errorResponses([400, 403, 413, 429, 500, 503], {
@@ -238,7 +240,7 @@ export const bookingPaths = {
           413: `REQUEST_TOO_LARGE. Maximum JSON body size is ${ROOM_BOOKING_BODY_LIMIT_BYTES} bytes.`,
           429: 'Too many challenge requests from this caller within the current minute, or a code was issued for this address less than a minute ago (RATE_LIMITED).',
           500: 'A stored booking policy value is invalid (BOOKING_POLICY_INVALID).',
-          503: 'Room booking email verification is not configured (ROOM_BOOKING_VERIFICATION_UNAVAILABLE).',
+          503: 'Room booking email verification is not configured (ROOM_BOOKING_VERIFICATION_UNAVAILABLE) or the server could not send the verification email (EMAIL_SEND_FAILED). The resend cooldown still applies after a send failure.',
         }),
       },
     },
@@ -248,7 +250,7 @@ export const bookingPaths = {
       tags: ['Bookings'],
       summary: 'Create an online study-room booking with a verified email',
       description:
-        'Creates one study-room booking after the customer verifies the representative email. The booking date must fall inside the advertised booking window from today through the last bookable day in Asia/Ho_Chi_Minh; later dates are refused with 400 INVALID_INPUT. The submitted code is consumed in the same transaction that locks the room and the guest identity, re-checks room serviceability, capacity, the effective busy intervals, and the same-guest rule, then inserts the booking as HELD with a BOOKING_CREATED audit entry. A refused creation rolls the consumption back, so the code stays usable. The representative name, phone, and email are required, and the interval follows the same half-hour opening-day rules as the assisted flow. The receipt is the customer-facing shape: the derived booking code, the room and stay, the instant self-cancellation closes, the advisory estimate, and `deliveryStatus`, the result of the confirmation email sent after commit (`SENT` or `FAILED`); a failed send never cancels the booking. The receipt never repeats the representative contact and carries no staff actions. Anonymous; a foreign origin is rejected with 403 ORIGIN_REJECTED and requests are rate-limited per caller address.',
+        'Creates one study-room booking after the customer verifies the representative email. The booking date must fall inside the advertised booking window from today through the last bookable day in Asia/Ho_Chi_Minh, and its start must not be in the past. Invalid slots are refused with 400 INVALID_INPUT. The submitted code is consumed in the same transaction that serializes booking creation and locks the room, re-checks room serviceability, capacity, the effective busy intervals, and the same-guest rule, then inserts the booking as HELD with a BOOKING_CREATED audit entry. A refused creation rolls the consumption back, so the code stays usable. The representative name, phone, and email are required, and the interval follows the same half-hour opening-day rules as the assisted flow. The receipt is the customer-facing shape: the derived booking code, the room and stay, the instant self-cancellation closes, the advisory estimate, and `deliveryStatus`, the result of the confirmation email sent after commit (`SENT` or `FAILED`); a failed send never cancels the booking. The receipt never repeats the representative contact and carries no staff actions. Anonymous; a foreign origin is rejected with 403 ORIGIN_REJECTED and requests are rate-limited per caller address.',
       security: [],
       requestBody: {
         required: true,
@@ -261,10 +263,10 @@ export const bookingPaths = {
           content: jsonContent(roomBookingReceipt),
         },
         ...errorResponses([400, 403, 404, 409, 413, 422, 429, 500, 503], {
-          400: 'Invalid request body or interval, including an interval outside the supported MySQL TIMESTAMP(3) range (INVALID_INPUT), a booking date past the advertised last bookable day (INVALID_INPUT), a wrong, used, or attempt-exhausted code (VERIFICATION_INVALID), or an expired code (VERIFICATION_EXPIRED). No booking is created.',
+          400: 'Invalid request body or interval, including an interval outside the supported MySQL TIMESTAMP(3) range (INVALID_INPUT), a start in the past or a date past the last bookable day (INVALID_INPUT), a wrong, used, or attempt-exhausted code (VERIFICATION_INVALID), or an expired code (VERIFICATION_EXPIRED). No booking is created.',
           403: 'Foreign origin (ORIGIN_REJECTED).',
           404: 'Study room not found or already soft-deleted (ROOM_NOT_FOUND).',
-          409: 'Guest count above room capacity (ROOM_CAPACITY_EXCEEDED), an effective booking or active rental in the interval (BOOKING_SLOT_TAKEN), the same customer already holds an overlapping booking in any room (CUSTOMER_BOOKING_CONFLICT), or a concurrent booking for the same customer is in progress (BOOKING_CONFLICT).',
+          409: 'Guest count above room capacity (ROOM_CAPACITY_EXCEEDED), an effective booking or active rental in the interval (BOOKING_SLOT_TAKEN), the same customer already holds an overlapping booking in any room (CUSTOMER_BOOKING_CONFLICT), or booking writes remain busy after retries (BOOKING_CONFLICT).',
           413: `REQUEST_TOO_LARGE. Maximum JSON body size is ${ROOM_BOOKING_BODY_LIMIT_BYTES} bytes.`,
           422: 'Study room is not ACTIVE, for example in maintenance (ROOM_UNAVAILABLE).',
           429: 'Too many booking requests from this caller within the current minute (RATE_LIMITED).',
@@ -361,7 +363,7 @@ export const bookingPaths = {
       tags: ['Bookings'],
       summary: 'List study-room bookings for staff',
       description:
-        'Returns the internal study-room calendar one page at a time, ordered by booked start ascending with the booking ID as the unique tie-breaker. Filters compose before paging: `roomId` narrows to one room, `status` to one lifecycle state, and `fromDate`/`toDate` keep the bookings whose stay overlaps those Asia/Ho_Chi_Minh opening days. Each date boundary is optional and an open-ended range is valid. The count and the page rows are read in one RepeatableRead transaction, so `totalItems` and the page always come from the same snapshot, and a page past the end returns empty `items` with the actual filtered totals. Each item also carries `allowedActions`, the staff actions the server would accept right now under the configured hold grace. The response carries each booking\'s representative name, phone, and email because it is served only to callers holding rooms.manage or sales.manage; no public endpoint reuses this shape. Requires rooms.manage or sales.manage.',
+        'Returns the internal study-room calendar one page at a time, ordered by the requested start or booking code sort. Defaults to booked start ascending with booking ID as the tie-breaker. Filters compose before paging: `roomId` narrows to one room, `status` to one lifecycle state, and `fromDate`/`toDate` keep the bookings whose stay overlaps those Asia/Ho_Chi_Minh opening days. Each date boundary is optional and an open-ended range is valid. The count and the page rows are read in one RepeatableRead transaction, so `totalItems` and the page always come from the same snapshot, and a page past the end returns empty `items` with the actual filtered totals. Each item also carries `allowedActions`, the staff actions the server would accept right now under the configured hold grace. The response carries each booking\'s representative name, phone, and email because it is served only to callers holding rooms.manage or sales.manage; no public endpoint reuses this shape. Requires rooms.manage or sales.manage.',
       security: [{ staffCookie: [] }],
       parameters: queryParameters(
         { ...paginationParameters, ...roomBookingListParameters },
@@ -380,7 +382,7 @@ export const bookingPaths = {
       tags: ['Bookings'],
       summary: 'Create a staff-assisted study-room booking',
       description:
-        'Creates a study-room booking on a guest\'s behalf. The representative name and phone are required; the email is optional because counter and phone guests often have none. The interval is a date plus `HH:MM` boundaries on the fixed Asia/Ho_Chi_Minh offset, aligned to the half-hour grid and inside the 07:00-23:00 opening day; an interval that already started may be recorded, for example for a guest waiting at the counter. The booking starts as HELD and blocks its room until the booked start plus the configured hold grace. Creation locks the target room and the guest identity, re-checks room serviceability, capacity, the effective busy intervals, and the same-guest rule inside one transaction, then writes the booking with a BOOKING_CREATED audit entry naming the acting employee. The response carries the deterministic booking code (DP plus the zero-padded booking ID) and an advisory estimate that applies the room minimum duration as a billing floor; the final price is locked at check-in, never here. Requires rooms.manage or sales.manage.',
+        'Creates a study-room booking on a guest\'s behalf. The representative name and phone are required; the email is optional because counter and phone guests often have none. The interval is a date plus `HH:MM` boundaries on the fixed Asia/Ho_Chi_Minh offset, aligned to the half-hour grid and inside the 07:00-23:00 opening day; an interval that already started may be recorded, for example for a guest waiting at the counter. The booking starts as HELD and blocks its room until the booked start plus the configured hold grace. Creation locks the shared creation row and the target room, re-checks room serviceability, capacity, the effective busy intervals, and the same-guest rule inside one transaction, then writes the booking with a BOOKING_CREATED audit entry naming the acting employee. The response carries the deterministic booking code (DP plus the zero-padded booking ID) and an advisory estimate that applies the room minimum duration as a billing floor; the final price is locked at check-in, never here. Requires rooms.manage or sales.manage.',
       security: [{ staffCookie: [] }],
       requestBody: {
         required: true,

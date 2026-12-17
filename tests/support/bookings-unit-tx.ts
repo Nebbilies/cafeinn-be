@@ -87,8 +87,7 @@ function runFakeRawQuery(
   values: unknown[],
 ): unknown[] {
   const sql = strings.join('?');
-  if (sql.includes('GET_LOCK')) return [{ acquired: 1 }];
-  if (sql.includes('RELEASE_LOCK')) return [{ released: 1 }];
+  if (sql.includes('FROM room_booking_write_locks')) return [{ id: 1 }];
   if (sql.includes('FROM study_rooms')) {
     options.onRoomLock?.();
     return [];

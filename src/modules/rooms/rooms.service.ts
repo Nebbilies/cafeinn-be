@@ -7,6 +7,7 @@ import { pageResult } from '../../common/pagination.ts';
 import { type Transaction, transaction } from '../../database/transaction.ts';
 import { authorize, authorizeAnyOf } from '../auth/auth.service.ts';
 import {
+  bookingCodeFor,
   cancelHeldBookingForMaintenance,
   type HeldBookingMaintenanceSummary,
   listUnexpiredHeldBookings,
@@ -14,7 +15,6 @@ import {
   releaseExpiredHeldBookingsForRoom,
   transferHeldBookingForMaintenance,
 } from '../bookings/bookings.public.ts';
-import { bookingCodeFor } from '../bookings/bookings.constants.ts';
 import {
   ROOM_AVAILABILITY_ADVISORY_NOTE,
   ROOM_AVAILABILITY_EMPTY_MESSAGE,

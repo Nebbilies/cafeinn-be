@@ -47,10 +47,9 @@ export function storedPhoneFormats(phone: string) {
 }
 
 /**
- * Returns the deterministic identity keys for a booking representative, sorted
- * ascending so callers acquire per-identity locks in one stable order. A
- * customer is the same customer when any key matches: normalised phone OR
- * normalised email. Invalid or missing contacts contribute no key.
+ * Returns the sorted identity keys for a booking representative. A customer is
+ * the same customer when any key matches: normalised phone OR normalised email.
+ * Invalid or missing contacts contribute no key.
  */
 export function bookingIdentityKeys({ phone, email }: BookingIdentityInput) {
   const keys: string[] = [];

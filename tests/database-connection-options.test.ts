@@ -12,7 +12,6 @@ test('canonical MySQL URL preserves connection identity and configures UTC', () 
   assert.equal(options.user, 'cashier');
   assert.equal(options.password, 'p@ss:word');
   assert.equal(options.connectionLimit, 4);
-  assert.equal(options.resetAfterUse, true);
   assert.equal(options.timezone, '+00:00');
   assert.deepEqual(options.sessionVariables, { time_zone: '+00:00' });
 });
@@ -26,7 +25,7 @@ test('TLS settings survive and initialization cannot replace the UTC session', (
   url.searchParams.set('initSql', 'SET SESSION time_zone = "+07:00"');
   const options = createDatabaseOptions(url.toString());
   assert.deepEqual(options.ssl, { rejectUnauthorized: true, ca: 'fixture-ca' });
-  assert.equal(options.resetAfterUse, true);
+  assert.equal(options.resetAfterUse, false);
   assert.equal(options.timezone, '+00:00');
   assert.deepEqual(options.sessionVariables, { time_zone: '+00:00', sql_safe_updates: 1 });
   assert.deepEqual(options.initSql, [
