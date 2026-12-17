@@ -7,6 +7,9 @@ export const SHIFT_CASH_MOVEMENT_KINDS = ["CASH_IN", "CASH_OUT"] as const;
 
 export const MAX_SHIFT_REASON_LENGTH = 255;
 
+/** `cashier_shifts.explanation` is VARCHAR(255); non-zero differences must fill it. */
+export const MAX_SHIFT_EXPLANATION_LENGTH = 255;
+
 /** Refund requests that still represent unresolved handover work. */
 export const PENDING_HANDOVER_REFUND_STATUSES = [
   "PENDING_APPROVAL",

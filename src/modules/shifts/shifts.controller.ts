@@ -1,7 +1,13 @@
 import type { Request, Response } from "express";
 import { requireToken } from "../auth/auth-cookie.ts";
-import { shiftCashMovementInput, openShiftSchema } from "./shifts.schema.ts";
 import {
+  closeShiftSchema,
+  shiftCashMovementInput,
+  shiftId,
+  openShiftSchema,
+} from "./shifts.schema.ts";
+import {
+  closeShift,
   openShift,
   readCurrentShift,
   readHandoverPreview,
@@ -31,4 +37,14 @@ export async function current(req: Request, res: Response) {
 
 export async function handoverPreview(req: Request, res: Response) {
   res.json(await readHandoverPreview(requireToken(req)));
+}
+
+export async function close(req: Request, res: Response) {
+  res.json(
+    await closeShift(
+      requireToken(req),
+      shiftId.parse(req.params.id),
+      closeShiftSchema.parse(req.body ?? {}),
+    ),
+  );
 }

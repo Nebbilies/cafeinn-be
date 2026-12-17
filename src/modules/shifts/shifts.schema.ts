@@ -3,7 +3,9 @@ import {
   MAX_SIGNED_INT,
   MAX_UNSIGNED_INT,
 } from "../../common/constants/database-limits.constants.ts";
+import { positiveIntId } from "../../common/schemas/positive-int-id.schema.ts";
 import {
+  MAX_SHIFT_EXPLANATION_LENGTH,
   MAX_SHIFT_REASON_LENGTH,
   SHIFT_CASH_MOVEMENT_KINDS,
 } from "./constants/shifts.constants.ts";
@@ -27,6 +29,19 @@ export const shiftCashMovementInput = z.strictObject({
   amount: z.int().min(1).max(MAX_UNSIGNED_INT),
   reason: z.string().trim().min(1).max(MAX_SHIFT_REASON_LENGTH),
 });
+
+/**
+ * Close payload: the physical cash counted at the till plus an optional
+ * explanation for a non-zero difference. The amount is a whole number inside
+ * unsigned 32-bit bounds because `countedCash` is INT UNSIGNED; a non-zero
+ * difference requires the explanation at the service seam.
+ */
+export const closeShiftSchema = z.strictObject({
+  countedCash: z.int().min(0).max(MAX_UNSIGNED_INT),
+  explanation: z.string().trim().max(MAX_SHIFT_EXPLANATION_LENGTH).optional(),
+});
+
+export const shiftId = positiveIntId.transform(Number);
 
 export const shiftOutput = z.strictObject({
   id: z.int(),
@@ -142,7 +157,42 @@ export const handoverPreviewOutput = z.strictObject({
   pendingHandover,
 });
 
+/**
+ * The close snapshot stored in `SHIFT_CLOSED.details` and returned by the close
+ * endpoint. It carries the reconciliation arithmetic, every cash, bank-transfer,
+ * and drawer-movement total, the shift owner and the closing actor, and the
+ * handover captured at close time. Reading it back is what makes a repeated
+ * close idempotent.
+ */
+export const shiftClosedDetails = z.strictObject({
+  expectedCash: z.int(),
+  countedCash: z.int().nonnegative(),
+  difference: z.int(),
+  openingBalance: z.int(),
+  openingCashAdjustment: z.int(),
+  cashCollections: cashTotals,
+  cashRefunds: cashTotals,
+  bankTransferCollections: cashTotals,
+  bankTransferRefunds: cashTotals,
+  cashIn: cashTotals,
+  cashOut: cashTotals,
+  ownerEmployeeId: z.int(),
+  closedByEmployeeId: z.int(),
+  explanation: z.string().nullable(),
+  handover: pendingHandover,
+});
+
+export const shiftCloseOutput = z.strictObject({
+  shift: shiftOutput,
+  expectedCash: z.int(),
+  countedCash: z.int().nonnegative(),
+  difference: z.int(),
+  explanation: z.string().nullable(),
+  handover: pendingHandover,
+});
+
 export type OpenShiftInput = z.infer<typeof openShiftSchema>;
+export type CloseShiftInput = z.infer<typeof closeShiftSchema>;
 export type ShiftCashMovementInput = z.infer<typeof shiftCashMovementInput>;
 export type ShiftCashMovementDto = z.infer<typeof shiftCashMovementOutput>;
 export type ShiftDto = z.infer<typeof shiftOutput>;
@@ -151,3 +201,5 @@ export type PendingHandoverDto = z.infer<typeof pendingHandover>;
 export type CurrentShiftDto = z.infer<typeof currentShiftOutput>;
 export type ClosedShiftSummaryDto = z.infer<typeof closedShiftSummary>;
 export type HandoverPreviewDto = z.infer<typeof handoverPreviewOutput>;
+export type ShiftClosedDetailsDto = z.infer<typeof shiftClosedDetails>;
+export type ShiftCloseDto = z.infer<typeof shiftCloseOutput>;

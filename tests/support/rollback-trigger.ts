@@ -7,7 +7,7 @@ type TriggerConnection = {
 export async function withRollbackTrigger(
   connection: TriggerConnection,
   run: () => Promise<void>,
-  action: 'RECURRING_GENERATED' | 'ITEM_PREPARED' = 'RECURRING_GENERATED',
+  action: 'RECURRING_GENERATED' | 'ITEM_PREPARED' | 'SHIFT_CLOSED' = 'RECURRING_GENERATED',
 ) {
   let created = false;
   try {

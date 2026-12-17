@@ -10,6 +10,7 @@ export const shiftFields = {
   closedAt: true,
   openingCashAdjustment: true,
   countedCash: true,
+  explanation: true,
 } as const;
 
 export type ShiftRecord = Prisma.CashierShiftGetPayload<{
@@ -49,6 +50,23 @@ export function findLatestClosedShift(tx: Transaction) {
     select: shiftFields,
     orderBy: [{ closedAt: "desc" }, { id: "desc" }],
   });
+}
+
+/** The addressed shift, or null when the identifier matches no row. */
+export function findShiftById(tx: Transaction, shiftId: number) {
+  return tx.cashierShift.findUnique({ where: { id: shiftId }, select: shiftFields });
+}
+
+/**
+ * Stamp the reconciliation on the shift. Callers already hold the sentinel and
+ * the shift row lock, so this update cannot race another close.
+ */
+export function markShiftClosed(
+  tx: Transaction,
+  shiftId: number,
+  data: { closedAt: Date; countedCash: number; explanation: string | null },
+) {
+  return tx.cashierShift.update({ where: { id: shiftId }, data, select: shiftFields });
 }
 
 /** Lock the specific shift row so a movement cannot land on a concurrently closed shift. */

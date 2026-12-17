@@ -3,6 +3,8 @@ import type {
   CurrentShiftDto,
   PendingHandoverDto,
   ShiftCashMovementDto,
+  ShiftCloseDto,
+  ShiftClosedDetailsDto,
   ShiftDto,
 } from "./shifts.schema.ts";
 import type { ShiftCash } from "./shifts.expected-cash.ts";
@@ -74,5 +76,24 @@ export function closedShiftSummaryDto(row: ShiftRecord): ClosedShiftSummaryDto {
     closedAt: row.closedAt?.toISOString() ?? null,
     openingCashAdjustment: row.openingCashAdjustment,
     countedCash: row.countedCash,
+  };
+}
+
+/**
+ * Close result. The reconciliation and handover come from the persisted
+ * `SHIFT_CLOSED` snapshot, while the custody fields come from the shift row, so
+ * a replayed close returns exactly what the first close stored.
+ */
+export function shiftCloseDto(
+  row: ShiftRecord,
+  details: ShiftClosedDetailsDto,
+): ShiftCloseDto {
+  return {
+    shift: shiftDto(row, details.openingBalance),
+    expectedCash: details.expectedCash,
+    countedCash: row.countedCash ?? details.countedCash,
+    difference: details.difference,
+    explanation: row.explanation ?? null,
+    handover: details.handover,
   };
 }

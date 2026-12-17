@@ -1,12 +1,12 @@
 import { ApiError } from "../../common/api-error.ts";
 import { audit } from "../../common/audit/audit.ts";
-import { transaction } from "../../database/transaction.ts";
+import { transaction, type Transaction } from "../../database/transaction.ts";
 import { authorize } from "../auth/auth.service.ts";
 import {
   CASHIER_SHIFT_ENTITY_TYPE,
   SHIFTS_MANAGE_PERMISSION,
 } from "./constants/shifts.constants.ts";
-import { openingBalanceFor, readShiftCash } from "./shifts.expected-cash.ts";
+import { openingBalanceFor, readShiftCash, type ShiftCash } from "./shifts.expected-cash.ts";
 import {
   pendingHandoverDto,
   preservedHandoverDto,
@@ -19,6 +19,7 @@ import {
   closedShiftSummaryDto,
   currentShiftDto,
   drawerMovementDto,
+  shiftCloseDto,
   shiftDto,
 } from "./shifts.presenter.ts";
 import {
@@ -26,9 +27,19 @@ import {
   createShiftCashMovement,
   findLatestClosedShift,
   findOpenShift,
+  findShiftById,
   lockShiftRow,
+  markShiftClosed,
+  type ShiftRecord,
 } from "./shifts.repository.ts";
-import type { OpenShiftInput, ShiftCashMovementInput } from "./shifts.schema.ts";
+import {
+  shiftClosedDetails,
+  type CloseShiftInput,
+  type OpenShiftInput,
+  type PendingHandoverDto,
+  type ShiftCashMovementInput,
+  type ShiftClosedDetailsDto,
+} from "./shifts.schema.ts";
 import { acquireShiftWriteLock } from "./shifts.write-lock.ts";
 
 /**
@@ -145,4 +156,146 @@ export function readHandoverPreview(token: string) {
       pendingHandover: pendingHandoverDto(pending),
     };
   }, "RepeatableRead");
+}
+
+/** Blank or omitted explanations are stored as null; anything else is trimmed. */
+function normalizedShiftExplanation(value: string | undefined) {
+  const trimmed = value?.trim() ?? "";
+  return trimmed.length === 0 ? null : trimmed;
+}
+
+function shiftClosedDetailsPayload(
+  shift: ShiftRecord,
+  cash: ShiftCash,
+  handover: PendingHandoverDto,
+  countedCash: number,
+  explanation: string | null,
+  closedByEmployeeId: number,
+): ShiftClosedDetailsDto {
+  return {
+    expectedCash: cash.expectedCash,
+    countedCash,
+    difference: countedCash - cash.expectedCash,
+    openingBalance: cash.openingBalance,
+    openingCashAdjustment: shift.openingCashAdjustment,
+    cashCollections: cash.cashCollections,
+    cashRefunds: cash.cashRefunds,
+    bankTransferCollections: cash.bankTransferCollections,
+    bankTransferRefunds: cash.bankTransferRefunds,
+    cashIn: cash.cashIn,
+    cashOut: cash.cashOut,
+    ownerEmployeeId: shift.employeeId,
+    closedByEmployeeId,
+    explanation,
+    handover,
+  };
+}
+
+/**
+ * Repeated close on an already-closed shift. The payload is normalized the same
+ * way as a first close, so an omitted and a blank explanation both replay the
+ * stored result; any other value is a conflict. Nothing is written.
+ */
+async function replayShiftClose(
+  tx: Transaction,
+  shift: ShiftRecord,
+  countedCash: number,
+  explanation: string | null,
+  closedByEmployeeId: number,
+) {
+  if (
+    shift.countedCash !== countedCash ||
+    (shift.explanation ?? null) !== explanation
+  ) {
+    throw new ApiError(409, "SHIFT_ALREADY_CLOSED");
+  }
+  const stored = shiftClosedDetails.safeParse(
+    (await findShiftClosedAuditDetails(tx, shift.id))?.details,
+  );
+  if (stored.success) return shiftCloseDto(shift, stored.data);
+  // A shift closed outside this endpoint has no snapshot; the frozen ledger and
+  // the live pending work are the only available evidence.
+  const cash = await readShiftCash(tx, shift);
+  const handover = pendingHandoverDto(await findPendingHandover(tx));
+  return shiftCloseDto(
+    shift,
+    shiftClosedDetailsPayload(
+      shift,
+      cash,
+      handover,
+      countedCash,
+      explanation,
+      closedByEmployeeId,
+    ),
+  );
+}
+
+/**
+ * First close of an open shift. Expected cash is recomputed from the live
+ * ledger and drawer movements, the pending handover is captured without
+ * touching any order, rental, refund, or transaction, and exactly one
+ * `SHIFT_CLOSED` audit row shares the close instant with the shift row.
+ */
+async function writeShiftClose(
+  tx: Transaction,
+  shift: ShiftRecord,
+  actorEmployeeId: number,
+  countedCash: number,
+  explanation: string | null,
+) {
+  const cash = await readShiftCash(tx, shift);
+  if (countedCash !== cash.expectedCash && explanation === null) {
+    throw new ApiError(
+      400,
+      "INVALID_INPUT",
+      "Explain the counted cash difference before closing.",
+    );
+  }
+  const handover = pendingHandoverDto(await findPendingHandover(tx));
+  const details = shiftClosedDetailsPayload(
+    shift,
+    cash,
+    handover,
+    countedCash,
+    explanation,
+    actorEmployeeId,
+  );
+  const closedAt = new Date();
+  const closed = await markShiftClosed(tx, shift.id, {
+    closedAt,
+    countedCash,
+    explanation,
+  });
+  await audit(tx, {
+    employeeId: actorEmployeeId,
+    action: "SHIFT_CLOSED",
+    entityType: CASHIER_SHIFT_ENTITY_TYPE,
+    entityKey: { id: shift.id },
+    createdAt: closedAt,
+    details,
+  });
+  return shiftCloseDto(closed, details);
+}
+
+/**
+ * Close a shift by identifier and record its cash reconciliation. The sentinel
+ * and the shift row are locked first, so a racing close serializes instead of
+ * closing twice. A failed close rolls back the whole transaction and leaves the
+ * shift open. Closing never requires the next shift to be open first and moves
+ * no money: collections after the close are refused by the open-shift seam
+ * until a new shift opens.
+ */
+export function closeShift(token: string, shiftId: number, input: CloseShiftInput) {
+  return transaction(async (tx) => {
+    const actor = await authorize(tx, token, SHIFTS_MANAGE_PERMISSION);
+    await acquireShiftWriteLock(tx);
+    await lockShiftRow(tx, shiftId);
+    const shift = await findShiftById(tx, shiftId);
+    if (shift === null) throw new ApiError(404, "SHIFT_NOT_FOUND");
+    const explanation = normalizedShiftExplanation(input.explanation);
+    if (shift.closedAt !== null) {
+      return replayShiftClose(tx, shift, input.countedCash, explanation, actor.id);
+    }
+    return writeShiftClose(tx, shift, actor.id, input.countedCash, explanation);
+  });
 }

@@ -1,11 +1,14 @@
 import { z } from "zod";
+import { MAX_SIGNED_INT } from "../common/constants/database-limits.constants.ts";
 import { SHIFTS_MANAGE_PERMISSION } from "../modules/shifts/constants/shifts.constants.ts";
 import {
+  closeShiftSchema,
   currentShiftOutput,
   handoverPreviewOutput,
   openShiftSchema,
   shiftCashMovementInput,
   shiftCashMovementOutput,
+  shiftCloseOutput,
   shiftOutput,
 } from "../modules/shifts/shifts.schema.ts";
 
@@ -39,6 +42,13 @@ const internalError = {
   description: "INTERNAL_ERROR. Details are withheld.",
   content: errorContent,
 };
+
+const shiftPathId = {
+  in: "path",
+  name: "id",
+  required: true,
+  schema: { type: "integer", minimum: 1, maximum: MAX_SIGNED_INT },
+} as const;
 
 export const shiftPaths = {
   "/api/v1/shifts/open": {
@@ -171,6 +181,61 @@ export const shiftPaths = {
         },
         "401": unauthorized,
         "403": forbidden,
+        "500": internalError,
+      },
+    },
+  },
+  "/api/v1/shifts/{id}/close": {
+    post: {
+      tags: ["Shifts"],
+      summary: "Close a cashier shift and record its cash reconciliation",
+      description:
+        `Closes the addressed open shift by recording the physical counted cash and, for any non-zero difference, a required explanation. ` +
+        `expectedCash is recomputed inside the close transaction from the live ledger and drawer movements as openingBalance + succeeded CASH ` +
+        `collections - succeeded CASH refunds + CASH_IN - CASH_OUT; bank transfers never enter it, and the signed difference is countedCash - expectedCash. ` +
+        `The pending handover list (open orders, active room rentals with collected and remaining amounts, unresolved refund requests, and ` +
+        `RECONCILIATION_REQUIRED transactions) is captured into the SHIFT_CLOSED audit details without changing any order, room rental, refund request, ` +
+        `or payment transaction, and the next shift does not have to be open first. countedCash becomes the next shift's opening handover figure. ` +
+        `Repeating the same payload on a closed shift returns the stored close result without a second SHIFT_CLOSED audit row, while different values return 409 SHIFT_ALREADY_CLOSED. ` +
+        `The drawer lock serializes concurrent closes, and any failure rolls back to an open shift. ` +
+        `This endpoint addresses a shift by ID, so SHIFT_NOT_OPEN is not raised here: it stays enforced by the open-shift seam and by drawer ` +
+        `movements for collections, refunds, and cash movements attempted after a close. ` +
+        `Requires ${SHIFTS_MANAGE_PERMISSION}.`,
+      security: [{ staffCookie: [] }],
+      parameters: [shiftPathId],
+      requestBody: {
+        required: true,
+        content: {
+          "application/json": {
+            schema: z.toJSONSchema(closeShiftSchema, {
+              target: "openapi-3.0",
+              io: "input",
+            }),
+          },
+        },
+      },
+      responses: {
+        "200": {
+          description:
+            "The closed shift with its expected cash, counted cash, signed difference, explanation, and captured handover.",
+          content: jsonContent(shiftCloseOutput),
+        },
+        "400": {
+          description:
+            "INVALID_INPUT. countedCash must be 0..4294967295, explanation must be at most 255 characters, and a non-zero difference requires a non-blank explanation.",
+          content: errorContent,
+        },
+        "401": unauthorized,
+        "403": forbidden,
+        "404": {
+          description: "SHIFT_NOT_FOUND. No cashier shift has the requested identifier.",
+          content: errorContent,
+        },
+        "409": {
+          description:
+            "SHIFT_ALREADY_CLOSED when the addressed shift is closed with different values. SHIFT_WRITE_CONFLICT when the drawer write lock cannot be acquired in time.",
+          content: errorContent,
+        },
         "500": internalError,
       },
     },
