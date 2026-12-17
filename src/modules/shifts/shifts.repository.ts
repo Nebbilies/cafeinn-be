@@ -108,11 +108,6 @@ export async function lockShiftWriteSentinel(tx: Transaction) {
   await tx.$queryRaw`SELECT id FROM cashier_shift_write_locks WHERE id = ${SHIFT_WRITE_LOCK_ID} FOR UPDATE NOWAIT`;
 }
 
-/** Final bounded attempt: waits for the current holder to commit or roll back. */
-export async function waitShiftWriteSentinel(tx: Transaction) {
-  await tx.$queryRaw`SELECT id FROM cashier_shift_write_locks WHERE id = ${SHIFT_WRITE_LOCK_ID} FOR UPDATE`;
-}
-
 /**
  * History and detail rows carry the responsible employee and the predecessor's
  * counted cash, so a derived opening balance needs no second query per row.
