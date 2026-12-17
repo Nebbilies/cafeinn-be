@@ -31,6 +31,7 @@ import {
   listExpiredHeldBookingIdsForRoom,
   lockCustomerBookingOverlapRows,
   lockRoomBookingCreation,
+  type CustomerBookingOverlapRow,
   type RoomBookingRecordRow,
 } from './bookings.repository.ts';
 
@@ -58,14 +59,12 @@ export type CreatedRoomBooking = {
 };
 
 /** Returns expired overlapping holds after checking the guest has no effective overlap. */
-async function findDisplacedCustomerHoldIds(
-  tx: Transaction,
+function findDisplacedCustomerHoldIds(
+  rows: readonly CustomerBookingOverlapRow[],
   identity: { phone: string; email: string | null },
-  interval: TimeWindow,
   cutoff: Date,
-): Promise<number[]> {
+): number[] {
   const wanted = new Set(bookingIdentityKeys(identity));
-  const rows = await lockCustomerBookingOverlapRows(tx, interval);
   const matches = rows.filter(({ phone, email }) =>
     bookingIdentityKeys({ phone, email }).some((key) => wanted.has(key)),
   );
@@ -102,6 +101,7 @@ export async function createHeldRoomBooking(
   assertRoomServiceable(room);
   assertRoomCapacity(room, input.guestCount);
 
+  const overlappingBookings = await lockCustomerBookingOverlapRows(tx, input.interval);
   const now = new Date();
   if (input.channel === 'ONLINE') {
     assertOnlineBookingWindow(input.interval.start, input.bookingHorizonDays, now);
@@ -110,7 +110,7 @@ export async function createHeldRoomBooking(
   // The guest identity is checked first so a repeated booking is always reported as the
   // guest conflict, even when it also collides with the room it already occupies.
   const cutoff = holdCutoff(now, policy.holdGraceMinutes);
-  const customerHoldIds = await findDisplacedCustomerHoldIds(tx, { phone, email }, input.interval, cutoff);
+  const customerHoldIds = findDisplacedCustomerHoldIds(overlappingBookings, { phone, email }, cutoff);
   if (await hasRoomIntervalConflict(tx, room.id, input.interval, now, policy.holdGraceMinutes)) {
     throw new ApiError(409, 'BOOKING_SLOT_TAKEN');
   }

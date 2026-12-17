@@ -77,6 +77,7 @@ export type FakeBookingStoreOptions = {
   bookings?: readonly FakeBookingRow[];
   settings?: Record<string, string>;
   onRoomLock?: () => void;
+  onOverlapLock?: () => void;
   onBookingLock?: () => void;
 };
 
@@ -93,6 +94,7 @@ function runFakeRawQuery(
     return [];
   }
   if (sql.includes('SELECT id, phone, email, status')) {
+    options.onOverlapLock?.();
     const [end, start] = values as [Date, Date];
     return bookings
       .filter(

@@ -782,12 +782,15 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
     assert.equal(result.status, 200, JSON.stringify(result.body));
     assert.deepEqual(result.body.items.map(({ id }: { id: number }) => id), [searchMatch.id], search);
   }
-  const phonePrefix = await calendar(`roomId=${roomA.id}&search=0911981&sort=code-asc`);
-  assert.equal(phonePrefix.status, 200, JSON.stringify(phonePrefix.body));
-  assert.deepEqual(
-    phonePrefix.body.items.map(({ id }: { id: number }) => id),
-    [searchMatch.id, secondSearchMatch.id],
-  );
+  for (const prefix of ['0911981', '+84 (0) 911981']) {
+    const phonePrefix = await calendar(`roomId=${roomA.id}&search=${encodeURIComponent(prefix)}&sort=code-asc`);
+    assert.equal(phonePrefix.status, 200, JSON.stringify(phonePrefix.body));
+    assert.deepEqual(
+      phonePrefix.body.items.map(({ id }: { id: number }) => id),
+      [searchMatch.id, secondSearchMatch.id],
+      prefix,
+    );
+  }
   const byRoom = await calendar(`roomId=${roomA.id}&search=${roomA.code}`);
   assert.equal(byRoom.status, 200, JSON.stringify(byRoom.body));
   assert.ok(byRoom.body.items.some(({ roomId }: { roomId: number }) => roomId === roomA.id));

@@ -302,7 +302,7 @@ function calendarSearch(search: string): Prisma.Sql {
   const matches = [Prisma.sql`${searchableText} LIKE ${`%${escapeLike(text)}%`}`];
   const digits = search.replaceAll(/[\s()+.-]/g, '');
   if (/^\d+$/.test(digits) && digits.length >= MIN_BOOKING_PHONE_SEARCH_DIGITS) {
-    const canonical = normalizePhone(search)
+    const canonical = normalizePhone(search, MIN_BOOKING_PHONE_SEARCH_DIGITS)
       ?? digits.replace(/^0(?!0)/, '84').replace(/^00(?=\d{3,}$)/, '');
     const phone = Prisma.sql`REGEXP_REPLACE(booking.phone, '[^0-9]', '')`;
     for (const value of new Set([digits, canonical])) {

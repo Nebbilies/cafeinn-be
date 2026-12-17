@@ -241,7 +241,7 @@ test('releaseDueHeldBookings samples now after acquiring the booking lock unless
   assert.equal(explicitStore.audits.length, 0);
 });
 
-test('createHeldRoomBooking uses the post-lock clock, finalizes displaced holds, and preserves unreplaced holds', async (context) => {
+test('createHeldRoomBooking uses the clock after the overlap lock and finalizes only displaced holds', async (context) => {
   const displacedStart = new Date('2027-01-10T10:00:00.000Z');
   const displacedEnd = new Date('2027-01-10T12:00:00.000Z');
   const unreplacedStart = new Date('2027-01-10T08:00:00.000Z');
@@ -292,10 +292,11 @@ test('createHeldRoomBooking uses the post-lock clock, finalizes displaced holds,
         createdAt: unreplacedStart,
       },
     ],
-    onRoomLock: () => context.mock.timers.tick(2_000),
+    onRoomLock: () => context.mock.timers.tick(500),
+    onOverlapLock: () => context.mock.timers.tick(1_500),
   });
 
-  // Same phone as the displaced hold: post-lock clock expires it for both customer and room checks.
+  // The hold expires between locking the room and acquiring the overlapping booking rows.
   const created = await createHeldRoomBooking(store.tx, {
     roomId: 1,
     contactName: 'Replacement Guest',
