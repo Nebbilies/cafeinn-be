@@ -16,6 +16,17 @@ import {
 } from './rooms.repository.ts';
 import { parseRoundingMinutesSetting } from './rooms.schema.ts';
 
+export {
+  addVietnamDays,
+  estimateRoomPrice,
+  roomClockMinutes,
+  roomWindowInterval,
+  ROOM_CLOSING_MINUTES,
+  ROOM_OPENING_MINUTES,
+  ROOM_SLOT_TIME_PATTERN,
+  type RoomEstimate,
+} from './rooms-calendar.ts';
+
 export type RoomContext = {
   id: number;
   code: string;
@@ -238,7 +249,8 @@ export async function hasRoomIntervalConflict(
   roomId: number,
   interval: TimeWindow,
   now: Date = new Date(),
+  holdGraceMinutes?: number,
 ): Promise<boolean> {
-  const rows = await listRoomBusyIntervalRows(tx, [roomId], interval, now);
+  const rows = await listRoomBusyIntervalRows(tx, [roomId], interval, now, holdGraceMinutes);
   return rows.length > 0;
 }

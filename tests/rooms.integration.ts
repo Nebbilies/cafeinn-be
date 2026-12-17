@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { once } from 'node:events';
 import { type AddressInfo, createServer } from 'node:net';
-import { setTimeout as delay } from 'node:timers/promises';
 import { createApp } from '../src/app.ts';
 import { ApiError } from '../src/common/api-error.ts';
-import { MILLISECONDS_PER_DAY } from '../src/common/constants/time.constants.ts';
+import {
+  MILLISECONDS_PER_DAY,
+  MILLISECONDS_PER_MINUTE,
+} from '../src/common/constants/time.constants.ts';
 import { vietnamDate } from '../src/common/utils/time-interval.ts';
 import { disconnectDatabase, getPrisma } from '../src/database/prisma.ts';
 import { type Transaction, transaction } from '../src/database/transaction.ts';
@@ -26,106 +28,31 @@ import {
   readEffectiveRoomPricing,
 } from '../src/modules/rooms/rooms.public.ts';
 import { serve } from './support/http-fixture.ts';
+import {
+  isRowLockOn,
+  login,
+  requestJson,
+  waitForLockPoint,
+  withArmedTransactions,
+} from './support/db-integration.ts';
 import { roomsTestDatabaseUrl } from './support/rooms-test-database.ts';
 
 // Explicit runner only; never executed by the ordinary offline *.test.ts suite.
 const target = roomsTestDatabaseUrl(process.env.ROOMS_TEST_DATABASE_URL);
 process.env.DATABASE_URL = target;
 
-async function requestJson(
-  base: string,
-  method: string,
-  path: string,
-  cookie?: string,
-  body?: unknown,
+function busyCells(
+  rooms: readonly {
+    busyIntervals: readonly { kind: string; startsAt: Date; endsAt: Date }[];
+  }[],
 ) {
-  const headers: Record<string, string> = {};
-  if (cookie) headers.cookie = cookie;
-  if (body !== undefined) headers['content-type'] = 'application/json';
-  const response = await fetch(`${base}${path}`, {
-    method,
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  const text = await response.text();
-  return {
-    status: response.status,
-    body: text ? JSON.parse(text) : null,
-    headers: response.headers,
-  };
-}
-
-async function login(base: string, identifier: string, password: string) {
-  const res = await requestJson(base, 'POST', '/api/v1/auth/login', undefined, {
-    identifier,
-    password,
-  });
-  assert.equal(res.status, 200);
-  const setCookie = res.headers.get('set-cookie');
-  assert.ok(setCookie);
-  const cookie = setCookie.split(';')[0] ?? '';
-  return { cookie, token: cookie.replace(/^cafeinn_session=/, '') };
-}
-
-/**
- * True when the raw call is the `FOR UPDATE` row lock on `table` for the given row ID.
- * A `Prisma.join` interpolation arrives as one value wrapping the joined ID list.
- */
-function isRowLockOn(
-  strings: TemplateStringsArray,
-  values: unknown[],
-  table: string,
-  id: number,
-) {
-  const rendered = strings.join('?');
-  if (!/\bFOR\s+UPDATE\b/i.test(rendered) || !rendered.includes(table)) {
-    return false;
-  }
-  const bound = values[0] as { values?: unknown[] } | undefined;
-  const ids = Array.isArray(bound?.values) ? bound.values : [values[0]];
-  return ids.includes(id);
-}
-
-/**
- * Arms `arm` on every transaction Prisma opens while `run` is in flight, so the in-process
- * HTTP workers pass through the probe. The original client method is restored in `finally`.
- */
-async function withArmedTransactions<T>(
-  arm: (tx: Transaction) => Transaction,
-  run: () => Promise<T>,
-): Promise<T> {
-  const db = getPrisma();
-  type TxWork = (tx: Transaction) => Promise<unknown>;
-  const original = db.$transaction as (
-    work: TxWork,
-    options?: unknown,
-  ) => Promise<unknown>;
-  const armed = (work: TxWork, options?: unknown) =>
-    original.call(db, (tx: Transaction) => work(arm(tx)), options);
-  db.$transaction = armed as unknown as typeof db.$transaction;
-  try {
-    return await run();
-  } finally {
-    db.$transaction = original as unknown as typeof db.$transaction;
-  }
-}
-
-/** Waits for a coordination signal, failing fast when the worker settles first or never signals. */
-async function waitForLockPoint(
-  signal: Promise<void>,
-  worker: Promise<unknown>,
-  label: string,
-) {
-  const outcome = await Promise.race([
-    signal.then(() => 'reached' as const),
-    worker.then(() => {
-      throw new Error(`${label} settled before reaching its lock query`);
-    }),
-    delay(5_000, 'timeout' as const, { ref: false }),
-  ]);
-  if (outcome === 'timeout') {
-    throw new Error(`${label} did not reach its lock query within 5000 ms`);
-  }
+  return rooms.flatMap((room) =>
+    room.busyIntervals.map((busy) => [
+      busy.kind,
+      busy.startsAt.toISOString(),
+      busy.endsAt.toISOString(),
+    ]),
+  );
 }
 
 /**
@@ -716,7 +643,7 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
     action: 'TRANSFER',
     targetRoomId: roomB.id,
   } as const;
-  await db.roomBooking.create({
+  const expiredMaintenanceHold = await db.roomBooking.create({
     data: {
       roomId: roomA.id,
       contactName: 'Expired Hold',
@@ -725,6 +652,18 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
       guestCount: 2,
       expectedCheckinAt: new Date(Date.now() - 2 * 86_400_000),
       expectedCheckoutAt: new Date(Date.now() - 86_400_000),
+      status: 'HELD',
+    },
+  });
+  const ongoingExpiredMaintenanceHold = await db.roomBooking.create({
+    data: {
+      roomId: roomA.id,
+      contactName: 'Ongoing Expired Hold',
+      phone: '0900000017',
+      channel: 'STAFF_ASSISTED',
+      guestCount: 2,
+      expectedCheckinAt: new Date(Date.now() - 60 * MILLISECONDS_PER_MINUTE),
+      expectedCheckoutAt: atFutureUtc('18:00:00'),
       status: 'HELD',
     },
   });
@@ -1095,6 +1034,19 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
     },
   });
 
+  const displacedTargetHold = await db.roomBooking.create({
+    data: {
+      roomId: roomB.id,
+      contactName: 'Expired Target Hold',
+      phone: '0900000054',
+      channel: 'ONLINE',
+      guestCount: 2,
+      expectedCheckinAt: new Date(Date.now() - 60 * MILLISECONDS_PER_MINUTE),
+      expectedCheckoutAt: atFutureUtc('18:00:00'),
+      status: 'HELD',
+    },
+  });
+
   // SMTP failure leaves the committed maintenance result and manual contacts available.
   const { result: enterWithFailingMail, connections: smtpConnections } =
     await withDroppingSmtp(() =>
@@ -1114,6 +1066,8 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
       ),
     );
   assert.equal(enterWithFailingMail.status, 200);
+  const closedTargetHold = await db.roomBooking.findUniqueOrThrow({ where: { id: displacedTargetHold.id } });
+  assert.equal(closedTargetHold.status, 'NO_SHOW');
   assert.deepEqual(enterWithFailingMail.body.manualContacts, [
     {
       bookingId: bookingMiddle.id,
@@ -1150,6 +1104,15 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
   assert.equal(
     (await db.roomBooking.findUniqueOrThrow({ where: { id: bookingMiddle.id } })).status,
     'CANCELLED',
+  );
+  assert.equal(
+    (await db.roomBooking.findUniqueOrThrow({ where: { id: expiredMaintenanceHold.id } })).status,
+    'NO_SHOW',
+  );
+  assert.equal(
+    (await db.roomBooking.findUniqueOrThrow({ where: { id: ongoingExpiredMaintenanceHold.id } }))
+      .status,
+    'NO_SHOW',
   );
 
   // Second resolution on cancelled booking fails with 409 BOOKING_NOT_RESOLVABLE
@@ -1192,6 +1155,51 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
   );
   assert.equal(exitAgain.status, 409);
   assert.equal(exitAgain.body.error.code, 'ROOM_NOT_IN_MAINTENANCE');
+
+  // Increasing hold_grace_minutes after maintenance cannot reactivate finalized holds on roomA,
+  // while an unreplaced expired hold on active roomB still honors the grace increase.
+  const unreplacedRoomBHold = await db.roomBooking.create({
+    data: {
+      roomId: roomB.id,
+      contactName: 'Unreplaced Active Hold',
+      phone: '0900000018',
+      channel: 'ONLINE',
+      guestCount: 2,
+      expectedCheckinAt: new Date(Date.now() - 60 * MILLISECONDS_PER_MINUTE),
+      expectedCheckoutAt: atFutureUtc('18:00:00'),
+      status: 'HELD',
+    },
+  });
+  await db.systemSetting.upsert({
+    where: { key: 'bookings.hold_grace_minutes' },
+    create: { key: 'bookings.hold_grace_minutes', value: '240' },
+    update: { value: '240' },
+  });
+  try {
+    const checkWindow = { start: atFutureUtc('16:30:00'), end: atFutureUtc('18:00:00') };
+    assert.equal(
+      (await db.roomBooking.findUniqueOrThrow({ where: { id: ongoingExpiredMaintenanceHold.id } }))
+        .status,
+      'NO_SHOW',
+    );
+    assert.equal(
+      await transaction((tx) =>
+        hasRoomIntervalConflict(tx, roomA.id, checkWindow, new Date()),
+      ),
+      false,
+      'maintenance-finalized expired hold stays NO_SHOW after grace increase',
+    );
+    assert.equal(
+      await transaction((tx) =>
+        hasRoomIntervalConflict(tx, roomB.id, checkWindow, new Date()),
+      ),
+      true,
+      'unreplaced expired hold on active room still honors live grace increase',
+    );
+  } finally {
+    await db.systemSetting.delete({ where: { key: 'bookings.hold_grace_minutes' } });
+    await db.roomBooking.delete({ where: { id: unreplacedRoomBHold.id } });
+  }
 
   // Concurrent enter-maintenance contention on roomSmall, gated on the real study_rooms row lock:
   // the first request holds the lock, the second blocks on it, then observes the committed status.
@@ -1485,6 +1493,25 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
     after: { roomId: roomB.id },
   });
 
+  for (const finalizedHold of [expiredMaintenanceHold, ongoingExpiredMaintenanceHold, displacedTargetHold]) {
+    const releaseAudit = audits.find(
+      (row) =>
+        row.action === 'BOOKING_HOLD_RELEASED' &&
+        row.entityType === 'room_bookings' &&
+        (row.entityKey as { id?: number } | null)?.id === finalizedHold.id,
+    );
+    assert.ok(releaseAudit, `Expected BOOKING_HOLD_RELEASED audit for ${finalizedHold.id}`);
+    assert.equal(releaseAudit.employeeId, admin.id);
+    const details = releaseAudit.details as {
+      before?: unknown;
+      after?: unknown;
+      holdGraceMinutes?: number;
+    } | null;
+    assert.deepEqual(details?.before, { status: 'HELD' });
+    assert.deepEqual(details?.after, { status: 'NO_SHOW' });
+    assert.equal(details?.holdGraceMinutes, 45);
+  }
+
   const enterAudit = audits.find(
     (row) =>
       row.action === 'RECORD_UPDATED' &&
@@ -1582,6 +1609,13 @@ test('study-room availability and interval conflict seam on isolated MySQL', asy
     end: vn(end),
   });
 
+  // This scenario fixes the reference instant at 12:00 and still expects holds booked earlier that
+  // day to block, so it configures a day-long hold grace. Expiry itself is proven in the dedicated
+  // hold-expiry scenario below with the default grace.
+  await db.systemSetting.create({
+    data: { key: 'bookings.hold_grace_minutes', value: '1440' },
+  });
+
   const addRoom = (
     code: string,
     capacity = 4,
@@ -1650,15 +1684,6 @@ test('study-room availability and interval conflict seam on isolated MySQL', asy
     roomId: number,
     interval: { start: Date; end: Date },
   ) => transaction((tx) => hasRoomIntervalConflict(tx, roomId, interval, now));
-
-  const busyCells = (rooms: Awaited<ReturnType<typeof availability>>) =>
-    rooms.flatMap((room) =>
-      room.busyIntervals.map((busy) => [
-        busy.kind,
-        busy.startsAt.toISOString(),
-        busy.endsAt.toISOString(),
-      ]),
-    );
 
   // --- 1. A free room has no busy intervals, in a day query and in a window query ---
   const freeRoom = await addRoom('R201');
@@ -1931,6 +1956,11 @@ test('study-room availability and interval conflict seam on isolated MySQL', asy
       phone: '0900000204',
     },
   ]);
+
+  // Restore the default hold grace for the scenarios that follow.
+  await db.systemSetting.delete({
+    where: { key: 'bookings.hold_grace_minutes' },
+  });
 });
 
 test('staff study-room availability with representative contacts on isolated MySQL', async (context) => {
@@ -3043,5 +3073,147 @@ test('study-room amenities filter combines with date, window, and guest count on
   );
   // No contact detail crosses the anonymous boundary even when amenities are filtered.
   assert.equal(JSON.stringify(allTerms.body).includes('0900000505'), false);
+});
+
+test('expired study-room holds release the room on read and write paths on isolated MySQL', async (context) => {
+  const db = getPrisma();
+  context.after(disconnectDatabase);
+
+  // Booking policy keys are global, so this scenario owns both of them.
+  const policyKeys = [
+    'bookings.cancellation_deadline_minutes',
+    'bookings.hold_grace_minutes',
+  ];
+  const clearPolicy = () =>
+    db.systemSetting.deleteMany({ where: { key: { in: policyKeys } } });
+  // A leftover value from an interrupted run must not decide this scenario.
+  await clearPolicy();
+
+  const now = new Date();
+  const minutesFromNow = (minutes: number) =>
+    new Date(now.getTime() + minutes * MILLISECONDS_PER_MINUTE);
+  const window = (startMinutes: number, endMinutes: number) => ({
+    start: minutesFromNow(startMinutes),
+    end: minutesFromNow(endMinutes),
+  });
+  const searchWindow = window(-120, 180);
+
+  const addRoom = (code: string) =>
+    db.studyRoom.create({
+      data: {
+        code,
+        name: `${code} Hold`,
+        capacity: 4,
+        hourlyRate: 60_000,
+        minimumDurationMinutes: 60,
+        status: 'ACTIVE',
+      },
+    });
+  // Every hold ends an hour after the reference instant, so only its start decides expiry.
+  const addHold = (roomId: number, startMinutes: number) =>
+    db.roomBooking.create({
+      data: {
+        roomId,
+        contactName: 'Hold Guest',
+        phone: '0900000601',
+        channel: 'ONLINE',
+        guestCount: 2,
+        expectedCheckinAt: minutesFromNow(startMinutes),
+        expectedCheckoutAt: minutesFromNow(60),
+        status: 'HELD',
+      },
+    });
+
+  const expiredRoom = await addRoom('H601');
+  const activeRoom = await addRoom('H602');
+  const boundaryRoom = await addRoom('H603');
+  const expiredHold = await addHold(expiredRoom.id, -46);
+  const activeHold = await addHold(activeRoom.id, -44);
+  const boundaryHold = await addHold(boundaryRoom.id, -45);
+
+  const availability = (roomId: number) =>
+    transaction((tx) =>
+      findRoomAvailability(tx, { interval: searchWindow, guestCount: 1, roomId, now }),
+    );
+  const conflict = (roomId: number, interval: { start: Date; end: Date }) =>
+    transaction((tx) => hasRoomIntervalConflict(tx, roomId, interval, now));
+  const unexpiredHolds = (roomId: number) =>
+    transaction((tx) => listUnexpiredHeldBookings(tx, roomId, now));
+  const activeCell = [
+    'BOOKING',
+    minutesFromNow(-44).toISOString(),
+    minutesFromNow(60).toISOString(),
+  ];
+
+  // --- 1. The default 45-minute grace releases a hold that started 46 minutes ago ---
+  assert.deepEqual(busyCells(await availability(expiredRoom.id)), []);
+  assert.deepEqual(busyCells(await availability(activeRoom.id)), [activeCell]);
+  // The grace elapses exactly at start plus 45 minutes.
+  assert.deepEqual(busyCells(await availability(boundaryRoom.id)), []);
+  // No sweep has run, so every stored status is still HELD.
+  for (const hold of [expiredHold, activeHold, boundaryHold]) {
+    const stored = await db.roomBooking.findUniqueOrThrow({ where: { id: hold.id } });
+    assert.equal(stored.status, 'HELD');
+  }
+
+  // --- 2. The write-side interval conflict obeys the same predicate ---
+  assert.equal(await conflict(expiredRoom.id, window(-60, 0)), false);
+  assert.equal(await conflict(activeRoom.id, window(-60, 0)), true);
+  assert.equal(await conflict(boundaryRoom.id, window(-60, 0)), false);
+  // A hold inside its grace still blocks, while adjacent intervals stay allowed.
+  assert.equal(await conflict(activeRoom.id, window(-180, -44)), false);
+  assert.equal(await conflict(activeRoom.id, window(60, 120)), false);
+
+  // --- 3. The maintenance unexpired-hold read drops the expired hold ---
+  assert.deepEqual(await unexpiredHolds(expiredRoom.id), []);
+  assert.deepEqual(
+    (await unexpiredHolds(activeRoom.id)).map((booking) => booking.id),
+    [activeHold.id],
+  );
+  assert.deepEqual(await unexpiredHolds(boundaryRoom.id), []);
+
+  // --- 4. A configured hold grace drives every read ---
+  await db.systemSetting.upsert({
+    where: { key: 'bookings.hold_grace_minutes' },
+    create: { key: 'bookings.hold_grace_minutes', value: '120' },
+    update: { value: '120' },
+  });
+  assert.deepEqual(busyCells(await availability(expiredRoom.id)), [
+    [
+      'BOOKING',
+      minutesFromNow(-46).toISOString(),
+      minutesFromNow(60).toISOString(),
+    ],
+  ]);
+  assert.equal(await conflict(expiredRoom.id, window(-60, 0)), true);
+  assert.equal(await conflict(boundaryRoom.id, window(-60, 0)), true);
+  assert.deepEqual(
+    (await unexpiredHolds(expiredRoom.id)).map((booking) => booking.id),
+    [expiredHold.id],
+  );
+
+  // --- 5. An invalid stored policy value fails with a stable, documented code ---
+  await db.systemSetting.update({
+    where: { key: 'bookings.hold_grace_minutes' },
+    data: { value: 'soon' },
+  });
+  const invalidPolicy = (error: unknown) =>
+    error instanceof ApiError &&
+    error.status === 500 &&
+    error.code === 'BOOKING_POLICY_INVALID';
+  await assert.rejects(() => availability(expiredRoom.id), invalidPolicy);
+  await assert.rejects(() => unexpiredHolds(expiredRoom.id), invalidPolicy);
+  await clearPolicy();
+
+  // The cancellation deadline is parsed by the same helper, so its stored value is validated too.
+  await db.systemSetting.create({
+    data: { key: 'bookings.cancellation_deadline_minutes', value: '6h' },
+  });
+  await assert.rejects(() => availability(activeRoom.id), invalidPolicy);
+  await clearPolicy();
+
+  // Removing the invalid values restores the default grace.
+  assert.deepEqual(busyCells(await availability(activeRoom.id)), [activeCell]);
+  assert.deepEqual(await unexpiredHolds(expiredRoom.id), []);
 });
 

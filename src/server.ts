@@ -3,15 +3,13 @@ import { loadEnvironment } from "./config/load-env.ts";
 import { readEnvironment } from "./config/env.ts";
 import { createLogger } from "./common/logger.ts";
 import { disconnectDatabase } from "./database/prisma.ts";
-import { startScheduleNotificationWorker } from "./modules/event-schedules/schedule-notifications.ts";
-import { startEventReservationExpiry } from "./modules/event-reservations/event-reservation-expiry.service.ts";
+import { startDatabaseWorkers } from "./server-workers.ts";
 
 try {
   loadEnvironment();
   const environment = readEnvironment();
   const logger = createLogger(environment.LOG_LEVEL);
-  let stopScheduleNotifications: (() => Promise<void>) | undefined;
-  let stopEventExpiry: (() => Promise<void>) | undefined;
+  let stopDatabaseWorkers: (() => Promise<void>) | undefined;
   const server = createApp({
     corsOrigin: environment.CORS_ORIGIN,
     trustedProxyIp: environment.TRUSTED_PROXY_IP,
@@ -23,14 +21,8 @@ try {
     roomBookingHorizonDays: environment.ROOM_BOOKING_HORIZON_DAYS,
   }).listen(environment.PORT, () => {
     logger.info({ port: environment.PORT }, "API listening");
-    if (!environment.DATABASE_URL) return;
-    stopScheduleNotifications = startScheduleNotificationWorker(() => {
-      logger.warn(
-        "Unable to process one or more pending schedule notifications.",
-      );
-    });
-    stopEventExpiry = startEventReservationExpiry(() => {
-      logger.warn("Unable to reconcile one or more event booking holds.");
+    stopDatabaseWorkers = startDatabaseWorkers(environment.DATABASE_URL, (message) => {
+      logger.warn(message);
     });
   });
   server.on("error", () => {
@@ -38,10 +30,7 @@ try {
     process.exitCode = 1;
   });
   const shutdown = () => {
-    const workersStopped = Promise.all([
-      stopScheduleNotifications?.(),
-      stopEventExpiry?.(),
-    ]);
+    const workersStopped = stopDatabaseWorkers?.() ?? Promise.resolve();
     const timeout = setTimeout(() => server.closeAllConnections(), 5000);
     timeout.unref();
     server.close(() => {

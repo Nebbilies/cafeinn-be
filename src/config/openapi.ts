@@ -14,6 +14,7 @@ import { eventBookingSecuritySchemes, eventReservationPaths } from "./event-rese
 import { eventAdmissionPaths } from "./event-admissions-openapi.ts";
 import { tablePaths } from "./tables-openapi.ts";
 import { roomPaths } from "./rooms-openapi.ts";
+import { bookingPaths, roomBookingSecuritySchemes } from "./bookings-openapi.ts";
 import { preparationPaths } from "./preparation-queue-openapi.ts";
 
 export const openApiDocument = {
@@ -47,11 +48,17 @@ export const openApiDocument = {
     },
     { name: "Tables", description: "Service areas and dining tables." },
     { name: "Rooms", description: "Study-room directory, pricing policy, and maintenance." },
+    {
+      name: "Bookings",
+      description:
+        "Study-room bookings created by staff on a guest's behalf or online by a verified customer, and the internal booking calendar.",
+    },
   ],
   components: {
     securitySchemes: {
       staffCookie: { type: "apiKey", in: "cookie", name: "cafeinn_session" },
       ...eventBookingSecuritySchemes,
+      ...roomBookingSecuritySchemes,
     },
   },
   paths: {
@@ -71,6 +78,7 @@ export const openApiDocument = {
     ...eventAdmissionPaths,
     ...tablePaths,
     ...roomPaths,
+    ...bookingPaths,
     ...preparationPaths,
     "/api/v1/health": {
       get: {

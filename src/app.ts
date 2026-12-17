@@ -1,4 +1,4 @@
-import express, { type RequestHandler } from "express";
+import express, { type ErrorRequestHandler, type RequestHandler } from "express";
 import { authRoutes } from "./modules/auth/auth.routes.ts";
 import { employees } from "./modules/employees/employees.routes.ts";
 import { artistsRoutes } from "./modules/artists/artists.routes.ts";
@@ -45,6 +45,12 @@ import {
   createRoomRoutes,
   type RoomAvailabilityRateLimits,
 } from "./modules/rooms/rooms.routes.ts";
+import { bookingRoutes } from "./modules/bookings/bookings.routes.ts";
+import {
+  roomBookingOnlineErrorHandler,
+  roomBookingOnlineRoutes,
+} from "./modules/bookings/bookings.online.routes.ts";
+import { ROOM_BOOKING_BODY_LIMIT_BYTES } from "./modules/bookings/bookings.online.constants.ts";
 import { preparationRoutes } from "./modules/preparation-queue/preparation-queue.routes.ts";
 import {
   admissionErrorHandler,
@@ -71,6 +77,8 @@ const publicBookingPaths = [
   "/api/v1/public/programs/:programId/bookings",
   "/api/v1/public/programs/:programId/booking-terms",
 ];
+const publicRoomBookingPaths = ["/api/v1/public/room-bookings"];
+const publicRoomAvailabilityPath = "/api/v1/public/rooms/availability";
 const defaultRoomAvailabilityRateLimits: RoomAvailabilityRateLimits = {
   publicPerMinute: DEFAULT_ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT,
   staffPerMinute: DEFAULT_ROOM_AVAILABILITY_STAFF_RATE_LIMIT,
@@ -96,6 +104,24 @@ function trustedWrites(origins: ReadonlySet<string>): RequestHandler {
     }
     next();
   };
+}
+
+/**
+ * Gate shared by the anonymous booking surfaces: only the configured customer origins may write,
+ * bodies stay small, and nothing is cached. Errors from the origin check and the body parser are
+ * translated by the module's own handler, so they surface before any route runs.
+ */
+function publicBookingGate(
+  origins: ReadonlySet<string>,
+  bodyLimitBytes: number,
+  errors: ErrorRequestHandler,
+): (RequestHandler | ErrorRequestHandler)[] {
+  return [
+    cors({ origin: (origin, callback) => callback(null, origin && origins.has(origin) ? origin : false) }),
+    trustedWrites(origins),
+    express.json({ limit: bodyLimitBytes }),
+    errors,
+  ];
 }
 
 export function createApp({
@@ -128,15 +154,24 @@ export function createApp({
   app.use(helmet());
   app.use(
     publicBookingPaths,
-    cors({
-      origin: (origin, callback) =>
-        callback(null, origin && bookingOrigins.has(origin) ? origin : false),
-    }),
-    trustedWrites(bookingOrigins),
-    express.json({ limit: BOOKING_BODY_LIMIT_BYTES }),
-    eventBookingErrorHandler,
+    ...publicBookingGate(bookingOrigins, BOOKING_BODY_LIMIT_BYTES, eventBookingErrorHandler),
+  );
+  app.use(
+    publicRoomBookingPaths,
+    ...publicBookingGate(
+      bookingOrigins,
+      ROOM_BOOKING_BODY_LIMIT_BYTES,
+      roomBookingOnlineErrorHandler,
+    ),
   );
   app.use("/api/v1/public", publicEventBookingRoutes(bookingMailer));
+  app.use(
+    "/api/v1/public/room-bookings",
+    roomBookingOnlineRoutes({
+      mailer: bookingMailer,
+      bookingHorizonDays: roomBookingHorizonDays,
+    }),
+  );
   const customerReadCors = cors((request, callback) => {
     const origin = request.headers.origin;
     const method =
@@ -155,6 +190,8 @@ export function createApp({
   });
   app.get(publicProgramReadPaths, customerReadCors);
   app.options(publicProgramReadPaths, customerReadCors);
+  app.get(publicRoomAvailabilityPath, customerReadCors);
+  app.options(publicRoomAvailabilityPath, customerReadCors);
   app.use(
     cors((request, callback) => {
       const origin = request.headers.origin;
@@ -199,6 +236,7 @@ export function createApp({
       "/api/v1/tables",
       "/api/v1/rooms",
       "/api/v1/public/rooms",
+      "/api/v1/bookings",
       "/api/v1/preparation-queue",
     ],
     trustedWrites(new Set([staffOrigin])),
@@ -247,6 +285,7 @@ export function createApp({
   app.use("/api/v1/tables", diningTableRoutes);
   app.use("/api/v1/rooms", roomRoutes);
   app.use("/api/v1/public/rooms", publicRoomRoutes);
+  app.use("/api/v1/bookings", bookingRoutes());
   app.use("/api/v1/preparation-queue", preparationRoutes);
   app.use((_request, response) => {
     response

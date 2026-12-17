@@ -20,10 +20,12 @@ test('TLS settings survive and initialization cannot replace the UTC session', (
   const url = new URL('mysql://reader:example@database.example.invalid/cafeinn');
   url.searchParams.set('ssl', JSON.stringify({ rejectUnauthorized: true, ca: 'fixture-ca' }));
   url.searchParams.set('sessionVariables', JSON.stringify({ time_zone: '+07:00', sql_safe_updates: 1 }));
+  url.searchParams.set('resetAfterUse', 'false');
   url.searchParams.set('timezone', '+07:00');
   url.searchParams.set('initSql', 'SET SESSION time_zone = "+07:00"');
   const options = createDatabaseOptions(url.toString());
   assert.deepEqual(options.ssl, { rejectUnauthorized: true, ca: 'fixture-ca' });
+  assert.equal(options.resetAfterUse, false);
   assert.equal(options.timezone, '+00:00');
   assert.deepEqual(options.sessionVariables, { time_zone: '+00:00', sql_safe_updates: 1 });
   assert.deepEqual(options.initSql, [
