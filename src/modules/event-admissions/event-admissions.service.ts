@@ -2,17 +2,15 @@ import { ApiError } from "../../common/api-error.ts";
 import { audit } from "../../common/audit/audit.ts";
 import { EVENTS_MANAGE_PERMISSION } from "../../common/constants/permissions.constants.ts";
 import { pageResult } from "../../common/pagination.ts";
+import { normalizePhone } from "../../common/utils/phone.ts";
 import { isMysqlLockConflict } from "../../database/mysql-lock-conflict.ts";
 import { transaction, type Transaction } from "../../database/transaction.ts";
 import { authorize } from "../auth/auth.service.ts";
 import {
   bookingAdmissionState,
+  bookingCode,
   bookingPhoneMatches,
 } from "../event-reservations/event-reservations.public.ts";
-import {
-  bookingCode,
-  normalizePhone,
-} from "../event-reservations/utils/booking-identity.ts";
 import {
   findEventSeatUsage,
   hasPublishedProgramVersion,
@@ -36,9 +34,11 @@ import {
   attendancePage,
   bookedAttendance,
   checkInAudit,
+  collectedSurcharges,
   createCheckIn,
   createSurcharge,
   directAttendance,
+  findAttendanceForBatch,
   existingAdmission,
   hasDirectPhone,
   setArrivalStatus,
@@ -51,6 +51,7 @@ import {
   type AdmissionReceipt,
   type BookedAdmission,
   type DirectAdmission,
+  type DirectAdmissionBatch,
 } from "./event-admissions.schema.ts";
 import { operationFingerprint } from "./utils/admission-fingerprint.ts";
 import { surchargeAmount } from "./utils/surcharge-amount.ts";
@@ -133,7 +134,7 @@ async function resolveBooking(
   const { id, status, arrived, held } = await bookingAdmissionState(
     tx,
     program,
-    input.bookingCode,
+    input,
     now,
   );
   if (status === "ARRIVED") throw new ApiError(409, "BOOKING_ALREADY_ARRIVED");
@@ -269,8 +270,8 @@ async function recordAdmission(
       source: input.source,
       diningTableId: input.diningTableId ?? null,
       guestConfirmed: input.guestConfirmed,
-      newGuestsConfirmed:
-        input.source === "BOOKING" ? false : input.newGuestsConfirmed,
+      newGuestsConfirmed: "newGuestsConfirmed" in input && input.newGuestsConfirmed,
+      representativeName: input.source === "BOOKING" ? input.representativeName ?? null : null,
       operationId: input.operationId,
       fingerprint,
       receipt,
@@ -306,18 +307,27 @@ async function startAttendance(
       attendance: await bookedAttendance(tx, program.id, booking.id),
     };
   }
+  if ("attendanceId" in input) {
+    const attendance = await findAttendanceForBatch(tx, program.id, input.attendanceId);
+    if (!attendance) throw new ApiError(404, "EVENT_ATTENDANCE_NOT_FOUND");
+    if (attendance.eventBookingId !== null)
+      throw new ApiError(409, "EVENT_ATTENDANCE_BOOKING_LINKED");
+    if (arrivalCount(attendance) !== input.expectedArrivedGuestCount)
+      throw new ApiError(409, "EVENT_ATTENDANCE_ARRIVALS_CHANGED");
+    assertGeneralCapacity(input.guestCount, remaining);
+    return { booking: null, attendance };
+  }
   const phone = await verifyDirectContact(tx, program, input, now);
-  if (input.guestCount > remaining)
-    throw new AdmissionCapacityError("EVENT_CAPACITY_EXCEEDED", remaining);
+  assertGeneralCapacity(input.guestCount, remaining);
   return {
     booking: null,
-    attendance: await directAttendance(
-      tx,
-      program.id,
-      input.contactName,
-      phone,
-    ),
+    attendance: await directAttendance(tx, program.id, input.contactName, phone),
   };
+}
+
+function assertGeneralCapacity(requested: number, remaining: number) {
+  if (requested > remaining)
+    throw new AdmissionCapacityError("EVENT_CAPACITY_EXCEEDED", remaining);
 }
 
 async function admit(actor: Actor, input: Admission) {
@@ -343,17 +353,22 @@ export function admitDirect(actor: Actor, input: DirectAdmission) {
   return admit(actor, input);
 }
 
+export function appendDirectBatch(actor: Actor, attendanceId: number, input: DirectAdmissionBatch) {
+  return admit(actor, { ...input, attendanceId });
+}
+
 type AttendanceRow = Awaited<ReturnType<typeof attendancePage>>["rows"][number];
+
+function arrivalCount({ eventCheckIns }: Pick<AttendanceRow, "eventCheckIns">) {
+  return eventCheckIns.reduce((sum, checkIn) => sum + checkIn.guestCount, 0);
+}
 function summary(row: AttendanceRow) {
   return {
     attendanceId: row.id,
     bookingCode: row.eventBooking ? bookingCode(row.eventBooking.id) : null,
     contactName: row.contactName ?? row.eventBooking?.contactName ?? null,
     phone: row.phone ?? row.eventBooking?.phone ?? null,
-    arrivedGuestCount: row.eventCheckIns.reduce(
-      (sum, checkIn) => sum + checkIn.guestCount,
-      0,
-    ),
+    arrivedGuestCount: arrivalCount(row),
     createdAt: row.createdAt,
   };
 }
@@ -392,21 +407,30 @@ export function getAdmission({ token, programId }: Actor, id: number) {
       )
         metadata.set(key.id, { ...parsed.data, employeeId: entry.employeeId });
     }
+    const surchargeIds = row.eventCheckIns.flatMap(({ eventSurcharge }) => eventSurcharge ? [eventSurcharge.id] : []);
+    const collectionTotals = new Map(
+      (await collectedSurcharges(tx, surchargeIds)).map(({ eventSurchargeId, _sum }) => [eventSurchargeId, _sum.amount ?? 0]),
+    );
     return {
       ...summary(row),
       checkIns: row.eventCheckIns.map(
-        ({ id, guestCount, createdAt, eventSurcharge }) => ({
-          id,
-          guestCount,
-          createdAt,
-          metadata: metadata.get(id) ?? null,
-          surcharge: eventSurcharge && {
-            id: eventSurcharge.id,
-            unitPrice: eventSurcharge.unitPrice,
-            amount: eventSurcharge.amount,
-            orderId: eventSurcharge.orderId,
-          },
-        }),
+        ({ id, guestCount, createdAt, eventSurcharge }) => {
+          const collectedAmount = eventSurcharge ? collectionTotals.get(eventSurcharge.id) ?? 0 : 0;
+          return {
+            id,
+            guestCount,
+            createdAt,
+            metadata: metadata.get(id) ?? null,
+            surcharge: eventSurcharge && {
+              id: eventSurcharge.id,
+              unitPrice: eventSurcharge.unitPrice,
+              amount: eventSurcharge.amount,
+              orderId: eventSurcharge.orderId,
+              collectedAmount,
+              remainingAmount: Math.max(0, eventSurcharge.amount - collectedAmount),
+            },
+          };
+        },
       ),
     };
   }, "RepeatableRead");

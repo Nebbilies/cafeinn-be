@@ -11,11 +11,13 @@ import {
   admissionQuery,
   bookedAdmission,
   directAdmission,
+  directAdmissionBatch,
 } from "./event-admissions.schema.ts";
 import {
   AdmissionCapacityError,
   admitBooking,
   admitDirect,
+  appendDirectBatch,
   getAdmission,
   getAdmissionContext,
   listAdmissions,
@@ -69,6 +71,14 @@ export function eventAdmissionRoutes() {
     const receipt = await admitDirect(
       actor(req),
       directAdmission.parse(req.body),
+    );
+    res.status(receipt.replayed ? 200 : 201).json(receipt);
+  });
+  router.post("/:attendanceId/batches", limit, async (req, res) => {
+    const receipt = await appendDirectBatch(
+      actor(req),
+      resourceId.parse(req.params.attendanceId),
+      directAdmissionBatch.parse(req.body),
     );
     res.status(receipt.replayed ? 200 : 201).json(receipt);
   });

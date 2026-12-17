@@ -1,15 +1,15 @@
 import { pageOffset } from "../../common/pagination.ts";
+import { escapeLike } from "../../common/utils/escape-like.ts";
+import { storedPhoneMatches } from "../../common/utils/phone-sql.ts";
+import { normalizePhone } from "../../common/utils/phone.ts";
 import type { Transaction } from "../../database/transaction.ts";
-import type { Prisma } from "../../generated/prisma/client.ts";
-import {
-  bookingId,
-  normalizePhone,
-  storedPhoneFormats,
-} from "../event-reservations/utils/booking-identity.ts";
-import { bookingCodeInput } from "../event-reservations/utils/booking-validation.ts";
+import { Prisma } from "../../generated/prisma/client.ts";
+import { bookingCodeInput, bookingId } from "../event-reservations/event-reservations.public.ts";
 import type { AdmissionQuery } from "./event-admissions.schema.ts";
 
 const bookingContact = { select: { id: true, contactName: true, phone: true } };
+const arrivalCounts = { select: { guestCount: true } };
+const latestFirst = [{ createdAt: "desc" }, { id: "desc" }] satisfies Prisma.EventAttendanceOrderByWithRelationInput[];
 
 export function existingAdmission(
   tx: Transaction,
@@ -55,16 +55,25 @@ export function directAttendance(
   });
 }
 
+export function findAttendanceForBatch(tx: Transaction, programId: number, id: number) {
+  return tx.eventAttendance.findFirst({
+    where: { id, specialEventId: programId },
+    select: { id: true, eventBookingId: true, eventCheckIns: arrivalCounts },
+  });
+}
+
 export async function hasDirectPhone(
   tx: Transaction,
   programId: number,
   phone: string,
 ) {
-  const rows = await tx.eventAttendance.findMany({
-    where: { specialEventId: programId, eventBookingId: null },
-    select: { phone: true },
-  });
-  return rows.some((row) => normalizePhone(row.phone) === phone);
+  const rows = await tx.$queryRaw<{ id: number }[]>`
+    SELECT id FROM event_attendances
+    WHERE special_event_id = ${programId} AND event_booking_id IS NULL
+      AND ${storedPhoneMatches(Prisma.sql`phone`, phone)}
+    LIMIT 1
+  `;
+  return rows.length > 0;
 }
 
 export function createCheckIn(
@@ -102,19 +111,18 @@ export function setArrivalStatus(
   });
 }
 
-function searchFilter(search: string): Prisma.EventAttendanceWhereInput {
+function searchFilter(search: string) {
   if (bookingCodeInput.safeParse(search).success)
-    return { eventBookingId: bookingId(search) };
-  const match = { contains: search.replace(/[\\%_]/g, "\\$&") };
+    return Prisma.sql`a.event_booking_id = ${bookingId(search)}`;
+
+  const match = "%" + escapeLike(search) + "%";
   const normalized = normalizePhone(search);
-  const phoneMatch = normalized ? { in: [...new Set([search, ...storedPhoneFormats(normalized)])] } : match;
-  return {
-    OR: [
-      { contactName: match },
-      { phone: phoneMatch },
-      { eventBooking: { OR: [{ contactName: match }, { phone: phoneMatch }] } },
-    ],
-  };
+  const phoneMatch = normalized
+    ? Prisma.sql`${storedPhoneMatches(Prisma.sql`a.phone`, normalized)}
+        OR ${storedPhoneMatches(Prisma.sql`b.phone`, normalized)}`
+    : Prisma.sql`a.phone LIKE ${match} OR b.phone LIKE ${match}`;
+
+  return Prisma.sql`(a.contact_name LIKE ${match} OR b.contact_name LIKE ${match} OR ${phoneMatch})`;
 }
 
 export async function attendancePage(
@@ -122,24 +130,21 @@ export async function attendancePage(
   programId: number,
   query: AdmissionQuery,
 ) {
-  const where = {
-    specialEventId: programId,
-    ...(query.search ? searchFilter(query.search) : {}),
-  };
-  const [total, rows] = await Promise.all([
-    tx.eventAttendance.count({ where }),
-    tx.eventAttendance.findMany({
-      where,
-      include: {
-        eventBooking: bookingContact,
-        eventCheckIns: { select: { guestCount: true } },
-      },
-      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-      skip: pageOffset(query),
-      take: query.pageSize,
-    }),
+  const search = query.search ? Prisma.sql`AND ${searchFilter(query.search)}` : Prisma.empty;
+  const scope = Prisma.sql`FROM event_attendances a
+    LEFT JOIN event_bookings b ON a.event_booking_id = b.id
+    WHERE a.special_event_id = ${programId} ${search}`;
+  const [counts, ids] = await Promise.all([
+    tx.$queryRaw<{ total: bigint }[]>`SELECT COUNT(*) AS total ${scope}`,
+    tx.$queryRaw<{ id: number }[]>`SELECT a.id ${scope}
+      ORDER BY a.created_at DESC, a.id DESC LIMIT ${query.pageSize} OFFSET ${pageOffset(query)}`,
   ]);
-  return { total, rows };
+  const rows = await tx.eventAttendance.findMany({
+    where: { id: { in: ids.map(({ id }) => id) } },
+    include: { eventBooking: bookingContact, eventCheckIns: arrivalCounts },
+    orderBy: latestFirst,
+  });
+  return { total: Number(counts[0]?.total ?? 0), rows };
 }
 
 export function attendanceDetail(
@@ -156,6 +161,18 @@ export function attendanceDetail(
         orderBy: [{ createdAt: "asc" }, { id: "asc" }],
       },
     },
+  });
+}
+
+export function collectedSurcharges(tx: Transaction, ids: number[]) {
+  if (ids.length === 0) return [];
+  return tx.paymentAllocation.groupBy({
+    by: ["eventSurchargeId"],
+    where: {
+      eventSurchargeId: { in: ids },
+      transaction: { kind: "COLLECTION", status: "SUCCEEDED" },
+    },
+    _sum: { amount: true },
   });
 }
 

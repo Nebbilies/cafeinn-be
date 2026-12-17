@@ -2,7 +2,7 @@ import { audit } from "../../common/audit/audit.ts";
 import { pageOffset } from "../../common/pagination.ts";
 import type { Transaction } from "../../database/transaction.ts";
 import { Prisma } from "../../generated/prisma/client.ts";
-import { storedPhoneFormats } from "./utils/booking-identity.ts";
+import { storedPhoneMatches } from "../../common/utils/phone-sql.ts";
 import {
   ACTIVE_HOLD_STATES, BOOKING_DELIVERY_ENTITY, RECONCILIATION_BOOKING_LIMIT, RECONCILIATION_EVENT_LIMIT,
 } from "./constants/event-reservations.constants.ts";
@@ -52,10 +52,7 @@ function searchCondition(search: Search) {
     return Prisma.sql`
       CAST(LOWER(REGEXP_REPLACE(email, '^[[:space:]]+|[[:space:]]+$', '')) AS BINARY) = CAST(${search.value} AS BINARY)
     `;
-  return Prisma.sql`
-    REGEXP_REPLACE(REGEXP_REPLACE(phone, '[[:space:]().-]', ''), '^([+]|00)?840+', '84')
-    IN (${Prisma.join(storedPhoneFormats(search.value))})
-  `;
+  return storedPhoneMatches(Prisma.sql`phone`, search.value);
 }
 
 export async function findBookingsByPhone(tx: Transaction, programId: number, phone: string) {

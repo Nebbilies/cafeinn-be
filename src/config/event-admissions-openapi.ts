@@ -9,6 +9,7 @@ import {
   batchMetadata,
   bookedAdmission,
   directAdmission,
+  directAdmissionBatch,
 } from "../modules/event-admissions/event-admissions.schema.ts";
 
 function schema(value: z.ZodType, io: "input" | "output" = "output") {
@@ -55,6 +56,8 @@ const detail = summary.extend({
           unitPrice: nonnegative,
           amount: nonnegative,
           orderId: id.nullable(),
+          collectedAmount: nonnegative,
+          remainingAmount: nonnegative,
         })
         .nullable(),
     }),
@@ -98,10 +101,11 @@ function writeOperation(
   summary: string,
   description: string,
   body: z.ZodType,
+  pathParameters = parameters,
 ) {
   return {
     ...staff,
-    parameters,
+    parameters: pathParameters,
     operationId,
     summary,
     description: [
@@ -117,14 +121,14 @@ function writeOperation(
       200: ok("Previously recorded check-in. replayed is true.", receipt),
       201: ok("Check-in recorded. replayed is false.", receipt),
       404: failure(
-        "PROGRAM_NOT_FOUND, EVENT_ADMISSION_EVENT_NOT_FOUND, EVENT_BOOKING_NOT_FOUND, AREA_NOT_FOUND or TABLE_NOT_FOUND",
+        "PROGRAM_NOT_FOUND, EVENT_ADMISSION_EVENT_NOT_FOUND, EVENT_BOOKING_NOT_FOUND, EVENT_ATTENDANCE_NOT_FOUND, AREA_NOT_FOUND or TABLE_NOT_FOUND",
       ),
       409: failure(
-        "EVENT_ADMISSION_CLOSED, EVENT_ADMISSION_UPDATING, BOOKING_ALREADY_ARRIVED, BOOKING_HOLD_UNAVAILABLE, BOOKING_ARRIVALS_CHANGED, BOOKING_HOLD_EXCEEDED, EVENT_CAPACITY_EXCEEDED, DIRECT_ADMISSION_ACTIVE_BOOKING, DIRECT_ADMISSION_CONFIRM_NEW_GUESTS, EVENT_SURCHARGE_CHANGED, ADMISSION_OPERATION_CONFLICT or EVENT_ADMISSION_CONFLICT. Capacity errors include error.maxGuestCount.",
+        "EVENT_ADMISSION_CLOSED, EVENT_ADMISSION_UPDATING, BOOKING_ALREADY_ARRIVED, BOOKING_HOLD_UNAVAILABLE, BOOKING_ARRIVALS_CHANGED, BOOKING_HOLD_EXCEEDED, EVENT_ATTENDANCE_BOOKING_LINKED, EVENT_ATTENDANCE_ARRIVALS_CHANGED, EVENT_CAPACITY_EXCEEDED, DIRECT_ADMISSION_ACTIVE_BOOKING, DIRECT_ADMISSION_CONFIRM_NEW_GUESTS, EVENT_SURCHARGE_CHANGED, ADMISSION_OPERATION_CONFLICT or EVENT_ADMISSION_CONFLICT. Capacity errors include error.maxGuestCount.",
       ),
       413: failure("REQUEST_TOO_LARGE"),
       422: failure(
-        "SURCHARGE_NOT_ACCEPTED, EVENT_SURCHARGE_OUT_OF_RANGE, EVENT_ADMISSION_TABLE_OUTSIDE_AREA, TABLE_UNAVAILABLE or AREA_UNAVAILABLE",
+        "BOOKING_CONTACT_MISMATCH, SURCHARGE_NOT_ACCEPTED, EVENT_SURCHARGE_OUT_OF_RANGE, EVENT_ADMISSION_TABLE_OUTSIDE_AREA, TABLE_UNAVAILABLE or AREA_UNAVAILABLE",
       ),
       429: failure("RATE_LIMITED"),
     },
@@ -154,7 +158,7 @@ export const eventAdmissionPaths = {
     post: writeOperation(
       "admitEventBooking",
       "Check in a reservation batch",
-      "Find the group with POST /bookings/lookup. Confirm the number of new arrivals and send the last observed arrivedGuestCount as expectedArrivedGuestCount. The batch must fit the active hold. Additional guests use direct admission.",
+      "Find the group with POST /bookings/lookup. Verify the booking code and the registered phone or email in bookingContact. Supply representativeName when someone claims the booking on behalf of its contact. Send the last observed arrivedGuestCount as expectedArrivedGuestCount. The batch must fit the active hold. Additional guests use direct admission.",
       bookedAdmission,
     ),
   },
@@ -164,6 +168,15 @@ export const eventAdmissionPaths = {
       "Admit direct or already seated guests",
       "Admission uses general capacity. A matching phone with an active hold blocks the request. For other matches, set newGuestsConfirmed after verifying these are new arrivals.",
       directAdmission,
+    ),
+  },
+  [path + "/{attendanceId}/batches"]: {
+    post: writeOperation(
+      "appendDirectEventAdmissionBatch",
+      "Add a batch to an existing direct attendance",
+      "Select an existing walk-in or already-seated attendance in the event. Send the last observed arrivedGuestCount as expectedArrivedGuestCount. Submit only additional arrivals within the event's general capacity.",
+      directAdmissionBatch,
+      [...parameters, parameter("attendanceId", "path", id)],
     ),
   },
   [path]: {
@@ -191,7 +204,7 @@ export const eventAdmissionPaths = {
       operationId: "getEventAttendance",
       summary: "Get attendance with check-in batches and surcharge sources",
       description:
-        "Requires events.manage. Batches are ordered oldest first. Historical records can have missing audit metadata or surcharge.",
+        "Requires events.manage. Batches are ordered oldest first. Historical records can have missing audit metadata or surcharge. Collected amounts include successful collection allocations for the surcharge. Refunds do not reopen the amount due.",
       parameters: [...parameters, parameter("attendanceId", "path", id)],
       responses: {
         ...errors,

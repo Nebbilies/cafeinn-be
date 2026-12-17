@@ -1,6 +1,21 @@
 import { createHash } from "node:crypto";
-import { normalizePhone } from "../../event-reservations/utils/booking-identity.ts";
+import { normalizePhone } from "../../../common/utils/phone.ts";
+import { normalizeBookingContact } from "../../event-reservations/event-reservations.public.ts";
 import type { Admission } from "../event-admissions.schema.ts";
+
+function target(input: Admission) {
+  if (input.source === "BOOKING") {
+    return [
+      input.bookingCode,
+      input.expectedArrivedGuestCount,
+      input.bookingContact.type,
+      normalizeBookingContact(input.bookingContact),
+      input.representativeName ?? null,
+    ];
+  }
+  if ("attendanceId" in input) return [input.attendanceId, input.expectedArrivedGuestCount];
+  return [input.contactName, normalizePhone(input.phone), input.newGuestsConfirmed];
+}
 
 export function operationFingerprint(input: Admission) {
   return createHash("sha256")
@@ -11,13 +26,7 @@ export function operationFingerprint(input: Admission) {
         input.guestConfirmed,
         input.expectedSurchargePerPerson,
         input.diningTableId ?? null,
-        ...(input.source === "BOOKING"
-          ? [input.bookingCode, input.expectedArrivedGuestCount]
-          : [
-              input.contactName,
-              normalizePhone(input.phone),
-              input.newGuestsConfirmed,
-            ]),
+        ...target(input),
       ]),
     )
     .digest("hex");

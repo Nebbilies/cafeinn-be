@@ -21,7 +21,7 @@ process.env.DATABASE_URL = target;
 process.env.EVENT_BOOKING_SECRET = "booking-integration-test-only-key";
 
 type HttpResult = { status: number; body: {
-  error: { code: string };
+  error: { code: string; maxGuestCount?: number };
   challenge: string;
   accessToken: string;
   expiresAt: string;
@@ -218,10 +218,113 @@ test("BL-052 reservations use the published program and enforce the shared capac
     } });
   }
 
+  await context.test("BL-053 append a new direct batch to the existing attendance", async () => {
+    const event = await liveEvent("A direct group arrives in stages", 4);
+    const first = await post(admissionPath(event.id, "walk-ins"), {
+      ...admissionInput, guestCount: 2, source: "ALREADY_SEATED", contactName: "Direct group",
+      phone: "0981000000", operationId: randomUUID(),
+    }, staff);
+    assert.equal(first.status, 201, JSON.stringify(first.body));
+    const path = admissionPath(event.id, first.body.attendanceId + "/batches");
+    const input = { ...admissionInput, source: "ALREADY_SEATED", expectedArrivedGuestCount: 2, operationId: randomUUID() };
+    const otherEvent = await liveEvent("Separate direct group", 4);
+    error(await post(admissionPath(otherEvent.id, first.body.attendanceId + "/batches"), input, staff), 404, "EVENT_ATTENDANCE_NOT_FOUND");
+    error(await post(path, input, sales), 403, "FORBIDDEN");
+    const operations = [input, { ...input, operationId: randomUUID() }];
+    const results = await raceAtAreaLock(area.id, [
+      () => post(path, operations[0], staff),
+      () => post(path, operations[1], secondStaff),
+    ]);
+    const [appended, stale] = results;
+    error(stale, 409, "EVENT_ATTENDANCE_ARRIVALS_CHANGED");
+    assert.equal(appended.status, 201, JSON.stringify(appended.body));
+    assert.equal(appended.body.attendanceId, first.body.attendanceId);
+    assert.deepEqual([appended.body.arrived, appended.body.held, appended.body.remaining], [3, 0, 1]);
+    assert.deepEqual(await post(path, input, staff), { status: 200, body: { ...appended.body, replayed: true } });
+    const tooMany = await post(path, { ...input, expectedArrivedGuestCount: 3, guestCount: 2, operationId: randomUUID() }, staff);
+    error(tooMany, 409, "EVENT_CAPACITY_EXCEEDED");
+    assert.equal(tooMany.body.error.maxGuestCount, 1);
+    error(await post(path, { ...input, guestCount: 2 }, staff), 409, "ADMISSION_OPERATION_CONFLICT");
+    assert.equal(await db.eventAttendance.count({ where: { specialEventId: event.id } }), 1);
+    const charges = await db.eventSurcharge.findMany({ where: { checkIn: { attendanceId: first.body.attendanceId } }, orderBy: { id: "asc" } });
+    assert.deepEqual(charges.map(({ amount }) => amount), [80_000, 40_000]);
+
+    await db.eventAttendance.update({ where: { id: first.body.attendanceId }, data: { phone: "+84 981 000 000" } });
+    const matches = await fetch(base + admissionPath(event.id, "?search=0981000000&pageSize=1"), { headers: staff });
+    const { items, pagination } = await matches.json();
+    assert.deepEqual(items.map(({ attendanceId }: { attendanceId: number }) => attendanceId), [first.body.attendanceId]);
+    assert.deepEqual(pagination, { page: 1, pageSize: 1, totalItems: 1, totalPages: 1 });
+    const outOfRange = await fetch(base + admissionPath(event.id, "?search=0981000000&pageSize=1&page=2"), { headers: staff });
+    assert.deepEqual(await outOfRange.json(), { items: [], pagination: { ...pagination, page: 2 } });
+
+    const shift = await db.cashierShift.create({ data: { employeeId: operators[0].id, openedAt: new Date() } });
+    const [firstCharge, secondCharge] = charges;
+    async function collection(eventSurchargeId: number, amount: number, status: "SUCCEEDED" | "PENDING") {
+      return db.paymentTransaction.create({ data: {
+        receivedInShiftId: shift.id, kind: "COLLECTION", method: "BANK_TRANSFER", status, amount,
+        paymentAllocations: { create: { eventSurchargeId, amount } },
+      }, include: { paymentAllocations: true } });
+    }
+    const collected = await collection(firstCharge.id, 30_000, "SUCCEEDED");
+    await collection(firstCharge.id, 50_000, "PENDING");
+    await collection(secondCharge.id, 40_000, "SUCCEEDED");
+    const refund = await db.paymentTransaction.create({ data: {
+      receivedInShiftId: shift.id, kind: "REFUND", method: "BANK_TRANSFER", status: "SUCCEEDED", amount: 5_000,
+      paymentAllocations: { create: { eventSurchargeId: firstCharge.id, amount: 5_000 } },
+    } });
+    await db.refundRequest.create({ data: {
+      allocationId: collected.paymentAllocations[0].id, status: "COMPLETED", amount: 5_000,
+      reason: "Partial refund", refundTransactionId: refund.id,
+    } });
+    const detail = await fetch(base + admissionPath(event.id, String(first.body.attendanceId)), { headers: staff });
+    assert.equal(detail.status, 200);
+    const { checkIns } = await detail.json();
+    assert.deepEqual(checkIns.map(({ surcharge }: { surcharge: { collectedAmount: number; remainingAmount: number } }) =>
+      [surcharge.collectedAmount, surcharge.remainingAmount]), [[30_000, 50_000], [40_000, 0]]);
+  });
+
+  await context.test("BL-053 verifies booking contact and records the actual representative", async () => {
+    const event = await liveEvent("Check-in by proxy", 4);
+    const booking = await addBooking(event.id, { guests: 2, phone: "+84 901 234 567", email: "booker@example.test" });
+    const path = admissionPath(event.id, "bookings");
+    const input = { ...admissionInput, bookingCode: bookingCode(booking.id), expectedArrivedGuestCount: 0, operationId: randomUUID() };
+    error(await post(path, input, staff), 400, "INVALID_INPUT");
+    error(await post(path, { ...input, bookingContact: { type: "PHONE", value: "0912345678" } }, staff), 422, "BOOKING_CONTACT_MISMATCH");
+    assert.equal(await db.eventAttendance.count({ where: { specialEventId: event.id } }), 0);
+    const verified = { ...input, bookingContact: { type: "PHONE", value: "0901234567" }, representativeName: "Actual representative" };
+    const first = await post(path, verified, staff);
+    assert.equal(first.status, 201, JSON.stringify(first.body));
+    const same = { ...verified, bookingContact: { type: "PHONE", value: "+84901234567" } };
+    assert.deepEqual(await post(path, same, staff), { status: 200, body: { ...first.body, replayed: true } });
+    error(await post(path, { ...verified, representativeName: "Another representative" }, staff), 409, "ADMISSION_OPERATION_CONFLICT");
+    const second = await post(path, {
+      ...input, operationId: randomUUID(), expectedArrivedGuestCount: 1,
+      bookingContact: { type: "EMAIL", value: " BOOKER@example.test " },
+    }, staff);
+    assert.equal(second.status, 201, JSON.stringify(second.body));
+    const detail = await fetch(base + admissionPath(event.id, String(first.body.attendanceId)), { headers: staff });
+    assert.equal(detail.status, 200);
+    const record = await detail.json();
+    assert.equal(record.contactName, booking.contactName);
+    const lookup = await fetch(base + admissionPath(event.id, "?search=0901234567"), { headers: staff });
+    const page = await lookup.json();
+    assert.equal(page.pagination.totalItems, 1);
+    assert.equal(page.items[0].attendanceId, first.body.attendanceId);
+    error(await post(admissionPath(event.id, first.body.attendanceId + "/batches"), {
+      ...admissionInput, expectedArrivedGuestCount: 2, operationId: randomUUID(), source: "WALK_IN",
+    }, staff), 409, "EVENT_ATTENDANCE_BOOKING_LINKED");
+    assert.deepEqual(record.checkIns.map(({ metadata }: { metadata: { representativeName: string | null } }) => metadata.representativeName), [
+      "Actual representative", null,
+    ]);
+  });
+
   await context.test("BL-053 reservation batches, replays and direct arrivals share capacity without duplicate charges", async () => {
     const event = await liveEvent("Batch check-in", 4);
     const booking = await addBooking(event.id, { guests: 3, phone: "0901234567" });
-    const first = { ...admissionInput, operationId: randomUUID(), expectedArrivedGuestCount: 0, bookingCode: bookingCode(booking.id) };
+    const first = {
+      ...admissionInput, operationId: randomUUID(), expectedArrivedGuestCount: 0,
+      bookingCode: bookingCode(booking.id), bookingContact: { type: "PHONE", value: "0901234567" },
+    };
     const direct = {
       ...admissionInput, operationId: randomUUID(), source: "ALREADY_SEATED", phone: "+84 901234567", contactName: "Another guest",
     };
@@ -295,7 +398,8 @@ test("BL-052 reservations use the published program and enforce the shared capac
     const bookedPath = admissionPath(event.id, "bookings");
     const directPath = admissionPath(event.id, "walk-ins");
     const batch = {
-      ...admissionInput, operationId: randomUUID(), expectedArrivedGuestCount: 1, bookingCode: bookingCode(booking.id),
+      ...admissionInput, operationId: randomUUID(), expectedArrivedGuestCount: 1,
+      bookingCode: bookingCode(booking.id), bookingContact: { type: "PHONE", value: phone },
     };
     const direct = {
       ...admissionInput, operationId: randomUUID(), source: "WALK_IN", phone, contactName: "Late guest", newGuestsConfirmed: true,

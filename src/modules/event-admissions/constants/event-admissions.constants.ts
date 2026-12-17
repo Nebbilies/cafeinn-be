@@ -14,6 +14,9 @@ export const ADMISSION_ERROR_MESSAGES = {
   EVENT_ATTENDANCE_NOT_FOUND: "This attendance was not found in the event.",
   EVENT_BOOKING_NOT_FOUND:
     "This booking was not found in the event. Try its contact details.",
+  EVENT_ATTENDANCE_BOOKING_LINKED: "Use booking check-in or direct admission for additional guests.",
+  EVENT_ATTENDANCE_ARRIVALS_CHANGED: "The number already admitted changed. Review the attendance and count the new arrivals.",
+  BOOKING_CONTACT_MISMATCH: "The contact does not match the booking.",
   EVENT_ADMISSION_CLOSED: "This event is closed for admission.",
   EVENT_ADMISSION_UPDATING:
     "Admission is paused while the event schedule is being updated.",

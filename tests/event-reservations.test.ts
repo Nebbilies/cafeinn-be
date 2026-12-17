@@ -3,10 +3,10 @@ import test from "node:test";
 import { createApp } from "../src/app.ts";
 import { Prisma } from "../src/generated/prisma/client.ts";
 import { isMysqlLockConflict } from "../src/database/mysql-lock-conflict.ts";
-import { bookingCode, normalizePhone } from "../src/modules/event-reservations/utils/booking-identity.ts";
+import { normalizePhone } from "../src/common/utils/phone.ts";
+import { bookingCode, bookingCodeInput } from "../src/modules/event-reservations/event-reservations.public.ts";
 import { cancellationBlock } from "../src/modules/event-reservations/event-reservations.policy.ts";
 import { guestLookup } from "../src/modules/event-reservations/event-reservations.schema.ts";
-import { bookingCodeInput } from "../src/modules/event-reservations/utils/booking-validation.ts";
 import { expectForeignOriginRejected, expectInvalidBodies, expectStaffSessionRequired, openApiStaffOnlyOperations } from "./support/http-contract.ts";
 import { serve } from "./support/http-fixture.ts";
 
