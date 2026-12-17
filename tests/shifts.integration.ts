@@ -4,6 +4,7 @@ import mariadb from "mariadb";
 import { createApp } from "../src/app.ts";
 import { ApiError } from "../src/common/api-error.ts";
 import { createDatabaseOptions } from "../src/database/connection-options.ts";
+import { isMysqlLockConflict } from "../src/database/mysql-lock-conflict.ts";
 import { disconnectDatabase, getPrisma } from "../src/database/prisma.ts";
 import { transaction, type Transaction } from "../src/database/transaction.ts";
 import { hashPassword } from "../src/modules/auth/auth-password.ts";
@@ -1402,6 +1403,7 @@ test("cashier shift open chains the drawer handover without moving prior money",
               SELECT id FROM cashier_shifts WHERE id = ${seamShift.id} FOR UPDATE NOWAIT
             `;
           }),
+          isMysqlLockConflict,
           "FOR UPDATE NOWAIT must conflict while requireOpenShift holds its shared lock",
         );
 
