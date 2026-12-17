@@ -1,6 +1,15 @@
+import { ApiError } from "../../common/api-error.ts";
 import { audit } from "../../common/audit/audit.ts";
 import type { Transaction } from "../../database/transaction.ts";
 import type { Prisma } from "../../generated/prisma/client.ts";
+import { findEventSeatUsage } from "../programs/programs.public.ts";
+
+/** Publication callers hold the program lock shared with admission. */
+export async function assertPublicationCapacity(tx: Transaction, programId: number, capacity: number, now: Date) {
+  const arrived = (await findEventSeatUsage(tx, [programId], now)).get(programId)?.arrived ?? 0;
+  if (capacity < arrived)
+    throw new ApiError(409, "EVENT_CAPACITY_BELOW_ARRIVALS", `Capacity must accommodate the ${arrived} guests already admitted.`);
+}
 
 function activeBookingHolds(now: Date): Prisma.EventBookingWhereInput {
   return { status: { in: ["HELD", "PARTIALLY_ARRIVED"] }, holdUntil: { gt: now } };

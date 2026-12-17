@@ -32,7 +32,7 @@ import { publicationStateFor, publishedProgramContent, publicScheduleSlots } fro
 import { confirmation } from "./utils/assignment-confirmation.ts";
 import { scheduleEmail } from "./utils/schedule-email.ts";
 import { queueNotices } from "./schedule-notifications.ts";
-import { cancelUnadmitted, affectedGuestEmails } from "./schedule-booking-impact.ts";
+import { cancelUnadmitted, affectedGuestEmails, assertPublicationCapacity } from "./schedule-booking-impact.ts";
 
 type Program = Awaited<ReturnType<typeof lockProgramContext>>;
 
@@ -437,6 +437,8 @@ async function applyPublication(tx: Transaction, program: Program, versionId: nu
     Date.parse(candidate.specialEvent?.cancellationDeadline ?? "") !== Date.parse(previous.specialEvent?.cancellationDeadline ?? "")
   );
   const now = new Date();
+  if (replacing && candidate.specialEvent)
+    await assertPublicationCapacity(tx, program.id, candidate.specialEvent.capacityLimit, now);
   const affected = program.kind === "SPECIAL" && replacing
     ? await affectedGuestEmails(tx, program.id, now) : [];
   const cancelled = bookingTermsChanged

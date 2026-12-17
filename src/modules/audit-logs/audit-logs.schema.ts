@@ -127,7 +127,11 @@ const cashierFields = {
   countedCash: z.int().nonnegative().optional(),
 };
 const failureFields = { reasonCode: z.string().regex(/^[A-Z][A-Z0-9_]{0,49}$/).optional() };
-const checkInFields = { guestCount: z.int().nonnegative().optional() };
+const checkInFields = {
+  guestCount: z.int().nonnegative().optional(),
+  diningTableId: relatedId.nullable().optional(),
+  source: z.enum(["BOOKING", "WALK_IN", "ALREADY_SEATED"]).optional(),
+};
 export const auditCashierDetails = auditSafeDetails.extend(cashierFields);
 export const auditFailureDetails = auditSafeDetails.extend(failureFields);
 export const auditCheckInDetails = auditSafeDetails.extend(checkInFields);

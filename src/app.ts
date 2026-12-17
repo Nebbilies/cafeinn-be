@@ -47,7 +47,14 @@ import {
 } from "./modules/rooms/rooms.routes.ts";
 import { preparationRoutes } from "./modules/preparation-queue/preparation-queue.routes.ts";
 import {
-  eventBookingErrorHandler, publicEventBookingRoutes, staffEventBookingRoutes,
+  admissionErrorHandler,
+  eventAdmissionRoutes,
+} from "./modules/event-admissions/event-admissions.routes.ts";
+import { ADMISSION_BODY_LIMIT_BYTES } from "./modules/event-admissions/constants/event-admissions.constants.ts";
+import {
+  eventBookingErrorHandler,
+  publicEventBookingRoutes,
+  staffEventBookingRoutes,
 } from "./modules/event-reservations/event-reservations.routes.ts";
 import type { BookingMailer } from "./modules/event-reservations/event-booking-verification.service.ts";
 import { BOOKING_BODY_LIMIT_BYTES } from "./modules/event-reservations/constants/event-reservations.constants.ts";
@@ -75,9 +82,17 @@ function trustedWrites(origins: ReadonlySet<string>): RequestHandler {
     const origin = req.headers.origin;
     if (
       !["GET", "HEAD", "OPTIONS"].includes(req.method) &&
-      (origin ? !origins.has(origin) : req.headers["sec-fetch-site"] === "cross-site")
+      (origin
+        ? !origins.has(origin)
+        : req.headers["sec-fetch-site"] === "cross-site")
     ) {
-      return next(new ApiError(403, "ORIGIN_REJECTED", "This request came from an untrusted website."));
+      return next(
+        new ApiError(
+          403,
+          "ORIGIN_REJECTED",
+          "This request came from an untrusted website.",
+        ),
+      );
     }
     next();
   };
@@ -104,13 +119,19 @@ export function createApp({
   });
   const app = express();
   const staffOrigin = corsOrigin === "*" ? localPortalOrigin : corsOrigin;
-  const bookingOrigins = new Set([staffOrigin, eventBookingOrigin ?? staffOrigin]);
+  const bookingOrigins = new Set([
+    staffOrigin,
+    eventBookingOrigin ?? staffOrigin,
+  ]);
   app.disable("x-powered-by");
   if (trustedProxyIp) app.set("trust proxy", trustedProxyIp);
   app.use(helmet());
   app.use(
     publicBookingPaths,
-    cors({ origin: (origin, callback) => callback(null, origin && bookingOrigins.has(origin) ? origin : false) }),
+    cors({
+      origin: (origin, callback) =>
+        callback(null, origin && bookingOrigins.has(origin) ? origin : false),
+    }),
     trustedWrites(bookingOrigins),
     express.json({ limit: BOOKING_BODY_LIMIT_BYTES }),
     eventBookingErrorHandler,
@@ -118,12 +139,19 @@ export function createApp({
   app.use("/api/v1/public", publicEventBookingRoutes(bookingMailer));
   const customerReadCors = cors((request, callback) => {
     const origin = request.headers.origin;
-    const method = request.method === "OPTIONS"
-      ? request.headers["access-control-request-method"]
-      : request.method;
-    const allowed = origin && origin !== staffOrigin && origin === eventBookingOrigin &&
+    const method =
+      request.method === "OPTIONS"
+        ? request.headers["access-control-request-method"]
+        : request.method;
+    const allowed =
+      origin &&
+      origin !== staffOrigin &&
+      origin === eventBookingOrigin &&
       (method === "GET" || method === "HEAD");
-    callback(null, { origin: allowed ? origin : false, methods: ["GET", "HEAD"] });
+    callback(null, {
+      origin: allowed ? origin : false,
+      methods: ["GET", "HEAD"],
+    });
   });
   app.get(publicProgramReadPaths, customerReadCors);
   app.options(publicProgramReadPaths, customerReadCors);
@@ -175,8 +203,21 @@ export function createApp({
     ],
     trustedWrites(new Set([staffOrigin])),
   );
-  app.put(programSchedulePath + saveScheduleDraftPath, express.json({ limit: MAX_SCHEDULE_DRAFT_BODY_BYTES }));
-  app.use(programSchedulePath + "/bookings", express.json({ limit: BOOKING_BODY_LIMIT_BYTES }), eventBookingErrorHandler);
+  app.put(
+    programSchedulePath + saveScheduleDraftPath,
+    express.json({ limit: MAX_SCHEDULE_DRAFT_BODY_BYTES }),
+  );
+  app.use(
+    programSchedulePath + "/bookings",
+    express.json({ limit: BOOKING_BODY_LIMIT_BYTES }),
+    eventBookingErrorHandler,
+  );
+  app.use(
+    programSchedulePath + "/admissions",
+    express.json({ limit: ADMISSION_BODY_LIMIT_BYTES }),
+    eventAdmissionRoutes(),
+    admissionErrorHandler,
+  );
   app.use(express.json({ limit: "1mb" }));
   app.use("/api/v1/auth", authRoutes(staffOrigin.startsWith("https://")));
   app.use("/api/v1/employees", employees);
@@ -190,12 +231,11 @@ export function createApp({
     invitationStaffErrorHandler,
   );
   app.use(programSchedulePath, scheduleRoutes, scheduleErrorHandler);
-  app.use(programSchedulePath + "/bookings", staffEventBookingRoutes(bookingMailer));
   app.use(
-    publicProgramsPath,
-    publicScheduleRoutes,
-    scheduleErrorHandler,
+    programSchedulePath + "/bookings",
+    staffEventBookingRoutes(bookingMailer),
   );
+  app.use(publicProgramsPath, publicScheduleRoutes, scheduleErrorHandler);
   app.use("/api/v1/programs", programsRoutes);
   app.use(publicProgramsPath, publicProgramRoutes);
   app.use("/api/v1/recurring-batches", recurringBatchRoutes);

@@ -33,6 +33,13 @@ Hold expiry releases every unadmitted place, including the remainder of a partia
 - The admission workflow opens 15 minutes early by default via a code constant. Guests joining after the original booking reached `ARRIVED` use separate direct admission and general capacity.
 - BL-052 reuses existing storage. Review any proposed DB changes with the owner before editing schema or migration files. See the [OpenAPI contract](../src/config/event-reservations-openapi.ts) and [environment configuration](../.env.example) for the reservation API and email verification settings.
 
+## BL-053 Special-event check-in and surcharges
+
+- Staff with `events.manage` can check guests into a published special event from 15 minutes before its start until its end. Pause booking and direct check-in during schedule disruption. Cancelled programs cannot accept new arrivals.
+- Each reserved group reuses its attendance across batches. A booked check-in requires the booking code and a matching registered phone or email. Record the actual representative in the batch audit when someone claims a booking for its contact. A batch consumes only unexpired places held by that booking. Enter additional guests through direct admission after processing the held places. Direct admission uses general capacity. Append later arrivals to an existing walk-in or already-seated attendance using its ID and last observed arrived count. A phone matching an active hold blocks direct admission. Other matching bookings or direct attendances require staff to confirm the guests are new.
+- Record one surcharge per check-in, including free admissions. Store the unit price and amount for that batch. Staff verify actual arrivals and consent. The check-in transaction leaves the order reference empty for POS. Attendance detail reports successful collections allocated to each surcharge and the amount still due. Refunds do not reopen the amount due. Record any table assignment in the check-in audit without changing occupancy.
+- Share the program lock with reservations, expiry, and schedule changes. Use the current arrived count to reject stale booking submissions. Record the operation ID, request fingerprint, and original receipt in the check-in audit. A matching retry from the same employee returns that receipt. Group contact details do not identify individual guests.
+
 ## BL-064 Collection and Refund Reporting and Operational Audit History
 
 Accepted on 2026-12-06. BL-064 reads collection, refund and item-adjustment facts from their source workflows. Those workflows own cancellation, approval, refund execution and reconciliation. BL-065 remains responsible for BM28 profit reporting.
