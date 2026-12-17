@@ -6,6 +6,8 @@ import {
   admissionBlock, applyArrival, seatAvailability,
 } from "../src/modules/event-admissions/event-admissions.policy.ts";
 import { surchargeAmount } from "../src/modules/event-admissions/utils/surcharge-amount.ts";
+import { attendancePage } from "../src/modules/event-admissions/event-admissions.repository.ts";
+import type { Transaction } from "../src/database/transaction.ts";
 import {
   expectForeignOriginRejected, expectInvalidBodies, expectInvalidQueries, expectStaffSessionRequired,
   openApiStaffOnlyOperations,
@@ -36,6 +38,27 @@ test("surcharge calculation accepts free admission and rejects amounts beyond th
   assert.equal(surchargeAmount(0, 2), 0);
   assert.equal(surchargeAmount(MAX_UNSIGNED_INT, 1), MAX_UNSIGNED_INT);
   assert.throws(() => surchargeAmount(MAX_UNSIGNED_INT, 2), { code: "EVENT_SURCHARGE_OUT_OF_RANGE" });
+});
+
+test("attendance search matches stored phone formats for both direct and booked guests", async () => {
+  const search = "090 123 4567";
+  const phone = { in: [search, "84901234567", "+84901234567", "0084901234567", "0901234567"] };
+  const contactName = { contains: search };
+  const expected = {
+    specialEventId: 7,
+    OR: [{ contactName }, { phone }, { eventBooking: { OR: [{ contactName }, { phone }] } }],
+  };
+  const tx = { eventAttendance: {
+    count: async ({ where }: { where: unknown }) => {
+      assert.deepEqual(where, expected);
+      return 0;
+    },
+    findMany: async ({ where }: { where: unknown }) => {
+      assert.deepEqual(where, expected);
+      return [];
+    },
+  } } as unknown as Transaction;
+  await attendancePage(tx, 7, { search, page: 1, pageSize: 10 });
 });
 
 test("admission routes validate authenticated inputs and describe replay and capacity errors in Swagger", async (context) => {

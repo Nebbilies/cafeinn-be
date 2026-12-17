@@ -327,13 +327,13 @@ test('BL-064 reporting and audit contracts on isolated MySQL', async (context) =
       } });
     }
     await db.eventCheckIn.updateMany({ where: { attendance: { specialEventId: data.program.id } }, data: { createdAt: first } });
-    for (const status of ['ARRIVED', 'NO_SHOW', 'HELD', 'CANCELLED'] as const) {
+    for (const status of ['ARRIVED', 'NO_SHOW', 'HELD', 'HOLD_EXPIRED', 'CANCELLED'] as const) {
       const booking: Prisma.EventBookingUncheckedCreateInput = {
         specialEventId: data.program.id, status, contactName: `Test ${status}`, phone: '00000',
         channel: 'STAFF_ASSISTED', guestCount: 2, holdUntil: first, createdAt: prior,
       };
-      if (status === 'ARRIVED') booking.eventAttendance = { create: {
-        specialEventId: data.program.id, eventCheckIns: { create: { guestCount: 2, createdAt: second } },
+      if (status === 'ARRIVED' || status === 'HOLD_EXPIRED') booking.eventAttendance = { create: {
+        specialEventId: data.program.id, eventCheckIns: { create: { guestCount: status === 'ARRIVED' ? 2 : 1, createdAt: second } },
       } };
       await db.eventBooking.create({ data: booking });
     }
@@ -371,8 +371,8 @@ test('BL-064 reporting and audit contracts on isolated MySQL', async (context) =
     assert.equal(response.status, 200);
     const metrics = await response.json();
     assert.equal(metrics.averagePreparationMinutes, 20);
-    assert.deepEqual(metrics.events, [{ name: 'Reporting test event', bookings: 3, arrivals: 3, noShowRate: 0.5, revenue: 80_000 }]);
-    assert.deepEqual(metrics.artists, [{ name: 'Test artist', events: 1, attendance: 3, revenue: 80_000 }]);
+    assert.deepEqual(metrics.events, [{ name: 'Reporting test event', bookings: 4, arrivals: 4, noShowRate: 1 / 3, revenue: 80_000 }]);
+    assert.deepEqual(metrics.artists, [{ name: 'Test artist', events: 1, attendance: 4, revenue: 80_000 }]);
     assert.deepEqual(metrics.roomUtilization.filter(({ room }: { room: string }) => room === 'Utilization room').slice(0, 2), [
       { room: 'Utilization room', slot: '07:00-07:30', utilizationRate: 0.5 },
       { room: 'Utilization room', slot: '07:30-08:00', utilizationRate: 0.5 },

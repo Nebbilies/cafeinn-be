@@ -1,6 +1,6 @@
 import type { Transaction } from '../../database/transaction.ts';
 import { readRecordedMoney } from '../collection-refunds/collection-refunds.public.ts';
-import { findBookingOutcomes, findEventArrivals, findEventArtists, findEventOrderLinks, findMetricPrograms } from './operational-metrics.repository.ts';
+import { findBookingOutcomes, findEventArrivals, findEventArtists, findEventOrderLinks, findExpiredBookingsWithArrivals, findMetricPrograms } from './operational-metrics.repository.ts';
 import type { MetricIssue, MetricOutput, MetricPeriod } from './operational-metrics.schema.ts';
 import { boundedMetricRows } from './utils/metric-limits.ts';
 
@@ -49,11 +49,18 @@ export async function eventMetrics(tx: Transaction, period: MetricPeriod, issues
     name, bookings: 0, resolved: 0, noShows: 0, arrivals: 0, revenue: revenueByEvent.get(id) ?? 0n,
   }]));
 
-  for (const { specialEventId, status, _count } of await findBookingOutcomes(tx, countedEventIds, period.end)) {
+  const [outcomes, expiredWithArrivals] = await Promise.all([
+    findBookingOutcomes(tx, countedEventIds, period.end),
+    findExpiredBookingsWithArrivals(tx, countedEventIds, period.end),
+  ]);
+  for (const { specialEventId, status, _count } of outcomes) {
     const event = stats.get(specialEventId)!;
     event.bookings += _count._all;
     if (status === 'NO_SHOW') event.noShows += _count._all;
     if (status === 'NO_SHOW' || status === 'ARRIVED' || status === 'PARTIALLY_ARRIVED') event.resolved += _count._all;
+  }
+  for (const { specialEventId, _count } of expiredWithArrivals) {
+    stats.get(specialEventId)!.resolved += _count._all;
   }
   if (countedPrograms.some(({ id, endsAt }) => {
     const { bookings, resolved } = stats.get(id)!;

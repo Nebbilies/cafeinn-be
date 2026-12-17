@@ -4,6 +4,7 @@ import type { Prisma } from "../../generated/prisma/client.ts";
 import {
   bookingId,
   normalizePhone,
+  storedPhoneFormats,
 } from "../event-reservations/utils/booking-identity.ts";
 import { bookingCodeInput } from "../event-reservations/utils/booking-validation.ts";
 import type { AdmissionQuery } from "./event-admissions.schema.ts";
@@ -106,7 +107,7 @@ function searchFilter(search: string): Prisma.EventAttendanceWhereInput {
     return { eventBookingId: bookingId(search) };
   const match = { contains: search.replace(/[\\%_]/g, "\\$&") };
   const normalized = normalizePhone(search);
-  const phoneMatch = normalized ? { in: [search, normalized] } : match;
+  const phoneMatch = normalized ? { in: [...new Set([search, ...storedPhoneFormats(normalized)])] } : match;
   return {
     OR: [
       { contactName: match },

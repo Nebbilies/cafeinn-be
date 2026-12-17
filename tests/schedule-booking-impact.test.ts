@@ -1,8 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Transaction } from "../src/database/transaction.ts";
-import { affectedGuestEmails, cancelUnadmitted } from "../src/modules/event-schedules/schedule-booking-impact.ts";
+import { affectedGuestEmails, assertPublicationCapacity, cancelUnadmitted } from "../src/modules/event-schedules/schedule-booking-impact.ts";
 import { findMetricPrograms } from "../src/modules/operational-metrics/operational-metrics.repository.ts";
+
+test("replacement capacity must cover arrivals and can release unadmitted holds", async () => {
+  const now = new Date("2027-12-20T19:00:00Z");
+  const tx = {
+    $queryRaw: async () => [{ eventId: 7, arrived: "3", held: "4" }],
+  } as unknown as Transaction;
+  await assert.rejects(assertPublicationCapacity(tx, 7, 2, now), { code: "EVENT_CAPACITY_BELOW_ARRIVALS", status: 409 });
+  await assertPublicationCapacity(tx, 7, 3, now);
+});
 
 test("expired holds are excluded, and cancellation preserves check-in history", async () => {
   const now = new Date("2027-12-20T19:00:00Z");
