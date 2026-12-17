@@ -23,6 +23,7 @@
     "test:event-bookings:db": "node --test tests/event-reservations.integration.ts",
     "test:rooms:db": "node --test tests/rooms.integration.ts",
     "test:tables:db": "node --test tests/tables.integration.ts",
+    "test:shifts:db": "node --test tests/shifts.integration.ts",
     "db:validate": "prisma validate",
     "db:generate": "prisma generate"
   },

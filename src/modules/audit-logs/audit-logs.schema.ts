@@ -123,8 +123,13 @@ export const auditTableReleasedDetails = auditDiningTableDetails.extend(tableRel
 
 const cashierFields = {
   openingCashAdjustment: z.int().optional(),
+  openingBalance: z.int().nonnegative().optional(),
   expectedCash: z.int().optional(),
   countedCash: z.int().nonnegative().optional(),
+};
+const shiftCashMovementFields = {
+  kind: z.enum(['CASH_IN', 'CASH_OUT']).optional(),
+  reason: z.string().max(255).optional(),
 };
 const failureFields = { reasonCode: z.string().regex(/^[A-Z][A-Z0-9_]{0,49}$/).optional() };
 const checkInFields = {
@@ -133,6 +138,7 @@ const checkInFields = {
   source: z.enum(["BOOKING", "WALK_IN", "ALREADY_SEATED"]).optional(),
 };
 export const auditCashierDetails = auditSafeDetails.extend(cashierFields);
+export const auditShiftCashMovementDetails = auditSafeDetails.extend(shiftCashMovementFields);
 export const auditFailureDetails = auditSafeDetails.extend(failureFields);
 export const auditCheckInDetails = auditSafeDetails.extend(checkInFields);
 
@@ -159,6 +165,7 @@ const detailState = auditState.extend({
 export const auditDetailOutput = auditOutput.extend({
   details: auditSafeDetails.extend({
     ...roomExtensionFields, ...roomMoveFields, ...cashierFields, ...failureFields, ...checkInFields,
+    ...shiftCashMovementFields,
     ...tableReleasedFields,
     before: detailState.optional(), after: detailState.optional(),
   }).nullable(),

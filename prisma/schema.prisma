@@ -264,6 +264,12 @@ enum AuditAction {
   SHIFT_CLOSED
   RECORD_SOFT_DELETED
   RECORD_RESTORED
+  SHIFT_CASH_MOVEMENT_RECORDED
+}
+
+enum ShiftCashMovementKind {
+  CASH_IN
+  CASH_OUT
 }
 
 /// Source ERD: NHAN_VIEN
@@ -283,6 +289,7 @@ model Employee {
 
   profitReports  ProfitReport[]  @relation("ProfitReport_reviewerId")
   cashierShifts  CashierShift[]  @relation("CashierShift_employeeId")
+  shiftCashMovements ShiftCashMovement[] @relation("ShiftCashMovement_employeeId")
   employeeRoles  EmployeeRole[]  @relation("EmployeeRole_employeeId")
   auditLogs      AuditLog[]      @relation("AuditLog_employeeId")
   authSessions   AuthSession[]   @relation("AuthSession_employeeId")
@@ -990,9 +997,36 @@ model CashierShift {
   nextShift           CashierShift?        @relation("CashierShift_previousShiftId")
   orders              Order[]              @relation("Order_createdInShiftId")
   paymentTransactions PaymentTransaction[] @relation("PaymentTransaction_receivedInShiftId")
+  cashMovements       ShiftCashMovement[]  @relation("ShiftCashMovement_shiftId")
 
   @@index([employeeId])
   @@map("cashier_shifts")
+}
+
+/// Serialization sentinel for cashier shift open and close.
+/// Single seeded row; transactions lock it with `FOR UPDATE`-family row locks.
+model CashierShiftWriteLock {
+  id Int @id @db.UnsignedTinyInt
+
+  @@map("cashier_shift_write_locks")
+}
+
+/// Non-sales drawer cash movement recorded while a shift is open.
+model ShiftCashMovement {
+  id         Int                   @id @default(autoincrement()) @db.Int
+  shiftId    Int                   @map("shift_id") @db.Int
+  kind       ShiftCashMovementKind
+  amount     Int                   @db.UnsignedInt
+  reason     String                @db.VarChar(255)
+  employeeId Int                   @map("employee_id") @db.Int
+  createdAt  DateTime              @default(now()) @map("created_at") @db.Timestamp(3)
+
+  shift    CashierShift @relation("ShiftCashMovement_shiftId", fields: [shiftId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  employee Employee     @relation("ShiftCashMovement_employeeId", fields: [employeeId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([shiftId])
+  @@index([employeeId])
+  @@map("shift_cash_movements")
 }
 
 /// Source ERD: KHOAN_CHI_PHI

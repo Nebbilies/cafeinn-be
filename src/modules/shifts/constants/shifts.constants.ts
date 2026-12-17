@@ -1,0 +1,18 @@
+/** Cash-drawer custody actions require the sales-staff till permission. */
+export const SHIFTS_MANAGE_PERMISSION = "sales.manage" as const;
+
+export const CASHIER_SHIFT_ENTITY_TYPE = "CashierShift" as const;
+
+export const SHIFT_CASH_MOVEMENT_KINDS = ["CASH_IN", "CASH_OUT"] as const;
+
+export const MAX_SHIFT_REASON_LENGTH = 255;
+
+/**
+ * One immediate `FOR UPDATE NOWAIT` attempt plus a final blocking `FOR UPDATE`
+ * attempt. The immediate attempts fail fast so concurrent opens can be observed
+ * without sleeps; the blocking attempt converts a real race into the ordinary
+ * `SHIFT_ALREADY_OPEN` state check after the winner commits.
+ */
+export const SHIFT_LOCK_ATTEMPTS = 2;
+
+export const SHIFT_WRITE_LOCK_ID = 1;

@@ -46,6 +46,7 @@ import {
   type RoomAvailabilityRateLimits,
 } from "./modules/rooms/rooms.routes.ts";
 import { preparationRoutes } from "./modules/preparation-queue/preparation-queue.routes.ts";
+import { shiftRoutes } from "./modules/shifts/shifts.routes.ts";
 import {
   admissionErrorHandler,
   eventAdmissionRoutes,
@@ -200,6 +201,7 @@ export function createApp({
       "/api/v1/rooms",
       "/api/v1/public/rooms",
       "/api/v1/preparation-queue",
+      "/api/v1/shifts",
     ],
     trustedWrites(new Set([staffOrigin])),
   );
@@ -248,6 +250,7 @@ export function createApp({
   app.use("/api/v1/rooms", roomRoutes);
   app.use("/api/v1/public/rooms", publicRoomRoutes);
   app.use("/api/v1/preparation-queue", preparationRoutes);
+  app.use("/api/v1/shifts", shiftRoutes);
   app.use((_request, response) => {
     response
       .status(404)

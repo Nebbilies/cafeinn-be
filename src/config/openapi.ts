@@ -15,6 +15,7 @@ import { eventAdmissionPaths } from "./event-admissions-openapi.ts";
 import { tablePaths } from "./tables-openapi.ts";
 import { roomPaths } from "./rooms-openapi.ts";
 import { preparationPaths } from "./preparation-queue-openapi.ts";
+import { shiftPaths } from "./shifts-openapi.ts";
 
 export const openApiDocument = {
   openapi: "3.0.3",
@@ -47,6 +48,7 @@ export const openApiDocument = {
     },
     { name: "Tables", description: "Service areas and dining tables." },
     { name: "Rooms", description: "Study-room directory, pricing policy, and maintenance." },
+    { name: "Shifts", description: "Cashier shift custody, handover, and drawer reconciliation." },
   ],
   components: {
     securitySchemes: {
@@ -72,6 +74,7 @@ export const openApiDocument = {
     ...tablePaths,
     ...roomPaths,
     ...preparationPaths,
+    ...shiftPaths,
     "/api/v1/health": {
       get: {
         tags: ["Health"],

@@ -19,6 +19,7 @@ test("MySQL lock retries recognize the driver adapter error and reject unrelated
 
   assert.equal(isMysqlLockConflict(rawError("1205")), true);
   assert.equal(isMysqlLockConflict(rawError("1213")), true);
+  assert.equal(isMysqlLockConflict(rawError("3572")), true);
   assert.equal(isMysqlLockConflict(prismaError("P2034")), true);
   assert.equal(isMysqlLockConflict(rawError("1064")), false);
   assert.equal(isMysqlLockConflict(prismaError("P2010")), false);

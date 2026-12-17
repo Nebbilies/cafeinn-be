@@ -1,7 +1,8 @@
 import { z } from "zod";
 import { Prisma } from "../generated/prisma/client.ts";
 
-const lockConflictCodes: ReadonlySet<string> = new Set(["1205", "1213"]);
+// 1205 and 1213 are MariaDB/MySQL lock conflicts; 3572 is MySQL `NOWAIT`.
+const lockConflictCodes: ReadonlySet<string> = new Set(["1205", "1213", "3572"]);
 const rawErrorMeta = z.object({
   driverAdapterError: z.object({
     cause: z.object({ originalCode: z.union([z.string(), z.number()]) }),
