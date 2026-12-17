@@ -5,9 +5,9 @@ import type { Transaction } from '../../database/transaction.ts';
 import { ROOM_BOOKING_ENTITY_TYPE } from './bookings.constants.ts';
 import {
   effectiveHoldExpiry,
+  holdCutoff,
   isEffectiveHold,
   readBookingPolicy,
-  type BookingPolicy,
 } from './bookings.policy.ts';
 import {
   cancelRoomBookingRecord,
@@ -82,7 +82,7 @@ export async function cancelHeldBooking(
 async function releaseDueHeldBookingRow(
   tx: Transaction,
   booking: MaintenanceBookingRow,
-  policy: BookingPolicy,
+  holdGraceMinutes: number,
   actorId: number | undefined,
 ): Promise<MaintenanceBookingRow> {
   const updated = await noShowRoomBookingRecord(tx, booking.id);
@@ -95,11 +95,8 @@ async function releaseDueHeldBookingRow(
       before: { status: 'HELD' },
       after: { status: 'NO_SHOW' },
       expectedCheckinAt: booking.expectedCheckinAt.toISOString(),
-      holdGraceMinutes: policy.holdGraceMinutes,
-      holdDeadline: effectiveHoldExpiry(
-        booking.expectedCheckinAt,
-        policy.holdGraceMinutes,
-      ).toISOString(),
+      holdGraceMinutes,
+      holdDeadline: effectiveHoldExpiry(booking.expectedCheckinAt, holdGraceMinutes).toISOString(),
     },
   });
   return updated;
@@ -115,26 +112,26 @@ async function releaseDueHeldBookingRow(
  */
 export async function releaseDueHeldBookings(
   tx: Transaction,
-  input: { bookingIds: readonly number[]; now?: Date; actorId?: number },
+  input: { bookingIds: readonly number[]; now?: Date; holdGraceMinutes?: number; actorId?: number },
 ): Promise<BookingTransition[]> {
   const ids = [...new Set(input.bookingIds)];
   if (ids.length === 0) return [];
 
   await lockRoomBookings(tx, ids);
   const now = input.now ?? new Date();
-  const policy = await readBookingPolicy(tx);
+  const grace = input.holdGraceMinutes ?? (await readBookingPolicy(tx)).holdGraceMinutes;
   const bookings = await findRoomBookingsForMaintenance(tx, ids);
   const transitions: BookingTransition[] = [];
   for (const booking of bookings) {
     // Each mutation and its audit must commit in the locked order, one row at a time.
     if (
       booking.status !== 'HELD' ||
-      isEffectiveHold(booking, now, policy.holdGraceMinutes)
+      isEffectiveHold(booking, now, grace)
     ) {
       transitions.push({ booking, applied: false });
       continue;
     }
-    const updated = await releaseDueHeldBookingRow(tx, booking, policy, input.actorId); // NOSONAR: one ordered release and audit per row inside this transaction.
+    const updated = await releaseDueHeldBookingRow(tx, booking, grace, input.actorId); // NOSONAR: one ordered release and audit per row inside this transaction.
     transitions.push({ booking: updated, applied: true });
   }
   return transitions;
@@ -150,20 +147,23 @@ export async function releaseExpiredHeldBookingsForRoom(
   input: {
     roomId: number;
     now: Date;
+    holdGraceMinutes?: number;
     interval?: TimeWindow;
     actorId?: number;
   },
 ): Promise<BookingTransition[]> {
+  const grace = input.holdGraceMinutes ?? (await readBookingPolicy(tx)).holdGraceMinutes;
   const bookingIds = await listExpiredHeldBookingIdsForRoom(
     tx,
     input.roomId,
-    input.now,
+    holdCutoff(input.now, grace),
     input.interval,
   );
   if (bookingIds.length === 0) return [];
   return releaseDueHeldBookings(tx, {
     bookingIds,
     now: input.now,
+    holdGraceMinutes: grace,
     actorId: input.actorId,
   });
 }

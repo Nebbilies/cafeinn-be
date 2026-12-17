@@ -92,18 +92,17 @@ function runFakeRawQuery(
     options.onRoomLock?.();
     return [];
   }
-  if (sql.includes('SELECT id, phone, email FROM room_bookings')) {
-    const [end, start, cutoff] = values as [Date, Date, Date];
+  if (sql.includes('SELECT id, phone, email, status')) {
+    const [end, start] = values as [Date, Date];
     return bookings
       .filter(
         (row) =>
           row.expectedCheckinAt < end &&
           row.expectedCheckoutAt > start &&
-          (row.status === 'CHECKED_IN' ||
-            (row.status === 'HELD' && row.expectedCheckinAt > cutoff)),
+          (row.status === 'CHECKED_IN' || row.status === 'HELD'),
       )
       .sort((left, right) => left.id - right.id)
-      .map(({ id, phone, email }) => ({ id, phone, email }));
+      .map(({ id, phone, email, status, expectedCheckinAt }) => ({ id, phone, email, status, expectedCheckinAt }));
   }
   if (sql.includes('FROM room_bookings')) {
     options.onBookingLock?.();

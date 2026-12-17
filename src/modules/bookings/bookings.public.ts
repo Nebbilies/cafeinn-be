@@ -17,6 +17,7 @@ export {
   isEffectiveHold,
   readBookingPolicy,
   type BookingPolicy,
+  type BookingHoldClock,
 } from './bookings.policy.ts';
 
 export {
@@ -68,8 +69,9 @@ export async function listUnexpiredHeldBookings(
   tx: Transaction,
   roomId: number,
   now: Date,
+  holdGraceMinutes?: number,
 ): Promise<HeldBookingMaintenanceSummary[]> {
-  const rows = await listUnexpiredHeldBookingRows(tx, roomId, now);
+  const rows = await listUnexpiredHeldBookingRows(tx, roomId, now, holdGraceMinutes);
   return rows.map(toMaintenanceSummary);
 }
 

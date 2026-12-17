@@ -19,6 +19,8 @@ export type BookingPolicy = {
   holdGraceMinutes: number;
 };
 
+export type BookingHoldClock = { now: Date; holdGraceMinutes: number };
+
 export const DEFAULT_BOOKING_POLICY: BookingPolicy = {
   cancellationDeadlineMinutes: DEFAULT_BOOKING_CANCELLATION_DEADLINE_MINUTES,
   holdGraceMinutes: DEFAULT_BOOKING_HOLD_GRACE_MINUTES,

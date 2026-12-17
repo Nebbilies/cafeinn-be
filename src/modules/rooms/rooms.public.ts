@@ -249,7 +249,8 @@ export async function hasRoomIntervalConflict(
   roomId: number,
   interval: TimeWindow,
   now: Date = new Date(),
+  holdGraceMinutes?: number,
 ): Promise<boolean> {
-  const rows = await listRoomBusyIntervalRows(tx, [roomId], interval, now);
+  const rows = await listRoomBusyIntervalRows(tx, [roomId], interval, now, holdGraceMinutes);
   return rows.length > 0;
 }

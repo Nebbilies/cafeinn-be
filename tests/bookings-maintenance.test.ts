@@ -107,9 +107,11 @@ test('releaseExpiredHeldBookingsForRoom finalizes expired holds on the target ro
     ],
   });
 
+  store.settings.set(BOOKING_HOLD_GRACE_SETTING_KEY, '120');
   const transitions = await releaseExpiredHeldBookingsForRoom(store.tx, {
     roomId: 1,
     now,
+    holdGraceMinutes: 45,
     actorId: 9,
   });
   assert.deepEqual(

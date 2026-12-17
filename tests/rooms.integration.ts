@@ -1034,6 +1034,19 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
     },
   });
 
+  const displacedTargetHold = await db.roomBooking.create({
+    data: {
+      roomId: roomB.id,
+      contactName: 'Expired Target Hold',
+      phone: '0900000054',
+      channel: 'ONLINE',
+      guestCount: 2,
+      expectedCheckinAt: new Date(Date.now() - 60 * MILLISECONDS_PER_MINUTE),
+      expectedCheckoutAt: atFutureUtc('18:00:00'),
+      status: 'HELD',
+    },
+  });
+
   // SMTP failure leaves the committed maintenance result and manual contacts available.
   const { result: enterWithFailingMail, connections: smtpConnections } =
     await withDroppingSmtp(() =>
@@ -1053,6 +1066,8 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
       ),
     );
   assert.equal(enterWithFailingMail.status, 200);
+  const closedTargetHold = await db.roomBooking.findUniqueOrThrow({ where: { id: displacedTargetHold.id } });
+  assert.equal(closedTargetHold.status, 'NO_SHOW');
   assert.deepEqual(enterWithFailingMail.body.manualContacts, [
     {
       bookingId: bookingMiddle.id,
@@ -1478,7 +1493,7 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
     after: { roomId: roomB.id },
   });
 
-  for (const finalizedHold of [expiredMaintenanceHold, ongoingExpiredMaintenanceHold]) {
+  for (const finalizedHold of [expiredMaintenanceHold, ongoingExpiredMaintenanceHold, displacedTargetHold]) {
     const releaseAudit = audits.find(
       (row) =>
         row.action === 'BOOKING_HOLD_RELEASED' &&

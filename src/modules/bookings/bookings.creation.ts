@@ -20,7 +20,7 @@ import {
 } from '../rooms/rooms.public.ts';
 import { ROOM_BOOKING_ENTITY_TYPE } from './bookings.constants.ts';
 import { assertOnlineBookingWindow } from './utils/online-booking-window.ts';
-import { releaseExpiredHeldBookingsForRoom } from './bookings.lifecycle.ts';
+import { releaseDueHeldBookings } from './bookings.lifecycle.ts';
 import {
   holdCutoff,
   readBookingPolicy,
@@ -28,9 +28,9 @@ import {
 } from './bookings.policy.ts';
 import {
   createHeldRoomBookingRecord,
-  lockEffectiveCustomerBookingRows,
+  listExpiredHeldBookingIdsForRoom,
+  lockCustomerBookingOverlapRows,
   lockRoomBookingCreation,
-  type EffectiveCustomerBookingRow,
   type RoomBookingRecordRow,
 } from './bookings.repository.ts';
 
@@ -57,32 +57,22 @@ export type CreatedRoomBooking = {
   policy: BookingPolicy;
 };
 
-/**
- * One booking is one customer when any normalized identity key matches: the phone or the email.
- * A row that stores an older contact spelling still normalises to the same keys.
- */
-function sharesCustomerIdentity(
-  rows: readonly EffectiveCustomerBookingRow[],
-  identity: { phone: string; email: string | null },
-): boolean {
-  const wanted = new Set(bookingIdentityKeys(identity));
-  return rows.some((row) =>
-    bookingIdentityKeys({ phone: row.phone, email: row.email }).some((key) =>
-      wanted.has(key),
-    ),
-  );
-}
-
-async function assertCustomerIntervalFree(
+/** Returns expired overlapping holds after checking the guest has no effective overlap. */
+async function findDisplacedCustomerHoldIds(
   tx: Transaction,
   identity: { phone: string; email: string | null },
   interval: TimeWindow,
   cutoff: Date,
-): Promise<void> {
-  const rows = await lockEffectiveCustomerBookingRows(tx, interval, cutoff);
-  if (sharesCustomerIdentity(rows, identity)) {
+): Promise<number[]> {
+  const wanted = new Set(bookingIdentityKeys(identity));
+  const rows = await lockCustomerBookingOverlapRows(tx, interval);
+  const matches = rows.filter(({ phone, email }) =>
+    bookingIdentityKeys({ phone, email }).some((key) => wanted.has(key)),
+  );
+  if (matches.some((row) => row.status === 'CHECKED_IN' || row.expectedCheckinAt > cutoff)) {
     throw new ApiError(409, 'CUSTOMER_BOOKING_CONFLICT');
   }
+  return matches.map(({ id }) => id);
 }
 
 /** Advisory estimate: the room minimum duration is a billing floor, never a locked price. */
@@ -119,20 +109,17 @@ export async function createHeldRoomBooking(
   const policy = await readBookingPolicy(tx);
   // The guest identity is checked first so a repeated booking is always reported as the
   // guest conflict, even when it also collides with the room it already occupies.
-  await assertCustomerIntervalFree(
-    tx,
-    { phone, email },
-    input.interval,
-    holdCutoff(now, policy.holdGraceMinutes),
-  );
-  if (await hasRoomIntervalConflict(tx, room.id, input.interval, now)) {
+  const cutoff = holdCutoff(now, policy.holdGraceMinutes);
+  const customerHoldIds = await findDisplacedCustomerHoldIds(tx, { phone, email }, input.interval, cutoff);
+  if (await hasRoomIntervalConflict(tx, room.id, input.interval, now, policy.holdGraceMinutes)) {
     throw new ApiError(409, 'BOOKING_SLOT_TAKEN');
   }
 
-  const released = await releaseExpiredHeldBookingsForRoom(tx, {
-    roomId: room.id,
+  const roomHoldIds = await listExpiredHeldBookingIdsForRoom(tx, room.id, cutoff, input.interval);
+  const released = await releaseDueHeldBookings(tx, {
+    bookingIds: [...roomHoldIds, ...customerHoldIds],
     now,
-    interval: input.interval,
+    holdGraceMinutes: policy.holdGraceMinutes,
     actorId: input.employeeId,
   });
   if (

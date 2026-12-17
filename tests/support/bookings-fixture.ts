@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { VIETNAM_OFFSET } from '../../src/common/constants/time.constants.ts';
+import { isMysqlLockConflict } from '../../src/database/mysql-lock-conflict.ts';
 import type { getPrisma } from '../../src/database/prisma.ts';
 import type { Transaction } from '../../src/database/transaction.ts';
 import { ROOM_BOOKING_ACCESS_LABEL } from '../../src/modules/bookings/bookings.online.verification.ts';
@@ -89,6 +90,7 @@ export function gate() {
 
 type BookingWriteLockRace = {
   matched: number;
+  contenderBlocked: boolean;
   signalFirst: () => void;
   signalSecond: () => void;
   gate: Promise<void>;
@@ -109,6 +111,9 @@ function armBookingWriteLock(race: BookingWriteLockRace) {
           if (race.matched > 1) {
             try {
               return await target.$queryRaw(strings, ...values);
+            } catch (error) {
+              race.contenderBlocked = isMysqlLockConflict(error);
+              throw error;
             } finally {
               race.signalSecond();
             }
@@ -138,6 +143,7 @@ export async function raceAtBookingWriteLock<First, Second>(
   const writeGate = gate();
   const race: BookingWriteLockRace = {
     matched: 0,
+    contenderBlocked: false,
     signalFirst: firstReached.signal,
     signalSecond: secondReached.signal,
     gate: writeGate.opened,
@@ -156,6 +162,7 @@ export async function raceAtBookingWriteLock<First, Second>(
         `${options.firstLabel} or ${options.secondLabel} was not started`,
       );
     }
+    assert.ok(race.contenderBlocked, 'MySQL must reject the contender while the creation row is held');
     writeGate.release();
     const [first, second] = await Promise.all([firstWorker, secondWorker]);
     return { matched: race.matched, first, second };

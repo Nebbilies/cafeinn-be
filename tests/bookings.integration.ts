@@ -6,6 +6,7 @@ import { MILLISECONDS_PER_DAY } from '../src/common/constants/time.constants.ts'
 import { vietnamDate } from '../src/common/utils/time-interval.ts';
 import { disconnectDatabase, getPrisma } from '../src/database/prisma.ts';
 import { type Transaction, transaction } from '../src/database/transaction.ts';
+import type { Prisma } from '../src/generated/prisma/client.ts';
 import { hashPassword } from '../src/modules/auth/auth-password.ts';
 import {
   BOOKING_HOLD_GRACE_SETTING_KEY,
@@ -1329,10 +1330,45 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
     contactName: 'Active Room Unreplaced Expired Hold',
   });
 
-  const replacement = await book(
-    salesSession.cookie,
-    bookingBody(roomReplace.id, { startTime: '10:00', endTime: '11:00' }, { phone: '0900000093' }),
+  const displacedInAnotherRoom = await seedCalendarBooking(db, {
+    roomId: roomUnreplaced.id,
+    startsAt: expiredAt,
+    endsAt: vietnamInstant(tomorrow, '11:00'),
+    status: 'HELD',
+    phone: '84900000093',
+    contactName: 'Displaced Customer Hold',
+  });
+
+  let graceUpdated = false;
+  const replacement = await withArmedTransactions(
+    (tx) => new Proxy(tx, {
+      get(target, property, receiver) {
+        if (property !== 'roomBooking') return Reflect.get(target, property, receiver);
+        return new Proxy(target.roomBooking, {
+          get(bookings, operation, modelReceiver) {
+            if (operation !== 'findMany') return Reflect.get(bookings, operation, modelReceiver);
+            return async (query: Prisma.RoomBookingFindManyArgs) => {
+              const result = await bookings.findMany(query);
+              if (!graceUpdated && query.where?.OR?.some(({ status }) => status === 'CHECKED_IN')) {
+                await db.systemSetting.upsert({
+                  where: { key: BOOKING_HOLD_GRACE_SETTING_KEY },
+                  create: { key: BOOKING_HOLD_GRACE_SETTING_KEY, value: '120' },
+                  update: { value: '120' },
+                });
+                graceUpdated = true;
+              }
+              return result;
+            };
+          },
+        });
+      },
+    }),
+    () => book(
+      salesSession.cookie,
+      bookingBody(roomReplace.id, { startTime: '10:00', endTime: '11:00' }, { phone: '0900000093' }),
+    ),
   );
+  assert.ok(graceUpdated, 'the grace changes after the room conflict read');
   assert.equal(replacement.status, 201, JSON.stringify(replacement.body));
 
   assert.equal(
@@ -1342,6 +1378,11 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
   const displacedAudits = await bookingAudits(db, 'BOOKING_HOLD_RELEASED', displacedHold.id);
   assert.equal(displacedAudits.length, 1);
   assert.equal(displacedAudits[0].employeeId, sales.id);
+  assert.equal(
+    (await db.roomBooking.findUniqueOrThrow({ where: { id: displacedInAnotherRoom.id } })).status,
+    'NO_SHOW',
+  );
+  assert.equal((await bookingAudits(db, 'BOOKING_HOLD_RELEASED', displacedInAnotherRoom.id)).length, 1);
 
   // Non-overlapping expired holds on the same room or another active room stay HELD until swept.
   assert.equal(
@@ -1355,13 +1396,7 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
   );
   assert.equal((await bookingAudits(db, 'BOOKING_HOLD_RELEASED', activeRoomUnreplaced.id)).length, 0);
 
-  // Increasing hold_grace_minutes cannot reactivate the displaced NO_SHOW hold, while the unreplaced
-  // hold on an active room still honors the increased grace.
-  await db.systemSetting.upsert({
-    where: { key: BOOKING_HOLD_GRACE_SETTING_KEY },
-    create: { key: BOOKING_HOLD_GRACE_SETTING_KEY, value: '120' },
-    update: { value: '120' },
-  });
+  // A grace increase still applies to holds the new booking did not displace.
   try {
     assert.equal(
       (await db.roomBooking.findUniqueOrThrow({ where: { id: displacedHold.id } })).status,

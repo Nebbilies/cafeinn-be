@@ -58,14 +58,15 @@ export async function listUnexpiredHeldBookingRows(
   tx: Transaction,
   roomId: number,
   now: Date,
+  holdGraceMinutes?: number,
 ): Promise<MaintenanceBookingRow[]> {
-  const policy = await readBookingPolicy(tx);
+  const grace = holdGraceMinutes ?? (await readBookingPolicy(tx)).holdGraceMinutes;
   return tx.roomBooking.findMany({
     where: {
       roomId,
       status: 'HELD',
       expectedCheckoutAt: { gt: now },
-      expectedCheckinAt: { gt: holdCutoff(now, policy.holdGraceMinutes) },
+      expectedCheckinAt: { gt: holdCutoff(now, grace) },
     },
     orderBy: [{ expectedCheckinAt: 'asc' }, { id: 'asc' }],
     select: maintenanceBookingSelect,
@@ -102,16 +103,15 @@ export async function listDueHeldBookingRows(
 export async function listExpiredHeldBookingIdsForRoom(
   tx: Transaction,
   roomId: number,
-  now: Date,
+  cutoff: Date,
   interval?: TimeWindow,
 ): Promise<number[]> {
-  const policy = await readBookingPolicy(tx);
   const rows = await tx.roomBooking.findMany({
     where: {
       roomId,
       status: 'HELD',
       AND: [
-        { expectedCheckinAt: { lte: holdCutoff(now, policy.holdGraceMinutes) } },
+        { expectedCheckinAt: { lte: cutoff } },
         ...(interval === undefined
           ? []
           : [
@@ -231,31 +231,22 @@ export function createHeldRoomBookingRecord(
   });
 }
 
-/** The contact of one booking that can still block its interval. */
-export type EffectiveCustomerBookingRow = {
+/** An overlapping booking and the contact fields used to match its customer. */
+export type CustomerBookingOverlapRow = {
   id: number;
   phone: string;
   email: string | null;
+  status: 'HELD' | 'CHECKED_IN';
+  expectedCheckinAt: Date;
 };
 
-/**
- * Reads and locks every booking that can still block `interval`: an effective hold or a
- * checked-in stay that has not checked out, in any room. Expired holds, cancelled, no-show, and
- * already checked-out stays never count, which matches the room busy-interval predicate: an early
- * check-out ends the stay for its room and for the guest identity at the same instant.
- *
- * The lock is deliberate. A creator releases its per-identity advisory lock before Prisma
- * commits, so an insert that carries the same customer and is still uncommitted must block this
- * read until its creator settles; the row is then visible and the conflict is detected instead
- * of producing a second overlapping booking.
- */
-export function lockEffectiveCustomerBookingRows(
+/** Locks overlapping holds and unfinished stays so creation can settle displaced holds atomically. */
+export function lockCustomerBookingOverlapRows(
   tx: Transaction,
   interval: TimeWindow,
-  cutoff: Date,
-): Promise<EffectiveCustomerBookingRow[]> {
-  return tx.$queryRaw<EffectiveCustomerBookingRow[]>`
-    SELECT id, phone, email FROM room_bookings
+): Promise<CustomerBookingOverlapRow[]> {
+  return tx.$queryRaw<CustomerBookingOverlapRow[]>`
+    SELECT id, phone, email, status, expected_checkin_at AS expectedCheckinAt FROM room_bookings
     WHERE expected_checkin_at < ${interval.end}
       AND expected_checkout_at > ${interval.start}
       AND (
@@ -267,7 +258,7 @@ export function lockEffectiveCustomerBookingRows(
               AND rr.checked_out_at IS NOT NULL
           )
         )
-        OR (status = 'HELD' AND expected_checkin_at > ${cutoff})
+        OR status = 'HELD'
       )
     ORDER BY id FOR UPDATE
   `;

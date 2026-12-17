@@ -3,6 +3,7 @@ import type { Transaction } from '../../database/transaction.ts';
 import { pageOffset, pageResult } from '../../common/pagination.ts';
 import { escapeLike } from '../../common/utils/escape-like.ts';
 import {
+  type BookingHoldClock,
   holdCutoff,
   readBookingPolicy,
 } from '../bookings/bookings.public.ts';
@@ -539,11 +540,12 @@ export async function listRoomBusyIntervalRows(
   roomIds: readonly number[],
   interval: TimeWindow,
   now: Date,
+  holdGraceMinutes?: number,
 ): Promise<RoomBusyIntervalRow[]> {
   const ids = [...new Set(roomIds)];
   if (ids.length === 0) return [];
 
-  const policy = await readBookingPolicy(tx);
+  const grace = holdGraceMinutes ?? (await readBookingPolicy(tx)).holdGraceMinutes;
   const bookings = await tx.roomBooking.findMany({
     where: {
       roomId: { in: ids },
@@ -552,7 +554,7 @@ export async function listRoomBusyIntervalRows(
       OR: [
         {
           status: 'HELD',
-          expectedCheckinAt: { gt: holdCutoff(now, policy.holdGraceMinutes) },
+          expectedCheckinAt: { gt: holdCutoff(now, grace) },
         },
         { status: 'CHECKED_IN', roomRentals: { none: {} } },
       ],
@@ -650,6 +652,7 @@ export async function hasHalfOpenTargetConflict(
   targetRoomId: number,
   interval: TimeWindow,
   excludeBookingId: number,
+  clock: BookingHoldClock,
 ): Promise<boolean> {
   const openRental = await tx.roomRental.findFirst({
     where: {
@@ -665,7 +668,8 @@ export async function hasHalfOpenTargetConflict(
     tx,
     [targetRoomId],
     interval,
-    new Date(),
+    clock.now,
+    clock.holdGraceMinutes,
   );
   return rows.some(
     (row) => row.kind === 'RENTAL' || row.bookingId !== excludeBookingId,
