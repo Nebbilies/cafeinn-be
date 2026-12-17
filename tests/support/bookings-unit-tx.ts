@@ -45,10 +45,10 @@ function matchesIdFilter(value: number, filter: IdOrIn | undefined): boolean {
 
 function matchesDateFilter(value: Date, filter: DateFilter | undefined): boolean {
   if (filter === undefined) return true;
-  if (filter.lt !== undefined && !(value < filter.lt)) return false;
-  if (filter.lte !== undefined && !(value <= filter.lte)) return false;
-  if (filter.gt !== undefined && !(value > filter.gt)) return false;
-  return true;
+  const matchesLt = filter.lt === undefined || value < filter.lt;
+  const matchesLte = filter.lte === undefined || value <= filter.lte;
+  const matchesGt = filter.gt === undefined || value > filter.gt;
+  return matchesLt && matchesLte && matchesGt;
 }
 
 function matchesBookingWhere(row: FakeBookingRow, where: BookingWhere): boolean {
@@ -80,6 +80,39 @@ export type FakeBookingStoreOptions = {
   onBookingLock?: () => void;
 };
 
+function runFakeRawQuery(
+  bookings: readonly FakeBookingRow[],
+  options: FakeBookingStoreOptions,
+  strings: TemplateStringsArray,
+  values: unknown[],
+): unknown[] {
+  const sql = strings.join('?');
+  if (sql.includes('GET_LOCK')) return [{ acquired: 1 }];
+  if (sql.includes('RELEASE_LOCK')) return [{ released: 1 }];
+  if (sql.includes('FROM study_rooms')) {
+    options.onRoomLock?.();
+    return [];
+  }
+  if (sql.includes('SELECT id, phone, email FROM room_bookings')) {
+    const [end, start, cutoff] = values as [Date, Date, Date];
+    return bookings
+      .filter(
+        (row) =>
+          row.expectedCheckinAt < end &&
+          row.expectedCheckoutAt > start &&
+          (row.status === 'CHECKED_IN' ||
+            (row.status === 'HELD' && row.expectedCheckinAt > cutoff)),
+      )
+      .sort((left, right) => left.id - right.id)
+      .map(({ id, phone, email }) => ({ id, phone, email }));
+  }
+  if (sql.includes('FROM room_bookings')) {
+    options.onBookingLock?.();
+    return [];
+  }
+  return [];
+}
+
 /**
  * Creates an in-memory `Transaction` double covering booking creation, hold release, and
  * policy reads so unit tests can exercise lock-ordering and hold-finalization logic offline.
@@ -92,51 +125,30 @@ export function createFakeBookingStore(options: FakeBookingStoreOptions = {}) {
   let nextBookingId = bookings.reduce((max, row) => Math.max(max, row.id), 0) + 1;
 
   const tx = {
-    $queryRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
-      const sql = strings.join('?');
-      if (sql.includes('GET_LOCK')) return [{ acquired: 1 }];
-      if (sql.includes('RELEASE_LOCK')) return [{ released: 1 }];
-      if (sql.includes('FROM study_rooms')) {
-        options.onRoomLock?.();
-        return [];
-      }
-      if (sql.includes('SELECT id, phone, email FROM room_bookings')) {
-        const [end, start, cutoff] = values as [Date, Date, Date];
-        return bookings
-          .filter(
-            (row) =>
-              row.expectedCheckinAt < end &&
-              row.expectedCheckoutAt > start &&
-              (row.status === 'CHECKED_IN' ||
-                (row.status === 'HELD' && row.expectedCheckinAt > cutoff)),
-          )
-          .sort((left, right) => left.id - right.id)
-          .map(({ id, phone, email }) => ({ id, phone, email }));
-      }
-      if (sql.includes('FROM room_bookings')) {
-        options.onBookingLock?.();
-        return [];
-      }
-      return [];
-    },
+    $queryRaw: (strings: TemplateStringsArray, ...values: unknown[]) =>
+      Promise.resolve(runFakeRawQuery(bookings, options, strings, values)),
     studyRoom: {
-      findUnique: async ({ where }: { where: { id: number } }) =>
-        rooms.get(where.id) ?? null,
+      findUnique: ({ where }: { where: { id: number } }) =>
+        Promise.resolve(rooms.get(where.id) ?? null),
     },
     systemSetting: {
-      findMany: async ({ where }: { where: { key: { in: readonly string[] } } }) =>
-        where.key.in.flatMap((key) => {
-          const value = settings.get(key);
-          return value === undefined ? [] : [{ key, value }];
-        }),
+      findMany: ({ where }: { where: { key: { in: readonly string[] } } }) =>
+        Promise.resolve(
+          where.key.in.flatMap((key) => {
+            const value = settings.get(key);
+            return value === undefined ? [] : [{ key, value }];
+          }),
+        ),
     },
     roomBooking: {
-      findMany: async ({ where }: { where: BookingWhere }) =>
-        bookings
-          .filter((row) => matchesBookingWhere(row, where))
-          .sort((left, right) => left.id - right.id)
-          .map((row) => ({ ...row })),
-      update: async ({
+      findMany: ({ where }: { where: BookingWhere }) =>
+        Promise.resolve(
+          bookings
+            .filter((row) => matchesBookingWhere(row, where))
+            .sort((left, right) => left.id - right.id)
+            .map((row) => ({ ...row })),
+        ),
+      update: ({
         where,
         data,
       }: {
@@ -144,11 +156,11 @@ export function createFakeBookingStore(options: FakeBookingStoreOptions = {}) {
         data: Partial<FakeBookingRow>;
       }) => {
         const target = bookings.find((row) => row.id === where.id);
-        if (!target) throw new Error(`Missing fake booking ${where.id}`);
+        if (!target) return Promise.reject(new Error(`Missing fake booking ${where.id}`));
         Object.assign(target, data);
-        return { ...target };
+        return Promise.resolve({ ...target });
       },
-      create: async ({ data }: { data: Omit<FakeBookingRow, 'id' | 'createdAt'> }) => {
+      create: ({ data }: { data: Omit<FakeBookingRow, 'id' | 'createdAt'> }) => {
         const created: FakeBookingRow = {
           id: nextBookingId,
           createdAt: new Date(),
@@ -156,16 +168,16 @@ export function createFakeBookingStore(options: FakeBookingStoreOptions = {}) {
         };
         nextBookingId += 1;
         bookings.push(created);
-        return { ...created };
+        return Promise.resolve({ ...created });
       },
     },
     roomRental: {
-      findMany: async () => [],
+      findMany: () => Promise.resolve([]),
     },
     auditLog: {
-      create: async ({ data }: { data: FakeAuditRow }) => {
+      create: ({ data }: { data: FakeAuditRow }) => {
         audits.push(data);
-        return data;
+        return Promise.resolve(data);
       },
     },
   } as unknown as Transaction;
