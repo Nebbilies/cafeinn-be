@@ -3,11 +3,18 @@ import {
   MAX_SIGNED_INT,
   MAX_UNSIGNED_INT,
 } from "../../common/constants/database-limits.constants.ts";
+import { paginatedResponse, paginationQuery } from "../../common/pagination.ts";
+import { instant } from "../../common/schemas/instant.schema.ts";
 import { positiveIntId } from "../../common/schemas/positive-int-id.schema.ts";
 import {
+  DEFAULT_SHIFT_HISTORY_SORT,
+  DEFAULT_SHIFT_HISTORY_SORT_ORDER,
   MAX_SHIFT_EXPLANATION_LENGTH,
   MAX_SHIFT_REASON_LENGTH,
   SHIFT_CASH_MOVEMENT_KINDS,
+  SHIFT_HISTORY_SORT_FIELDS,
+  SHIFT_HISTORY_SORT_ORDERS,
+  SHIFT_HISTORY_STATUSES,
 } from "./constants/shifts.constants.ts";
 
 /**
@@ -42,6 +49,36 @@ export const closeShiftSchema = z.strictObject({
 });
 
 export const shiftId = positiveIntId.transform(Number);
+
+export const shiftHistoryStatus = z.enum(SHIFT_HISTORY_STATUSES);
+
+const employeeSummary = z.strictObject({ id: z.int(), fullName: z.string() });
+
+/**
+ * Allowlisted history filters. `from` is inclusive and `to` is exclusive on the
+ * shift's open instant, following the audit list range convention. `status` is
+ * derived from the close instant, so it maps to a null or non-null `closedAt`
+ * predicate instead of a stored column.
+ */
+export const shiftHistoryFilters = {
+  from: instant.optional(),
+  to: instant.optional(),
+  employeeId: positiveIntId.optional(),
+  status: shiftHistoryStatus.optional(),
+  sortBy: z.enum(SHIFT_HISTORY_SORT_FIELDS).default(DEFAULT_SHIFT_HISTORY_SORT),
+  sortOrder: z.enum(SHIFT_HISTORY_SORT_ORDERS).default(
+    DEFAULT_SHIFT_HISTORY_SORT_ORDER,
+  ),
+};
+
+export function orderedShiftInstants({ from, to }: { from?: string; to?: string }) {
+  return from === undefined || to === undefined || Date.parse(from) < Date.parse(to);
+}
+
+export const listShiftsQuery = paginationQuery
+  .safeExtend(shiftHistoryFilters)
+  .strict()
+  .refine(orderedShiftInstants, { path: ["to"], message: "End must be after start." });
 
 export const shiftOutput = z.strictObject({
   id: z.int(),
@@ -131,6 +168,34 @@ export const pendingHandover = z.strictObject({
   reconciliationTransactions: z.array(pendingReconciliationTransaction),
 });
 
+/**
+ * One shift-history row: the custody fields of a shift plus the responsible
+ * employee and the derived open/closed state. Reconciliation arithmetic stays in
+ * the detail response.
+ */
+export const shiftHistoryRow = shiftOutput.extend({
+  employee: employeeSummary,
+  status: shiftHistoryStatus,
+});
+
+export const shiftHistoryOutput = paginatedResponse(shiftHistoryRow);
+
+/**
+ * Full reconciliation for one shift. Live totals and drawer movements come from
+ * the persisted ledger; a closed shift reports the expected cash and the
+ * handover preserved by its `SHIFT_CLOSED` audit row.
+ */
+export const shiftDetailOutput = z.strictObject({
+  shift: shiftOutput,
+  employee: employeeSummary,
+  expectedCash: z.int(),
+  countedCash: z.int().nonnegative().nullable(),
+  difference: z.int().nullable(),
+  explanation: z.string().nullable(),
+  cash: shiftCashBreakdown,
+  handover: pendingHandover.nullable(),
+});
+
 export const currentShiftOutput = z.strictObject({
   shift: shiftOutput,
   expectedCash: z.int(),
@@ -203,3 +268,6 @@ export type ClosedShiftSummaryDto = z.infer<typeof closedShiftSummary>;
 export type HandoverPreviewDto = z.infer<typeof handoverPreviewOutput>;
 export type ShiftClosedDetailsDto = z.infer<typeof shiftClosedDetails>;
 export type ShiftCloseDto = z.infer<typeof shiftCloseOutput>;
+export type ShiftHistoryQuery = z.output<typeof listShiftsQuery>;
+export type ShiftHistoryRowDto = z.infer<typeof shiftHistoryRow>;
+export type ShiftDetailDto = z.infer<typeof shiftDetailOutput>;

@@ -2,15 +2,18 @@ import type { Request, Response } from "express";
 import { requireToken } from "../auth/auth-cookie.ts";
 import {
   closeShiftSchema,
+  listShiftsQuery,
   shiftCashMovementInput,
   shiftId,
   openShiftSchema,
 } from "./shifts.schema.ts";
 import {
   closeShift,
+  listShiftHistory,
   openShift,
   readCurrentShift,
   readHandoverPreview,
+  readShiftReportDetail,
   recordShiftCashMovement,
 } from "./shifts.service.ts";
 
@@ -47,4 +50,12 @@ export async function close(req: Request, res: Response) {
       closeShiftSchema.parse(req.body ?? {}),
     ),
   );
+}
+
+export async function list(req: Request, res: Response) {
+  res.json(await listShiftHistory(requireToken(req), listShiftsQuery.parse(req.query)));
+}
+
+export async function detail(req: Request, res: Response) {
+  res.json(await readShiftReportDetail(requireToken(req), shiftId.parse(req.params.id)));
 }

@@ -15,6 +15,8 @@ import {
   handoverPreviewOutput,
   shiftCashMovementOutput,
   shiftCloseOutput,
+  shiftDetailOutput,
+  shiftHistoryOutput,
   shiftOutput,
   type ShiftCloseDto,
 } from "../src/modules/shifts/shifts.schema.ts";
@@ -235,6 +237,21 @@ async function closeShiftOrFail(
 ) {
   return shiftCloseOutput.parse(
     await readJson(await closeShiftRequest(base, cookie, shiftId, body), 200),
+  );
+}
+
+/** One page of shift history, or a failure carrying the server response. */
+async function listShiftHistoryOrFail(base: string, cookie: string, query = "") {
+  const path = query.length === 0 ? "/api/v1/shifts" : `/api/v1/shifts?${query}`;
+  return shiftHistoryOutput.parse(
+    await readJson(await getWithCookie(base, path, cookie), 200),
+  );
+}
+
+/** One shift's reconciliation detail, or a failure carrying the response. */
+async function readShiftDetailOrFail(base: string, cookie: string, shiftId: number) {
+  return shiftDetailOutput.parse(
+    await readJson(await getWithCookie(base, `/api/v1/shifts/${shiftId}`, cookie), 200),
   );
 }
 
@@ -1367,6 +1384,319 @@ test("cashier shift open chains the drawer handover without moving prior money",
       );
       assert.equal(issues.has("SHIFT_CLOSE_EVIDENCE_MISSING"), false);
       assert.equal(issues.has("SHIFT_OTHER_CASH_MOVEMENTS_UNAVAILABLE"), false);
+    },
+  );
+
+  // --- 6. Shift history list and detail for reporting ---
+
+  await context.test(
+    "shift history requires reports.read and grants no drawer control",
+    async () => {
+      await Promise.all(
+        [secondCookie, eventCookie, adminCookie].map(async (cookie) => {
+          const paths = ["/api/v1/shifts", `/api/v1/shifts/${closeShiftId}`];
+          await Promise.all(
+            paths.map(async (path) => {
+              const denied = await getWithCookie(base, path, cookie);
+              assert.equal(denied.status, 403, path);
+              assert.equal((await denied.json()).error.code, "FORBIDDEN", path);
+            }),
+          );
+        }),
+      );
+    },
+  );
+
+  // The ADMIN role holds no implicit grant: history access arrives only when the
+  // role is explicitly given reports.read.
+  const reportPermission = await db.permission.create({ data: { code: "reports.read" } });
+  await db.role.update({
+    where: { id: adminRole.id },
+    data: { rolePermissions: { create: { permissionId: reportPermission.id } } },
+  });
+  const reportCookie = adminCookie;
+
+  await context.test(
+    "reports.read opens history but never the drawer",
+    async () => {
+      const drawerResponses = await Promise.all([
+        getWithCookie(base, "/api/v1/shifts/current", reportCookie),
+        getWithCookie(base, "/api/v1/shifts/handover-preview", reportCookie),
+        movementRequest(base, reportCookie, {
+          kind: "CASH_IN",
+          amount: 1_000,
+          reason: "Not allowed",
+        }),
+        openShiftRequest(base, reportCookie, {}),
+        closeShiftRequest(base, reportCookie, closeShiftId, { countedCash: 340_000 }),
+      ]);
+      await Promise.all(
+        drawerResponses.map(async (response) => {
+          assert.equal(response.status, 403);
+          assert.equal((await response.json()).error.code, "FORBIDDEN");
+        }),
+      );
+      assert.equal(
+        await db.cashierShift.count({ where: { closedAt: null } }),
+        0,
+        "a forbidden open and close leave the drawer untouched",
+      );
+      assert.equal(await countShiftClosedAudits(db, closeShiftId), 1);
+      assert.equal(
+        (await listShiftHistoryOrFail(base, reportCookie)).pagination.totalItems,
+        await db.cashierShift.count(),
+        "the explicit grant reads the drawer history",
+      );
+    },
+  );
+
+  await context.test(
+    "the shift history list paginates with stable ordering and filtered totals",
+    async () => {
+      const total = await db.cashierShift.count();
+      const newestFirst = await db.cashierShift.findMany({
+        select: { id: true },
+        orderBy: [{ openedAt: "desc" }, { id: "desc" }],
+      });
+      const orderedIds = newestFirst.map((row) => row.id);
+
+      const defaults = await listShiftHistoryOrFail(base, reportCookie);
+      assert.deepEqual(defaults.pagination, {
+        page: 1,
+        pageSize: 10,
+        totalItems: total,
+        totalPages: Math.ceil(total / 10),
+      });
+      assert.deepEqual(
+        defaults.items.map((row) => row.id),
+        orderedIds,
+      );
+
+      const firstPage = await listShiftHistoryOrFail(base, reportCookie, "page=1&pageSize=3");
+      const secondPage = await listShiftHistoryOrFail(base, reportCookie, "page=2&pageSize=3");
+      assert.equal(firstPage.pagination.totalPages, Math.ceil(total / 3));
+      assert.deepEqual(
+        firstPage.items.map((row) => row.id),
+        orderedIds.slice(0, 3),
+      );
+      assert.deepEqual(
+        secondPage.items.map((row) => row.id),
+        orderedIds.slice(3, 6),
+      );
+      assert.equal(
+        new Set([...firstPage.items, ...secondPage.items].map((row) => row.id)).size,
+        firstPage.items.length + secondPage.items.length,
+        "consecutive pages never repeat a shift",
+      );
+
+      const beyond = await listShiftHistoryOrFail(base, reportCookie, "page=9&pageSize=3");
+      assert.deepEqual(beyond.items, []);
+      assert.equal(beyond.pagination.totalItems, total);
+      assert.equal(beyond.pagination.totalPages, Math.ceil(total / 3));
+
+      const all = await listShiftHistoryOrFail(base, reportCookie, "pageSize=50");
+      const closedRow = all.items.find((row) => row.id === closeShiftId);
+      assert.ok(closedRow);
+      assert.equal(closedRow.status, "CLOSED");
+      assert.equal(closedRow.employee.id, closeFixturesShift.employeeId);
+      assert.equal(closedRow.employee.fullName, "shifts-sales-1");
+      assert.equal(closedRow.openedAt, closeFixturesShift.openedAt);
+      assert.equal(closedRow.openingBalance, 290_000);
+      assert.equal(closedRow.countedCash, 340_000);
+    },
+  );
+
+  await context.test(
+    "the shift history list filters by date range, employee, and status and sorts on allowlisted fields",
+    async () => {
+      const rows = await db.cashierShift.findMany({
+        select: { id: true, employeeId: true, openedAt: true },
+      });
+      const stamps = rows.map((row) => row.openedAt.getTime());
+      const earliest = new Date(Math.min(...stamps));
+      const latest = new Date(Math.max(...stamps));
+      const afterLatest = new Date(latest.getTime() + 1_000);
+
+      const ranged = await listShiftHistoryOrFail(
+        base,
+        reportCookie,
+        `from=${earliest.toISOString()}&to=${afterLatest.toISOString()}&pageSize=50`,
+      );
+      assert.equal(ranged.pagination.totalItems, rows.length);
+
+      const beforeEarliest = await listShiftHistoryOrFail(
+        base,
+        reportCookie,
+        `to=${earliest.toISOString()}`,
+      );
+      assert.deepEqual(beforeEarliest.items, []);
+      assert.equal(beforeEarliest.pagination.totalItems, 0);
+      assert.equal(beforeEarliest.pagination.totalPages, 0);
+
+      const fromLatest = await listShiftHistoryOrFail(
+        base,
+        reportCookie,
+        `from=${latest.toISOString()}&pageSize=50`,
+      );
+      const latestIds = rows
+        .filter((row) => row.openedAt.getTime() === latest.getTime())
+        .map((row) => row.id)
+        .sort((left, right) => left - right);
+      assert.deepEqual(
+        fromLatest.items.map((row) => row.id).sort((left, right) => left - right),
+        latestIds,
+      );
+
+      const mine = await listShiftHistoryOrFail(
+        base,
+        reportCookie,
+        `employeeId=${firstCashier.id}&pageSize=50`,
+      );
+      const myIds = rows
+        .filter((row) => row.employeeId === firstCashier.id)
+        .map((row) => row.id)
+        .sort((left, right) => left - right);
+      assert.ok(myIds.length > 0);
+      assert.deepEqual(
+        mine.items.map((row) => row.id).sort((left, right) => left - right),
+        myIds,
+      );
+
+      const closedOnly = await listShiftHistoryOrFail(
+        base,
+        reportCookie,
+        "status=CLOSED&pageSize=50",
+      );
+      assert.equal(closedOnly.pagination.totalItems, rows.length);
+      const openOnly = await listShiftHistoryOrFail(base, reportCookie, "status=OPEN");
+      assert.equal(openOnly.pagination.totalItems, 0);
+
+      const ascending = await listShiftHistoryOrFail(
+        base,
+        reportCookie,
+        "sortBy=id&sortOrder=asc&pageSize=50",
+      );
+      assert.deepEqual(
+        ascending.items.map((row) => row.id),
+        rows.map((row) => row.id).sort((left, right) => left - right),
+      );
+
+      const closedLatest = await listShiftHistoryOrFail(
+        base,
+        reportCookie,
+        "sortBy=closedAt&sortOrder=desc&pageSize=50",
+      );
+      const closedOrder = await db.cashierShift.findMany({
+        select: { id: true },
+        orderBy: [{ closedAt: "desc" }, { id: "desc" }],
+      });
+      assert.deepEqual(
+        closedLatest.items.map((row) => row.id),
+        closedOrder.map((row) => row.id),
+      );
+    },
+  );
+
+  const reportShift = await openShiftOrFail(base, firstCookie, {});
+
+  await context.test(
+    "an open shift detail reports live running totals and no close fields",
+    async () => {
+      const movement = await movementRequest(base, firstCookie, {
+        kind: "CASH_IN",
+        amount: 15_000,
+        reason: "Float top-up",
+      });
+      assert.equal(movement.status, 201);
+      await cashCollection(db, reportShift.id, 22_000);
+      await bankCollection(db, reportShift.id, 9_000, "BANK-REPORT-1");
+
+      const detail = await readShiftDetailOrFail(base, reportCookie, reportShift.id);
+      assert.equal(detail.shift.id, reportShift.id);
+      assert.equal(detail.shift.closedAt, null);
+      assert.equal(detail.shift.openingBalance, 362_000);
+      assert.equal(detail.employee.id, firstCashier.id);
+      assert.equal(detail.employee.fullName, "shifts-sales-1");
+      assert.equal(detail.expectedCash, 399_000);
+      assert.equal(detail.countedCash, null);
+      assert.equal(detail.difference, null);
+      assert.equal(detail.explanation, null);
+      assert.equal(detail.handover, null);
+      assert.deepEqual(detail.cash.cashCollections, { count: 1, total: 22_000 });
+      assert.deepEqual(detail.cash.cashRefunds, { count: 0, total: 0 });
+      assert.deepEqual(detail.cash.bankTransferCollections, { count: 1, total: 9_000 });
+      assert.deepEqual(detail.cash.cashIn, { count: 1, total: 15_000 });
+      assert.deepEqual(detail.cash.cashOut, { count: 0, total: 0 });
+      assert.deepEqual(
+        detail.cash.movements.map(({ kind, amount, reason }) => ({ kind, amount, reason })),
+        [{ kind: "CASH_IN", amount: 15_000, reason: "Float top-up" }],
+      );
+
+      const openOnly = await listShiftHistoryOrFail(base, reportCookie, "status=OPEN");
+      assert.deepEqual(
+        openOnly.items.map((row) => row.id),
+        [reportShift.id],
+      );
+      assert.equal(openOnly.items[0].status, "OPEN");
+      assert.equal(openOnly.items[0].countedCash, null);
+    },
+  );
+
+  await context.test(
+    "a closed shift detail reports the reconciliation and preserved handover",
+    async () => {
+      const detail = await readShiftDetailOrFail(base, reportCookie, closeShiftId);
+      assert.equal(detail.shift.id, closeShiftId);
+      assert.equal(detail.shift.closedAt, closedResult.shift.closedAt);
+      assert.equal(detail.shift.openingBalance, 290_000);
+      assert.equal(detail.employee.id, closeFixturesShift.employeeId);
+      assert.equal(detail.expectedCash, 344_000);
+      assert.equal(detail.countedCash, 340_000);
+      assert.equal(detail.difference, -4_000);
+      assert.equal(detail.explanation, "Short by 4,000");
+      assert.deepEqual(detail.handover, closedResult.handover);
+      assert.deepEqual(detail.cash.cashCollections, { count: 1, total: 50_000 });
+      assert.deepEqual(detail.cash.cashRefunds, { count: 1, total: 9_000 });
+      assert.deepEqual(detail.cash.bankTransferCollections, { count: 1, total: 25_000 });
+      assert.deepEqual(detail.cash.bankTransferRefunds, { count: 0, total: 0 });
+      assert.deepEqual(detail.cash.cashIn, { count: 1, total: 20_000 });
+      assert.deepEqual(detail.cash.cashOut, { count: 1, total: 7_000 });
+      assert.deepEqual(
+        detail.cash.movements.map(({ kind, amount, reason }) => ({ kind, amount, reason })),
+        [
+          { kind: "CASH_IN", amount: 20_000, reason: "Float top-up" },
+          { kind: "CASH_OUT", amount: 7_000, reason: "Ice purchase" },
+        ],
+      );
+
+      const notFound = await getWithCookie(base, "/api/v1/shifts/999999", reportCookie);
+      assert.equal(notFound.status, 404);
+      assert.equal((await notFound.json()).error.code, "SHIFT_NOT_FOUND");
+    },
+  );
+
+  await context.test(
+    "a closed shift without a complete close snapshot falls back to the frozen ledger",
+    async () => {
+      const closedOutside = await readShiftDetailOrFail(base, reportCookie, drawerShift.id);
+      assert.equal(closedOutside.countedCash, 285_000);
+      assert.equal(closedOutside.expectedCash, 285_000);
+      assert.equal(closedOutside.difference, 0);
+      assert.equal(closedOutside.explanation, null);
+      assert.equal(closedOutside.handover, null);
+      assert.deepEqual(closedOutside.cash.cashIn, { count: 1, total: 30_000 });
+      assert.deepEqual(closedOutside.cash.cashOut, { count: 1, total: 10_000 });
+
+      const preservedOnly = await readShiftDetailOrFail(
+        base,
+        reportCookie,
+        drawerShift.previousShiftId!,
+      );
+      assert.equal(preservedOnly.countedCash, 200_000);
+      assert.equal(preservedOnly.expectedCash, 130_000);
+      assert.equal(preservedOnly.difference, 70_000);
+      assert.equal(preservedOnly.handover?.orders.length, 1);
+      assert.equal(preservedOnly.handover?.roomRentals.length, 1);
     },
   );
 });

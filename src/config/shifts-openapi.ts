@@ -1,14 +1,21 @@
 import { z } from "zod";
 import { MAX_SIGNED_INT } from "../common/constants/database-limits.constants.ts";
-import { SHIFTS_MANAGE_PERMISSION } from "../modules/shifts/constants/shifts.constants.ts";
+import { paginatedResponse, paginationParameters } from "../common/pagination.ts";
+import {
+  SHIFTS_MANAGE_PERMISSION,
+  SHIFTS_REPORT_PERMISSION,
+} from "../modules/shifts/constants/shifts.constants.ts";
 import {
   closeShiftSchema,
   currentShiftOutput,
   handoverPreviewOutput,
+  listShiftsQuery,
   openShiftSchema,
   shiftCashMovementInput,
   shiftCashMovementOutput,
   shiftCloseOutput,
+  shiftDetailOutput,
+  shiftHistoryRow,
   shiftOutput,
 } from "../modules/shifts/shifts.schema.ts";
 
@@ -38,6 +45,10 @@ const forbidden = {
   description: `FORBIDDEN requires ${SHIFTS_MANAGE_PERMISSION}. ORIGIN_REJECTED rejects foreign-origin writes.`,
   content: errorContent,
 };
+const reportForbidden = {
+  description: `FORBIDDEN requires ${SHIFTS_REPORT_PERMISSION}.`,
+  content: errorContent,
+};
 const internalError = {
   description: "INTERNAL_ERROR. Details are withheld.",
   content: errorContent,
@@ -50,7 +61,57 @@ const shiftPathId = {
   schema: { type: "integer", minimum: 1, maximum: MAX_SIGNED_INT },
 } as const;
 
+const historyQueryDescriptions = {
+  from: "Inclusive instant bounding the shift's openedAt, with UTC offset and up to millisecond precision.",
+  to: "Exclusive instant bounding the shift's openedAt, with UTC offset, after from.",
+  employeeId: "Filter by the responsible employee ID.",
+  status: "Filter by custody state: OPEN has no close instant, CLOSED has one.",
+  sortBy: "Order by the open instant, the close instant, or the shift ID.",
+  sortOrder: "Direction applied to sortBy; the shift ID breaks ties.",
+  page: "One-based page number.",
+  pageSize: "Number of shifts per page, at most 50.",
+};
+
+const historyQueryParameters = Object.entries({
+  ...listShiftsQuery.shape,
+  ...paginationParameters,
+}).map(([name, schema]) => ({
+  in: "query",
+  name,
+  description: historyQueryDescriptions[name as keyof typeof historyQueryDescriptions],
+  required: false,
+  schema: z.toJSONSchema(schema, { target: "openapi-3.0", io: "input" }),
+}));
+
 export const shiftPaths = {
+  "/api/v1/shifts": {
+    get: {
+      tags: ["Shifts"],
+      summary: "List cashier shift history",
+      description:
+        `Returns a filtered, paginated page of cashier shifts ordered by the allowlisted sort with the shift ID as tie-breaker. ` +
+        `from is inclusive and to is exclusive on openedAt, employeeId filters the responsible employee, and status OPEN or CLOSED ` +
+        `maps to a null or recorded close instant. page defaults to 1 and pageSize to 10 with a maximum of 50; a page past the end ` +
+        `returns no items with the filtered totals. The count and the page rows share one RepeatableRead snapshot and nothing is written. ` +
+        `Requires ${SHIFTS_REPORT_PERMISSION}; it grants no drawer control.`,
+      security: [{ staffCookie: [] }],
+      parameters: historyQueryParameters,
+      responses: {
+        "200": {
+          description: "One page of cashier shift history.",
+          content: jsonContent(paginatedResponse(shiftHistoryRow)),
+        },
+        "400": {
+          description:
+            "INVALID_INPUT. page must be at least 1, pageSize 1..50, from and to must be supported instants with to after from, employeeId a positive integer, status OPEN or CLOSED, sortBy openedAt, closedAt, or id, and sortOrder asc or desc.",
+          content: errorContent,
+        },
+        "401": unauthorized,
+        "403": reportForbidden,
+        "500": internalError,
+      },
+    },
+  },
   "/api/v1/shifts/open": {
     post: {
       tags: ["Shifts"],
@@ -234,6 +295,39 @@ export const shiftPaths = {
         "409": {
           description:
             "SHIFT_ALREADY_CLOSED when the addressed shift is closed with different values. SHIFT_WRITE_CONFLICT when the drawer write lock cannot be acquired in time.",
+          content: errorContent,
+        },
+        "500": internalError,
+      },
+    },
+  },
+  "/api/v1/shifts/{id}": {
+    get: {
+      tags: ["Shifts"],
+      summary: "Read one shift's reconciliation detail",
+      description:
+        `Returns the addressed shift with its responsible employee, predecessor, open and close instants, opening balance, and opening cash adjustment, ` +
+        `plus the succeeded cash collections and refunds, bank-transfer collections and refunds, valid drawer CASH_IN and CASH_OUT totals with their movement rows, ` +
+        `and expectedCash. A closed shift reports countedCash, the signed difference countedCash - expectedCash, its explanation, and the handover summary preserved ` +
+        `on its SHIFT_CLOSED audit row; an open shift reports the live running totals with countedCash, difference, closedAt, and handover as null. ` +
+        `Reads use one consistent snapshot and write nothing. ` +
+        `Requires ${SHIFTS_REPORT_PERMISSION}; it grants no drawer control.`,
+      security: [{ staffCookie: [] }],
+      parameters: [shiftPathId],
+      responses: {
+        "200": {
+          description:
+            "The shift with its reconciliation breakdown and preserved handover for a closed shift.",
+          content: jsonContent(shiftDetailOutput),
+        },
+        "400": {
+          description: "INVALID_INPUT. The path identifier is not a positive 32-bit integer.",
+          content: errorContent,
+        },
+        "401": unauthorized,
+        "403": reportForbidden,
+        "404": {
+          description: "SHIFT_NOT_FOUND. No cashier shift has the requested identifier.",
           content: errorContent,
         },
         "500": internalError,

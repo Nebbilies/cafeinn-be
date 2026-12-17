@@ -1,10 +1,12 @@
 import { ApiError } from "../../common/api-error.ts";
 import { audit } from "../../common/audit/audit.ts";
+import { pageResult } from "../../common/pagination.ts";
 import { transaction, type Transaction } from "../../database/transaction.ts";
 import { authorize } from "../auth/auth.service.ts";
 import {
   CASHIER_SHIFT_ENTITY_TYPE,
   SHIFTS_MANAGE_PERMISSION,
+  SHIFTS_REPORT_PERMISSION,
 } from "./constants/shifts.constants.ts";
 import { openingBalanceFor, readShiftCash, type ShiftCash } from "./shifts.expected-cash.ts";
 import {
@@ -20,7 +22,9 @@ import {
   currentShiftDto,
   drawerMovementDto,
   shiftCloseDto,
+  shiftDetailDto,
   shiftDto,
+  shiftHistoryRowDto,
 } from "./shifts.presenter.ts";
 import {
   createCashierShift,
@@ -28,6 +32,8 @@ import {
   findLatestClosedShift,
   findOpenShift,
   findShiftById,
+  findShiftPage,
+  findShiftReport,
   lockShiftRow,
   markShiftClosed,
   type ShiftRecord,
@@ -39,6 +45,7 @@ import {
   type PendingHandoverDto,
   type ShiftCashMovementInput,
   type ShiftClosedDetailsDto,
+  type ShiftHistoryQuery,
 } from "./shifts.schema.ts";
 import { acquireShiftWriteLock } from "./shifts.write-lock.ts";
 
@@ -164,6 +171,20 @@ function normalizedShiftExplanation(value: string | undefined) {
   return trimmed.length === 0 ? null : trimmed;
 }
 
+/**
+ * The reconciliation a close preserved, plus the handover summary whenever the
+ * snapshot carries one. A shift closed outside the close endpoint, or a partial
+ * snapshot, leaves the frozen ledger as the only available evidence.
+ */
+async function findShiftCloseEvidence(tx: Transaction, shiftId: number) {
+  const details = (await findShiftClosedAuditDetails(tx, shiftId))?.details;
+  const stored = shiftClosedDetails.safeParse(details);
+  return {
+    reconciliation: stored.success ? stored.data : null,
+    handover: preservedHandoverDto(details),
+  };
+}
+
 function shiftClosedDetailsPayload(
   shift: ShiftRecord,
   cash: ShiftCash,
@@ -209,10 +230,8 @@ async function replayShiftClose(
   ) {
     throw new ApiError(409, "SHIFT_ALREADY_CLOSED");
   }
-  const stored = shiftClosedDetails.safeParse(
-    (await findShiftClosedAuditDetails(tx, shift.id))?.details,
-  );
-  if (stored.success) return shiftCloseDto(shift, stored.data);
+  const stored = await findShiftCloseEvidence(tx, shift.id);
+  if (stored.reconciliation) return shiftCloseDto(shift, stored.reconciliation);
   // A shift closed outside this endpoint has no snapshot; the frozen ledger and
   // the live pending work are the only available evidence.
   const cash = await readShiftCash(tx, shift);
@@ -298,4 +317,38 @@ export function closeShift(token: string, shiftId: number, input: CloseShiftInpu
     }
     return writeShiftClose(tx, shift, actor.id, input.countedCash, explanation);
   });
+}
+
+/**
+ * Paginated cashier shift history for reporting staff. Authorization and the
+ * session refresh complete before the read, then one `RepeatableRead`
+ * transaction reads the count and the page rows from a single snapshot. Filters
+ * and the allowlisted sort run in the data store before paging, and the ID
+ * tie-breaker keeps consecutive pages stable. This grants no drawer control.
+ */
+export async function listShiftHistory(token: string, query: ShiftHistoryQuery) {
+  await transaction((tx) => authorize(tx, token, SHIFTS_REPORT_PERMISSION));
+  const { rows, count } = await transaction(
+    (tx) => findShiftPage(tx, query),
+    "RepeatableRead",
+  );
+  return pageResult(rows.map(shiftHistoryRowDto), query, count);
+}
+
+/**
+ * One shift's reconciliation detail. A closed shift reports the expected cash
+ * and the handover preserved by its close snapshot; an open shift reports the
+ * live running totals with null close fields and no handover. Reads use one
+ * consistent snapshot and write nothing.
+ */
+export async function readShiftReportDetail(token: string, shiftId: number) {
+  await transaction((tx) => authorize(tx, token, SHIFTS_REPORT_PERMISSION));
+  return transaction(async (tx) => {
+    const row = await findShiftReport(tx, shiftId);
+    if (row === null) throw new ApiError(404, "SHIFT_NOT_FOUND");
+    const cash = await readShiftCash(tx, row);
+    if (row.closedAt === null) return shiftDetailDto(row, cash, null, null);
+    const evidence = await findShiftCloseEvidence(tx, row.id);
+    return shiftDetailDto(row, cash, evidence.reconciliation, evidence.handover);
+  }, "RepeatableRead");
 }

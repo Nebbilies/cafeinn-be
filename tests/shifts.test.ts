@@ -3,26 +3,36 @@ import test from "node:test";
 import { createApp } from "../src/app.ts";
 import { ApiError } from "../src/common/api-error.ts";
 import { authorize } from "../src/modules/auth/auth.service.ts";
-import { SHIFTS_MANAGE_PERMISSION } from "../src/modules/shifts/constants/shifts.constants.ts";
+import {
+  SHIFTS_MANAGE_PERMISSION,
+  SHIFTS_REPORT_PERMISSION,
+} from "../src/modules/shifts/constants/shifts.constants.ts";
 import {
   closeShiftSchema,
   currentShiftOutput,
   handoverPreviewOutput,
+  listShiftsQuery,
   openShiftSchema,
   shiftCashMovementInput,
   shiftCashMovementOutput,
   shiftCloseOutput,
+  shiftDetailOutput,
+  shiftHistoryOutput,
   shiftOutput,
 } from "../src/modules/shifts/shifts.schema.ts";
 import { fakeAuthTx, staff } from "./support/auth-fixture.ts";
 import {
   expectForeignOriginRejected,
   expectInvalidBodies,
+  expectInvalidQueries,
   expectStaffSessionRequired,
+  openApiParameters,
   openApiStaffOnlyOperations,
 } from "./support/http-contract.ts";
 import { serve } from "./support/http-fixture.ts";
 
+const listPath = "/api/v1/shifts";
+const detailPath = "/api/v1/shifts/7";
 const openPath = "/api/v1/shifts/open";
 const movementPath = "/api/v1/shifts/current/cash-movements";
 const currentPath = "/api/v1/shifts/current";
@@ -184,14 +194,41 @@ const validClose = {
   handover: pendingHandover,
 };
 
-test("anonymous shift opens require a staff session and are never cached", async (context) => {
+const validHistoryRow = {
+  ...validClose.shift,
+  employee: { id: validShift.employeeId, fullName: "Floor Staff" },
+  status: "CLOSED",
+};
+
+const validHistoryPage = {
+  items: [validHistoryRow],
+  pagination: { page: 1, pageSize: 10, totalItems: 1, totalPages: 1 },
+};
+
+const validDetail = {
+  shift: validClose.shift,
+  employee: { id: validShift.employeeId, fullName: "Floor Staff" },
+  expectedCash: 60_000,
+  countedCash: 60_000,
+  difference: 0,
+  explanation: null,
+  cash: validCurrentShift.cash,
+  handover: pendingHandover,
+};
+
+// Every shift path, including the list and detail reads, answers 401 before any
+// identifier parsing. The static /current and /handover-preview handlers are
+// proven ahead of /:id by the shift history reads in the database suite.
+test("anonymous shift endpoints require a staff session and are never cached", async (context) => {
   const base = await serve(createApp(), context);
   await expectStaffSessionRequired(base, [
     ["POST", openPath, { openingCashAdjustment: 0 }],
     ["POST", openPath, undefined],
     ["POST", movementPath, validMovementBody],
+    ["GET", listPath, undefined],
     ["GET", currentPath, undefined],
     ["GET", previewPath, undefined],
+    ["GET", detailPath, undefined],
     ["POST", closePath, { countedCash: 0 }],
     ["POST", closePath, undefined],
   ] as const);
@@ -368,7 +405,6 @@ test("OpenAPI documents the shift open path, schemas, security, and error codes"
   assert.match(operation.responses["409"].description, /SHIFT_WRITE_CONFLICT/);
 
   assert.equal(document.paths["/api/v1/shifts/close"], undefined);
-  assert.equal(document.paths["/api/v1/shifts/{id}"], undefined);
   assert.ok(document.tags.some((tag: { name: string }) => tag.name === "Shifts"));
   assert.equal((await fetch(base + "/api-docs/")).status, 200);
 });
@@ -553,5 +589,204 @@ test("OpenAPI documents the shift close path, schemas, security, and error codes
   assert.match(operation.responses["404"].description, /SHIFT_NOT_FOUND/);
   assert.match(operation.responses["409"].description, /SHIFT_ALREADY_CLOSED/);
   assert.match(operation.responses["409"].description, /SHIFT_WRITE_CONFLICT/);
+  assert.equal((await fetch(base + "/api-docs/")).status, 200);
+});
+
+test("shift history rejects invalid pagination, filters, sort, and identifiers", async (context) => {
+  const base = await serve(createApp(), context);
+  await expectInvalidQueries(
+    base,
+    listPath,
+    [
+      "page=0",
+      "page=-1",
+      "page=1.5",
+      "page=abc",
+      "pageSize=0",
+      "pageSize=51",
+      "pageSize=abc",
+      "page=2147483647&pageSize=50",
+      "from=not-an-instant",
+      "to=not-an-instant",
+      "from=2026-12-18T00:00:00.000Z&to=2026-12-17T00:00:00.000Z",
+      "from=2026-12-17T00:00:00.000Z&to=2026-12-17T00:00:00.000Z",
+      "employeeId=0",
+      "employeeId=abc",
+      "status=PAID",
+      "sortBy=employeeId",
+      "sortOrder=sideways",
+      "unexpected=1",
+    ],
+    sessionCookie,
+  );
+
+  const invalidPaths = [
+    "/api/v1/shifts/0",
+    "/api/v1/shifts/not-a-number",
+    "/api/v1/shifts/2147483648",
+  ];
+  await Promise.all(
+    invalidPaths.map(async (path) => {
+      const response = await fetch(base + path, { headers: { cookie: sessionCookie } });
+      assert.equal(response.status, 400, path);
+      assert.equal((await response.json()).error.code, "INVALID_INPUT", path);
+    }),
+  );
+});
+
+test("the shift history query defaults to the newest opened shift on one page", () => {
+  assert.deepEqual(listShiftsQuery.parse({}), {
+    page: 1,
+    pageSize: 10,
+    sortBy: "openedAt",
+    sortOrder: "desc",
+  });
+  assert.deepEqual(
+    listShiftsQuery.parse({
+      page: "3",
+      pageSize: "50",
+      from: "2026-12-17T00:00:00.000Z",
+      to: "2026-12-18T00:00:00.000Z",
+      employeeId: "3",
+      status: "OPEN",
+      sortBy: "closedAt",
+      sortOrder: "asc",
+    }),
+    {
+      page: 3,
+      pageSize: 50,
+      from: "2026-12-17T00:00:00.000Z",
+      to: "2026-12-18T00:00:00.000Z",
+      employeeId: "3",
+      status: "OPEN",
+      sortBy: "closedAt",
+      sortOrder: "asc",
+    },
+  );
+  for (const invalid of [
+    { page: "0" },
+    { pageSize: "51" },
+    { from: "2026-12-18T00:00:00.000Z", to: "2026-12-17T00:00:00.000Z" },
+    { employeeId: "0" },
+    { status: "PAID" },
+    { sortBy: "employeeId" },
+    { sortOrder: "sideways" },
+  ]) {
+    assert.equal(listShiftsQuery.safeParse(invalid).success, false, JSON.stringify(invalid));
+  }
+});
+
+test("the shift history and detail responses expose the reporting shape", () => {
+  assert.equal(shiftHistoryOutput.safeParse(validHistoryPage).success, true);
+  assert.equal(
+    shiftHistoryOutput.safeParse({
+      items: [
+        { ...validHistoryRow, closedAt: null, countedCash: null, status: "OPEN" },
+      ],
+      pagination: { page: 2, pageSize: 10, totalItems: 11, totalPages: 2 },
+    }).success,
+    true,
+  );
+  for (const invalid of [
+    { ...validHistoryPage, items: [{ ...validHistoryRow, status: "DRAWER" }] },
+    { ...validHistoryPage, items: [{ ...validHistoryRow, employee: { id: 3 } }] },
+    { ...validHistoryPage, items: [{ ...validHistoryRow, extra: true }] },
+    { ...validHistoryPage, pagination: { ...validHistoryPage.pagination, totalPages: -1 } },
+  ]) {
+    assert.equal(shiftHistoryOutput.safeParse(invalid).success, false, JSON.stringify(invalid));
+  }
+
+  assert.equal(shiftDetailOutput.safeParse(validDetail).success, true);
+  assert.equal(
+    shiftDetailOutput.safeParse({
+      ...validDetail,
+      shift: validShift,
+      expectedCash: 0,
+      countedCash: null,
+      difference: null,
+      handover: null,
+    }).success,
+    true,
+  );
+  for (const invalid of [
+    { ...validDetail, difference: 1.5 },
+    { ...validDetail, countedCash: -1 },
+    { ...validDetail, handover: { orders: [{ id: 1 }] } },
+    { ...validDetail, cash: { ...validDetail.cash, movements: [{}] } },
+    { ...validDetail, employee: { id: 3, fullName: "Floor Staff", role: "ADMIN" } },
+    { ...validDetail, extra: true },
+  ]) {
+    assert.equal(shiftDetailOutput.safeParse(invalid).success, false, JSON.stringify(invalid));
+  }
+});
+
+test("shift history requires reports.read and grants no drawer control", async () => {
+  const denied = fakeAuthTx(staff([SHIFTS_MANAGE_PERMISSION]));
+  await assert.rejects(
+    () => authorize(denied.tx, "a".repeat(64), SHIFTS_REPORT_PERMISSION),
+    (error: unknown) =>
+      error instanceof ApiError && error.status === 403 && error.code === "FORBIDDEN",
+  );
+  assert.deepEqual(denied.refreshes, [], "a denied read grants no session refresh");
+
+  const allowed = fakeAuthTx(staff([SHIFTS_REPORT_PERMISSION]));
+  const actor = await authorize(allowed.tx, "a".repeat(64), SHIFTS_REPORT_PERMISSION);
+  assert.equal(actor.id, 7);
+  assert.equal(allowed.refreshes.length, 1);
+});
+
+test("OpenAPI documents the shift history list and detail paths", async (context) => {
+  const base = await serve(createApp(), context);
+  const document = await (await fetch(base + "/api-docs.json")).json();
+
+  const listed = openApiStaffOnlyOperations(document, listPath, ["get"]).get;
+  assert.match(listed.description, /reports\.read/);
+  const parameters = openApiParameters(listed);
+  assert.equal(parameters.page.default, 1);
+  assert.equal(parameters.pageSize.default, 10);
+  assert.equal(parameters.pageSize.maximum, 50);
+  assert.equal(parameters.sortBy.default, "openedAt");
+  assert.equal(parameters.sortOrder.default, "desc");
+  assert.deepEqual(parameters.status.enum, ["OPEN", "CLOSED"]);
+  assert.deepEqual(parameters.sortBy.enum, ["openedAt", "closedAt", "id"]);
+  assert.deepEqual(parameters.sortOrder.enum, ["asc", "desc"]);
+  assert.equal(parameters.employeeId.type, "string");
+  for (const status of [400, 401, 403, 500]) {
+    assert.ok(listed.responses[status], String(status));
+  }
+  assert.match(listed.responses["403"].description, /reports\.read/);
+  const page = listed.responses["200"].content["application/json"].schema;
+  assert.ok(page.required.includes("items"));
+  assert.ok(page.required.includes("pagination"));
+  assert.deepEqual(page.properties.items.items.properties.status.enum, ["OPEN", "CLOSED"]);
+
+  const detail = openApiStaffOnlyOperations(document, "/api/v1/shifts/{id}", ["get"]).get;
+  assert.match(detail.description, /reports\.read/);
+  assert.deepEqual(detail.parameters, [
+    {
+      in: "path",
+      name: "id",
+      required: true,
+      schema: { type: "integer", minimum: 1, maximum: 2_147_483_647 },
+    },
+  ]);
+  for (const status of [400, 401, 403, 404, 500]) {
+    assert.ok(detail.responses[status], String(status));
+  }
+  assert.match(detail.responses["404"].description, /SHIFT_NOT_FOUND/);
+  const found = detail.responses["200"].content["application/json"].schema;
+  assert.equal(found.additionalProperties, false);
+  for (const field of [
+    "shift",
+    "employee",
+    "expectedCash",
+    "countedCash",
+    "difference",
+    "explanation",
+    "cash",
+    "handover",
+  ]) {
+    assert.ok(found.required.includes(field), field);
+  }
   assert.equal((await fetch(base + "/api-docs/")).status, 200);
 });
