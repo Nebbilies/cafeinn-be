@@ -10,7 +10,33 @@ import {
   type MaintenanceBookingRow,
   updateRoomBookingRoomRecord,
 } from './bookings.repository.ts';
-import { maintenanceCancellationReason } from './bookings.schema.ts';
+import { bookingCancellationReason } from './bookings.schema.ts';
+
+export {
+  holdCutoff,
+  isEffectiveHold,
+  readBookingPolicy,
+  type BookingPolicy,
+  type BookingHoldClock,
+} from './bookings.policy.ts';
+
+export {
+  createHeldRoomBooking,
+  type CreatedRoomBooking,
+  type RoomBookingCreation,
+} from './bookings.creation.ts';
+
+export {
+  cancelHeldBooking,
+  releaseDueHeldBooking,
+  releaseDueHeldBookings,
+  releaseExpiredHeldBookingsForRoom,
+  type BookingTransition,
+} from './bookings.lifecycle.ts';
+
+export { bookingCodeFor } from './utils/booking-code.ts';
+
+export { ROOM_BOOKING_HASH_PREFIX } from './bookings.online.constants.ts';
 
 export type HeldBookingMaintenanceSummary = {
   id: number;
@@ -38,13 +64,14 @@ function toMaintenanceSummary(
   };
 }
 
-/** Lists HELD bookings whose scheduled checkout has not passed. */
+/** Lists HELD bookings that still hold their room: unexpired and inside the configured hold grace. */
 export async function listUnexpiredHeldBookings(
   tx: Transaction,
   roomId: number,
   now: Date,
+  holdGraceMinutes?: number,
 ): Promise<HeldBookingMaintenanceSummary[]> {
-  const rows = await listUnexpiredHeldBookingRows(tx, roomId, now);
+  const rows = await listUnexpiredHeldBookingRows(tx, roomId, now, holdGraceMinutes);
   return rows.map(toMaintenanceSummary);
 }
 
@@ -97,7 +124,7 @@ export async function cancelHeldBookingForMaintenance(
     actorId: number;
   },
 ): Promise<HeldBookingMaintenanceSummary> {
-  const reason = maintenanceCancellationReason.parse(input.reason);
+  const reason = bookingCancellationReason.parse(input.reason);
   const booking = await findRoomBookingForMaintenance(tx, input.bookingId);
   if (booking?.status !== 'HELD') {
     throw new ApiError(409, 'BOOKING_NOT_RESOLVABLE');

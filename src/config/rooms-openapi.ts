@@ -4,8 +4,8 @@ import {
   paginationParameters,
 } from '../common/pagination.ts';
 import { calendarDate } from '../common/schemas/calendar-date.schema.ts';
+import { BOOKING_CODE_PATTERN } from '../modules/bookings/bookings.constants.ts';
 import {
-  BOOKING_CODE_PATTERN,
   MAX_DURATION_MINUTES,
   MAX_HOURLY_RATE,
   MAX_ROOM_AMENITIES_LENGTH,
@@ -32,6 +32,7 @@ import {
   roomAvailabilityParameters,
   roomListParameters,
 } from '../modules/rooms/rooms.schema.ts';
+import { queryParameters } from './openapi-helpers.ts';
 
 const roomOutput = z.object({
   id: z.int(),
@@ -105,7 +106,7 @@ const roomAvailabilityWindowOutput = z.object({
   endsAt: z.iso.datetime(),
 });
 
-const roomEstimateOutput = z.object({
+export const roomEstimateOutput = z.object({
   amount: z.int().min(0),
   billableMinutes: z.int().min(0),
   roundingMinutes: z.int().min(MIN_DURATION_MINUTES).max(MAX_DURATION_MINUTES),
@@ -219,20 +220,6 @@ function content(schema: z.ZodType, io: 'input' | 'output' = 'output') {
   };
 }
 
-function queryParameters(
-  fields: Record<string, z.ZodType>,
-  descriptions: Record<string, string>,
-  requiredNames: readonly string[] = [],
-) {
-  return Object.entries(fields).map(([name, schema]) => ({
-    in: 'query',
-    name,
-    required: requiredNames.includes(name),
-    description: descriptions[name],
-    schema: z.toJSONSchema(schema, { target: 'openapi-3.0', io: 'input' }),
-  }));
-}
-
 const roomIdParameter = {
   in: 'path',
   name: 'id',
@@ -280,6 +267,7 @@ const maintenanceImpactErrorDescriptions: Record<number, string> = {
   401: 'Authentication session required or expired (SESSION_REQUIRED).',
   403: `Missing ${ROOMS_MANAGE_PERMISSION} permission (FORBIDDEN).`,
   404: 'Study room not found (ROOM_NOT_FOUND).',
+  500: 'A stored booking policy value is invalid (BOOKING_POLICY_INVALID).',
 };
 
 const enterMaintenanceErrorDescriptions: Record<number, string> = {
@@ -289,6 +277,7 @@ const enterMaintenanceErrorDescriptions: Record<number, string> = {
   404: 'Study room not found (ROOM_NOT_FOUND).',
   409: 'Room already in maintenance (ROOM_ALREADY_IN_MAINTENANCE), resolution set out of sync (ROOM_MAINTENANCE_PLAN_CHANGED), active rental or unclosed checked-in booking (ROOM_IN_USE), booking no longer resolvable (BOOKING_NOT_RESOLVABLE), target room capacity exceeded (ROOM_CAPACITY_EXCEEDED), or target slot conflict (BOOKING_SLOT_TAKEN).',
   422: 'Target study room is missing, deleted, or in maintenance (ROOM_UNAVAILABLE).',
+  500: 'A stored booking policy value is invalid (BOOKING_POLICY_INVALID).',
 };
 
 const exitMaintenanceErrorDescriptions: Record<number, string> = {
@@ -302,7 +291,7 @@ const exitMaintenanceErrorDescriptions: Record<number, string> = {
 const publicRoomAvailabilityErrorDescriptions: Record<number, string> = {
   400: 'Missing, malformed, past, partial, unaligned, reversed, out-of-hours, or out-of-range query parameter, or an unknown query parameter (INVALID_INPUT).',
   429: 'Too many anonymous availability requests from this caller within the current minute (RATE_LIMITED).',
-  500: 'A stored room rounding policy value is invalid (ROOM_POLICY_INVALID).',
+  500: 'A stored room rounding policy value (ROOM_POLICY_INVALID) or booking policy value (BOOKING_POLICY_INVALID) is invalid.',
 };
 
 const staffRoomAvailabilityErrorDescriptions: Record<number, string> = {
@@ -350,7 +339,7 @@ export const roomPaths = {
       tags: ['Rooms'],
       summary: 'List study-room availability',
       description:
-        'Returns one page of active study rooms that seat the party for the requested Asia/Ho_Chi_Minh opening day, each with its 32 half-hour availability cells from 07:00 to 23:00. The envelope echoes the opening hours (`opensAt`, `closesAt`), the slot width in minutes (`slotMinutes`), and the booking horizon (`bookingWindow`) as Asia/Ho_Chi_Minh dates from today through the last bookable day. Anonymous callers are allowed, the response is private and must not be stored, and availability is confirmed only when a booking is created. Occupant contacts and booking or rental identifiers never appear. Requests are rate-limited per caller address and return 429 RATE_LIMITED once the anonymous budget for the current minute is exhausted.',
+        'Returns one page of active study rooms that seat the party for the requested Asia/Ho_Chi_Minh opening day, each with its 32 half-hour availability cells from 07:00 to 23:00. The envelope echoes the opening hours (`opensAt`, `closesAt`), the slot width in minutes (`slotMinutes`), and the booking horizon (`bookingWindow`) as Asia/Ho_Chi_Minh dates from today through the last bookable day. A held booking blocks its room until the booked start plus the configured hold grace (`bookings.hold_grace_minutes`, 45 minutes by default); a hold past that instant no longer blocks even before its status changes. Anonymous callers are allowed, the response is private and must not be stored, and availability is confirmed only when a booking is created. Occupant contacts and booking or rental identifiers never appear. Requests are rate-limited per caller address and return 429 RATE_LIMITED once the anonymous budget for the current minute is exhausted.',
       security: [],
       parameters: queryParameters(
         { ...paginationParameters, ...roomAvailabilityParameters },
@@ -378,7 +367,7 @@ export const roomPaths = {
     get: {
       tags: ['Rooms'],
       summary: 'List study-room availability for staff',
-      description: `Returns the same availability calendar as the public lookup for counter and assisted-booking use: one page of active study rooms that seat the party for the requested Asia/Ho_Chi_Minh opening day, each with its 32 half-hour cells from 07:00 to 23:00, plus the same opening hours, slot width, and booking horizon in the envelope. Past opening days and past window starts are accepted for review. Requires ${ROOMS_MANAGE_PERMISSION} or sales.manage. Each room adds \`busyIntervals\` with the occupying stays: held bookings, checked-in stays, and active rentals. Each interval carries \`status\` (HELD or IN_USE); a stay that came from a booking also carries \`bookingId\` with its counter-readable \`bookingCode\` (DP plus the zero-padded booking ID). Intervals are ordered by start time then stay ID. A checked-in booking with an active rental appears once, as the rental. Walk-in rentals without their own contact fall back to the linked booking contact. The response is private and must not be stored, and availability is confirmed only when a booking is created. Requests are rate-limited per caller address on a separate staff budget and return 429 RATE_LIMITED once the budget for the current minute is exhausted.`,
+      description: `Returns the same availability calendar as the public lookup for counter and assisted-booking use: one page of active study rooms that seat the party for the requested Asia/Ho_Chi_Minh opening day, each with its 32 half-hour cells from 07:00 to 23:00, plus the same opening hours, slot width, and booking horizon in the envelope. Past opening days and past window starts are accepted for review. A held booking blocks its room only until the booked start plus the configured hold grace. Requires ${ROOMS_MANAGE_PERMISSION} or sales.manage. Each room adds \`busyIntervals\` with the occupying stays: held bookings, checked-in stays, and active rentals. Each interval carries \`status\` (HELD or IN_USE); a stay that came from a booking also carries \`bookingId\` with its counter-readable \`bookingCode\` (DP plus the zero-padded booking ID). Intervals are ordered by start time then stay ID. A checked-in booking with an active rental appears once, as the rental. Walk-in rentals without their own contact fall back to the linked booking contact. The response is private and must not be stored, and availability is confirmed only when a booking is created. Requests are rate-limited per caller address on a separate staff budget and return 429 RATE_LIMITED once the budget for the current minute is exhausted.`,
       security: [{ staffCookie: [] }],
       parameters: queryParameters(
         { ...paginationParameters, ...roomAvailabilityParameters },
@@ -491,7 +480,7 @@ export const roomPaths = {
     get: {
       tags: ['Rooms'],
       summary: 'Preview room maintenance impact',
-      description: `Lists HELD bookings whose scheduled checkout has not passed and active rentals for immediate maintenance. Affected bookings without an email include a manual contact phone. Requires ${ROOMS_MANAGE_PERMISSION}.`,
+      description: `Lists HELD bookings that still hold the room: the scheduled checkout has not passed and the booked start plus the configured hold grace lies in the future. Active rentals for immediate maintenance are listed beside them. Affected bookings without an email include a manual contact phone. Requires ${ROOMS_MANAGE_PERMISSION}.`,
       security: [{ staffCookie: [] }],
       parameters: [roomIdParameter],
       responses: {
@@ -499,7 +488,9 @@ export const roomPaths = {
           description: 'Affected bookings and active rentals.',
           content: content(maintenanceImpactOutput),
         },
-        ...errorResponses([400, 401, 403, 404], maintenanceImpactErrorDescriptions),
+        ...errorResponses([400, 401, 403, 404, 500], maintenanceImpactErrorDescriptions, {
+          500: { error: { code: 'BOOKING_POLICY_INVALID', message: 'BOOKING_POLICY_INVALID' } },
+        }),
       },
     },
   },
@@ -507,7 +498,7 @@ export const roomPaths = {
     post: {
       tags: ['Rooms'],
       summary: 'Enter study room maintenance',
-      description: `Closes the room immediately until an Admin reopens it. Requires one TRANSFER or CANCEL resolution per unexpired HELD booking. Active rentals and unclosed check-ins block the operation. Customer emails are sent after commit. Delivery failures are logged and leave the committed result intact. The 200 response lists bookings without an email for manual contact. Requires ${ROOMS_MANAGE_PERMISSION}.`,
+      description: `Closes the room immediately until an Admin reopens it. Requires one TRANSFER or CANCEL resolution per HELD booking that still holds the room: the scheduled checkout has not passed and the booked start plus the configured hold grace lies in the future. Active rentals and unclosed check-ins block the operation. Customer emails are sent after commit. Delivery failures are logged and leave the committed result intact. The 200 response lists bookings without an email for manual contact. Requires ${ROOMS_MANAGE_PERMISSION}.`,
       security: [{ staffCookie: [] }],
       parameters: [roomIdParameter],
       requestBody: {
@@ -529,8 +520,9 @@ export const roomPaths = {
             },
           },
         },
-        ...errorResponses([400, 401, 403, 404, 409, 422], enterMaintenanceErrorDescriptions, {
+        ...errorResponses([400, 401, 403, 404, 409, 422, 500], enterMaintenanceErrorDescriptions, {
           409: { error: { code: 'ROOM_MAINTENANCE_PLAN_CHANGED', message: 'ROOM_MAINTENANCE_PLAN_CHANGED' } },
+          500: { error: { code: 'BOOKING_POLICY_INVALID', message: 'BOOKING_POLICY_INVALID' } },
         }),
       },
     },

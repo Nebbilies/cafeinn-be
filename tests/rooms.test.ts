@@ -434,6 +434,17 @@ test('OpenAPI documents all study-room endpoints with staff cookie security and 
     assert.match(enterConflictDescription, new RegExp(code));
   }
 
+  for (const operation of [
+    document.paths['/api/v1/rooms/{id}/maintenance-impact'].get,
+    document.paths['/api/v1/rooms/{id}/enter-maintenance'].post,
+  ]) {
+    assert.match(operation.responses['500'].description, /BOOKING_POLICY_INVALID/);
+    assert.equal(
+      operation.responses['500'].content['application/json'].example.error.code,
+      'BOOKING_POLICY_INVALID',
+    );
+  }
+
   const uiResponse = await fetch(`${base}/api-docs/`);
   assert.equal(uiResponse.status, 200);
 });

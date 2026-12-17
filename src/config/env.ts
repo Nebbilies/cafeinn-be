@@ -45,6 +45,7 @@ const environmentSchema = z.object({
   RECOVERY_SECRET: z.string().min(32).optional(),
   EVENT_INVITATION_SECRET: z.string().min(32).optional(),
   EVENT_BOOKING_SECRET: z.string().min(32).optional(),
+  ROOM_BOOKING_SECRET: z.string().min(32).optional(),
   EVENT_BOOKING_ORIGIN: trustedOriginSchema.optional(),
   PUBLIC_APP_ORIGIN: trustedOriginSchema.optional(),
   ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT_PER_MINUTE: perMinuteLimitSchema.default(

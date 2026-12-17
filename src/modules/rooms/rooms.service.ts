@@ -7,14 +7,17 @@ import { pageResult } from '../../common/pagination.ts';
 import { type Transaction, transaction } from '../../database/transaction.ts';
 import { authorize, authorizeAnyOf } from '../auth/auth.service.ts';
 import {
+  bookingCodeFor,
   cancelHeldBookingForMaintenance,
   type HeldBookingMaintenanceSummary,
   listUnexpiredHeldBookings,
   lockBookings,
+  readBookingPolicy,
+  releaseExpiredHeldBookingsForRoom,
+  type BookingHoldClock,
   transferHeldBookingForMaintenance,
 } from '../bookings/bookings.public.ts';
 import {
-  bookingCodeFor,
   ROOM_AVAILABILITY_ADVISORY_NOTE,
   ROOM_AVAILABILITY_EMPTY_MESSAGE,
   ROOM_AVAILABILITY_PERMISSIONS,
@@ -639,6 +642,7 @@ async function applyMaintenanceResolution(
   actorId: number,
   resolution: MaintenanceResolutionInput,
   booking: HeldBookingMaintenanceSummary,
+  clock: BookingHoldClock,
 ): Promise<MaintenanceNotificationItem> {
   if (resolution.action === 'CANCEL') {
     await cancelHeldBookingForMaintenance(tx, {
@@ -665,13 +669,10 @@ async function applyMaintenanceResolution(
   assertRoomServiceable(targetRoom);
   assertRoomCapacity(targetRoom, booking.guestCount);
 
-  const conflict = await hasHalfOpenTargetConflict(
-    tx,
-    targetRoom.id,
-    { start: booking.expectedCheckinAt, end: booking.expectedCheckoutAt },
-    booking.id,
-  );
+  const interval = { start: booking.expectedCheckinAt, end: booking.expectedCheckoutAt };
+  const conflict = await hasHalfOpenTargetConflict(tx, targetRoom.id, interval, booking.id, clock);
   if (conflict) throw new ApiError(409, 'BOOKING_SLOT_TAKEN');
+  await releaseExpiredHeldBookingsForRoom(tx, { roomId: targetRoom.id, interval, actorId, ...clock });
 
   await transferHeldBookingForMaintenance(tx, {
     bookingId: booking.id,
@@ -707,6 +708,7 @@ async function applyMaintenanceResolutions(
   actorId: number,
   resolutions: readonly MaintenanceResolutionInput[],
   affectedById: ReadonlyMap<number, HeldBookingMaintenanceSummary>,
+  clock: BookingHoldClock,
 ) {
   const notifications: MaintenanceNotificationItem[] = [];
   const manualContacts: ManualMaintenanceContact[] = [];
@@ -714,7 +716,7 @@ async function applyMaintenanceResolutions(
     const booking = affectedById.get(resolution.bookingId);
     if (!booking) throw new ApiError(409, 'ROOM_MAINTENANCE_PLAN_CHANGED');
     // Sequential execution is required so later transfers see earlier in-batch transfers on the same transaction.
-    const item = await applyMaintenanceResolution(tx, sourceRoom, actorId, resolution, booking); // NOSONAR
+    const item = await applyMaintenanceResolution(tx, sourceRoom, actorId, resolution, booking, clock); // NOSONAR
     const phone = manualContactPhone(booking);
     if (phone === null) {
       notifications.push(item);
@@ -734,15 +736,16 @@ async function lockAndVerifyAffectedBookings(
   tx: Transaction,
   roomId: number,
   resolutions: readonly MaintenanceResolutionInput[],
+  clock: BookingHoldClock,
 ): Promise<Map<number, HeldBookingMaintenanceSummary>> {
-  const now = new Date();
-  const initialAffected = await listUnexpiredHeldBookings(tx, roomId, now);
+  const { now, holdGraceMinutes } = clock;
+  const initialAffected = await listUnexpiredHeldBookings(tx, roomId, now, holdGraceMinutes);
   await lockBookings(tx, [
     ...initialAffected.map((booking) => booking.id),
     ...resolutions.map((resolution) => resolution.bookingId),
   ]);
 
-  const affected = await listUnexpiredHeldBookings(tx, roomId, now);
+  const affected = await listUnexpiredHeldBookings(tx, roomId, now, holdGraceMinutes);
   const affectedById = new Map(affected.map((booking) => [booking.id, booking]));
   const matches =
     affectedById.size === resolutions.length &&
@@ -783,14 +786,35 @@ export async function enterMaintenance(
       throw new ApiError(409, 'ROOM_IN_USE');
     }
 
-    const affectedById = await lockAndVerifyAffectedBookings(tx, id, input.resolutions);
+    const now = new Date();
+    const { holdGraceMinutes } = await readBookingPolicy(tx);
+    const clock = { now, holdGraceMinutes };
+    const affectedById = await lockAndVerifyAffectedBookings(
+      tx,
+      id,
+      input.resolutions,
+      clock,
+    );
     const contacts = await applyMaintenanceResolutions(
       tx,
       sourceRoom,
       actor.id,
       input.resolutions,
       affectedById,
+      clock,
     );
+    const released = await releaseExpiredHeldBookingsForRoom(tx, {
+      roomId: id,
+      ...clock,
+      actorId: actor.id,
+    });
+    if (
+      released.some(
+        ({ booking, applied }) => !applied && booking.status === 'HELD',
+      )
+    ) {
+      throw new ApiError(409, 'ROOM_MAINTENANCE_PLAN_CHANGED');
+    }
 
     await updateStudyRoomStatusRecord(tx, id, 'MAINTENANCE');
     await audit(tx, {

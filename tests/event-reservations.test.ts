@@ -1,14 +1,52 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createApp } from "../src/app.ts";
+import type { Transaction } from "../src/database/transaction.ts";
 import { Prisma } from "../src/generated/prisma/client.ts";
 import { isMysqlLockConflict } from "../src/database/mysql-lock-conflict.ts";
 import { normalizePhone } from "../src/common/utils/phone.ts";
+import { ROOM_BOOKING_HASH_PREFIX } from "../src/modules/bookings/bookings.online.constants.ts";
+import { lockLatestChallenge } from "../src/modules/event-reservations/event-booking-verification.repository.ts";
 import { bookingCode, bookingCodeInput } from "../src/modules/event-reservations/event-reservations.public.ts";
 import { cancellationBlock } from "../src/modules/event-reservations/event-reservations.policy.ts";
 import { guestLookup } from "../src/modules/event-reservations/event-reservations.schema.ts";
 import { expectForeignOriginRejected, expectInvalidBodies, expectStaffSessionRequired, openApiStaffOnlyOperations } from "./support/http-contract.ts";
 import { serve } from "./support/http-fixture.ts";
+
+type StoredChallenge = {
+  id: number;
+  recipientEmail: string;
+  codeHash: string;
+  createdAt: Date;
+};
+
+/**
+ * In-memory stand-in for the single `verification_codes` lock statement under test. It applies
+ * the email filter and honors a room-domain exclusion only when the statement carries it, so a
+ * missing or inverted clause surfaces as a wrong returned challenge.
+ */
+function verificationTx(rows: readonly StoredChallenge[]) {
+  const statements: { sql: string; values: unknown[] }[] = [];
+  const tx = {
+    $queryRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
+      const sql = strings.join("?");
+      statements.push({ sql, values });
+      const [email] = values as [string];
+      let latest: StoredChallenge | undefined;
+      for (const row of rows) {
+        if (row.recipientEmail !== email) continue;
+        if (sql.includes("NOT LIKE") && row.codeHash.startsWith(ROOM_BOOKING_HASH_PREFIX)) continue;
+        if (latest === undefined || row.id > latest.id) latest = row;
+      }
+      return latest ? [{ id: latest.id }] : [];
+    },
+    verificationCode: {
+      findUnique: async ({ where }: { where: { id: number } }) =>
+        rows.find((row) => row.id === where.id) ?? null,
+    },
+  } as unknown as Transaction;
+  return { tx, statements };
+}
 
 test("MySQL lock retries recognize the driver adapter error and reject unrelated failures", () => {
   const prismaError = (code: string, meta?: Record<string, unknown>) =>
@@ -53,6 +91,49 @@ test("guest cancellation closes exactly at the cutoff while staff can still canc
   assert.equal(cancellationBlock("HELD", false, cutoff, cutoff, true), null);
   assert.equal(cancellationBlock("HELD", true, cutoff, cutoff, true), "BOOKING_ALREADY_CHECKED_IN");
   assert.equal(cancellationBlock("HOLD_EXPIRED", false, cutoff, cutoff, true), "BOOKING_HOLD_UNAVAILABLE");
+});
+
+test("event booking challenges keep room booking challenges out of the cooldown anchor", async () => {
+  const email = "guest@example.test";
+  const issuedAt = new Date("2030-05-01T10:00:00.000Z");
+  const roomChallenge: StoredChallenge = {
+    id: 22,
+    recipientEmail: email,
+    codeHash: ROOM_BOOKING_HASH_PREFIX + "b".repeat(64),
+    createdAt: issuedAt,
+  };
+  const eventChallenge: StoredChallenge = {
+    id: 21,
+    recipientEmail: email,
+    codeHash: "a".repeat(64),
+    createdAt: issuedAt,
+  };
+
+  const roomOnly = verificationTx([roomChallenge]);
+  assert.equal(
+    await lockLatestChallenge(roomOnly.tx, email),
+    null,
+    "a room challenge must not reach the event cooldown guard",
+  );
+  assert.match(roomOnly.statements[0].sql, /code_hash NOT LIKE \?/);
+  assert.deepEqual(roomOnly.statements[0].values, [
+    email,
+    ROOM_BOOKING_HASH_PREFIX + "%",
+  ]);
+
+  const eventThenRoom = verificationTx([eventChallenge, roomChallenge]);
+  assert.equal(
+    (await lockLatestChallenge(eventThenRoom.tx, email))?.id,
+    eventChallenge.id,
+    "a newer room challenge must not hide the event cooldown anchor",
+  );
+
+  const eventOnly = verificationTx([eventChallenge]);
+  assert.equal(
+    (await lockLatestChallenge(eventOnly.tx, email))?.id,
+    eventChallenge.id,
+    "event-to-event cooldown still applies",
+  );
 });
 
 test("event booking routes enforce origin, guest access, strict input, staff session and OpenAPI", async (context) => {

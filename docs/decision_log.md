@@ -116,3 +116,14 @@ Use the existing report and report-line tables. Enforce a unique `(from_date, to
 Seed new demo databases with BM28 examples. Provide an explicit preview and apply command for existing demo databases. Verify the original demo reports and supporting evidence, then replace the three report fixtures transactionally. Retain the original period, version and ID. Mark A and D missing where the earlier fixture lacks recognition evidence. Detection uses the existing seed marker and snapshot audit evidence. The design requires no per-report calculation-basis column or separate marker.
 
 Applying migrations or updating an existing database requires separate authorization.
+
+## BL-056 Study-room booking policy
+
+Booking policy is stored in `system_settings` and read on every availability, interval-conflict, and maintenance read, so a change applies without a deployment. Both values are non-negative whole minutes.
+
+| Key                                      | Default | Meaning                                                                 |
+| ---------------------------------------- | ------- | ----------------------------------------------------------------------- |
+| `bookings.hold_grace_minutes`            | `45`    | Minutes after the booked start when a hold stops blocking its room.      |
+| `bookings.cancellation_deadline_minutes` | `360`   | Minutes before the booked start when customer self-cancellation closes.  |
+
+A hold whose booked start plus the grace has passed no longer blocks its room, its interval conflict check, or the maintenance unexpired-hold read, before the expiry sweep writes `NO_SHOW`; the stored status stays `HELD` until a sweep or cancellation changes it. The grace elapses exactly at start plus grace, so an equal boundary no longer blocks, and adjacent intervals never conflict. A stored value that cannot be read as minutes fails with `500 BOOKING_POLICY_INVALID` instead of falling back to the default, because a corrupted policy must not silently change whether a room is blocked.
