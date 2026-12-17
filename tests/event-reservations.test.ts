@@ -4,11 +4,12 @@ import { createApp } from "../src/app.ts";
 import type { Transaction } from "../src/database/transaction.ts";
 import { Prisma } from "../src/generated/prisma/client.ts";
 import { isMysqlLockConflict } from "../src/database/mysql-lock-conflict.ts";
+import { normalizePhone } from "../src/common/utils/phone.ts";
 import { ROOM_BOOKING_HASH_PREFIX } from "../src/modules/bookings/bookings.online.constants.ts";
 import { lockLatestChallenge } from "../src/modules/event-reservations/event-booking-verification.repository.ts";
-import { bookingCode, normalizePhone } from "../src/modules/event-reservations/utils/booking-identity.ts";
+import { bookingCode, bookingCodeInput } from "../src/modules/event-reservations/event-reservations.public.ts";
 import { cancellationBlock } from "../src/modules/event-reservations/event-reservations.policy.ts";
-import { bookingCodeInput, guestLookup } from "../src/modules/event-reservations/event-reservations.schema.ts";
+import { guestLookup } from "../src/modules/event-reservations/event-reservations.schema.ts";
 import { expectForeignOriginRejected, expectInvalidBodies, expectStaffSessionRequired, openApiStaffOnlyOperations } from "./support/http-contract.ts";
 import { serve } from "./support/http-fixture.ts";
 

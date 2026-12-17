@@ -7,7 +7,7 @@ import type { Transaction } from "../../database/transaction.ts";
 import {
   MANAGEMENT_DURATION_MS, OTP_ATTEMPTS, OTP_COOLDOWN_MS, OTP_DIGITS, OTP_DURATION_MINUTES, OTP_DURATION_MS,
 } from "./constants/event-reservations.constants.ts";
-import { normalizePhone } from "./utils/booking-identity.ts";
+import { normalizePhone } from "../../common/utils/phone.ts";
 import type { ManagementConfirmation, OnlineBookingIntent, VerificationRequest } from "./event-reservations.schema.ts";
 import { bookingEmail } from "./event-reservations.schema.ts";
 import { bookingTransaction } from "./event-reservations.transaction.ts";

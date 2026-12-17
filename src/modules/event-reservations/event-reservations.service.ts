@@ -8,7 +8,8 @@ import { authorize } from "../auth/auth.service.ts";
 import { sendMail } from "../notifications/mail.service.ts";
 import { findEventSeatUsage, lockProgramContext, requireProgramExists } from "../programs/programs.public.ts";
 import { consumeBookingCode, creationProof, invalidBookingCode, issueBookingAccess } from "./event-booking-verification.service.ts";
-import { bookingId, normalizeEmail, normalizePhone } from "./utils/booking-identity.ts";
+import { normalizePhone } from "../../common/utils/phone.ts";
+import { bookingId, normalizeEmail } from "./utils/booking-identity.ts";
 import { sendConfirmation } from "./utils/booking-confirmation.ts";
 import {
   arrivedGuestCount, BookingTermsChanged, cancellationBlock, effectiveBookingStatus, holdsPlaces,

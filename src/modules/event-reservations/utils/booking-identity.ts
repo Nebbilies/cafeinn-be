@@ -1,14 +1,6 @@
 import { BOOKING_CODE_MIN_DIGITS, BOOKING_CODE_PREFIX } from "../constants/event-reservations.constants.ts";
-import { normalizePhone as normalizeSharedPhone } from "../../../common/booking-identity.ts";
-
-export { normalizeEmail, storedPhoneFormats } from "../../../common/booking-identity.ts";
-
-/**
- * Event booking keeps its documented 7 to 15 digit range; room booking requires at least 10.
- */
-export function normalizePhone(value: string | null | undefined) {
-  return normalizeSharedPhone(value, 7);
-}
+export { normalizeEmail } from "../../../common/booking-identity.ts";
+export { normalizePhone, storedPhoneFormats } from "../../../common/utils/phone.ts";
 
 export function bookingCode(id: number) {
   return BOOKING_CODE_PREFIX + String(id).padStart(BOOKING_CODE_MIN_DIGITS, "0");

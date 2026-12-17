@@ -53,6 +53,19 @@ export function findBookingOutcomes(tx: Transaction, eventIds: number[], end: Da
   });
 }
 
+export function findExpiredBookingsWithArrivals(tx: Transaction, eventIds: number[], end: Date) {
+  return tx.eventBooking.groupBy({
+    by: ['specialEventId'],
+    where: {
+      specialEventId: { in: eventIds },
+      status: 'HOLD_EXPIRED',
+      createdAt: { lt: end },
+      eventAttendance: { is: { eventCheckIns: { some: { createdAt: { lt: end }, guestCount: { gt: 0 } } } } },
+    },
+    _count: { _all: true },
+  });
+}
+
 export function findEventArrivals(tx: Transaction, eventIds: number[], end: Date) {
   if (eventIds.length === 0) return [];
   return tx.$queryRaw<{ eventId: number; arrivals: string }[]>(Prisma.sql`

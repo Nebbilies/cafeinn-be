@@ -11,7 +11,6 @@ import {
   DELIVERY_STATES,
 } from "../modules/event-reservations/constants/event-reservations.constants.ts";
 import {
-  bookingCodeInput,
   bookingReference,
   guestLookup,
   managementConfirmation,
@@ -21,6 +20,7 @@ import {
   staffLookup,
   verificationRequest,
 } from "../modules/event-reservations/event-reservations.schema.ts";
+import { bookingCodeInput } from "../modules/event-reservations/utils/booking-validation.ts";
 
 const instant = z.iso.datetime();
 const count = z.int().nonnegative();

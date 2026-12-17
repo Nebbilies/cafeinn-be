@@ -1,15 +1,11 @@
+import { normalizePhone as normalizeSharedPhone } from "./utils/phone.ts";
+
+export { storedPhoneFormats } from "./utils/phone.ts";
+
 const PHONE_IDENTITY_PREFIX = "phone:";
 const EMAIL_IDENTITY_PREFIX = "email:";
 
-// Normalised phone numbers keep 10 to 15 digits so they fit the VARCHAR(15)
-// phone columns; the first digit is never a trunk zero because it carries the
-// country code. A caller may ask for a shorter legacy floor instead.
-const MAX_PHONE_DIGITS = 15;
 const MIN_ROOM_BOOKING_PHONE_DIGITS = 10;
-
-function phoneDigitsPattern(minDigits: number): RegExp {
-  return new RegExp(String.raw`^[1-9]\d{${minDigits - 1},${MAX_PHONE_DIGITS - 1}}$`);
-}
 
 export type BookingIdentityInput = {
   phone?: string | null;
@@ -20,30 +16,12 @@ export function normalizeEmail(value: string | null | undefined) {
   return value?.trim().toLowerCase() || null;
 }
 
-/**
- * Normalises one phone number to its country-code form. `minDigits` keeps a legacy caller's
- * shorter range: event booking still accepts 7 digits, room booking requires 10.
- */
+/** Room booking applies the 10-digit minimum to the shared canonical form. */
 export function normalizePhone(
   value: string | null | undefined,
   minDigits = MIN_ROOM_BOOKING_PHONE_DIGITS,
 ) {
-  const withVietnameseTrunkRemoved = value?.replace(/^(\s*(?:\+|00)\s*84)[\s.-]*\(0\)/, "$1");
-  if (/^\s*(?:\+|00).*\(0\)/.test(withVietnameseTrunkRemoved ?? "")) return null;
-  const compact = withVietnameseTrunkRemoved?.replace(/[\s().-]/g, "");
-  if (!compact) return null;
-  let digits = compact;
-  if (compact.startsWith("+")) digits = compact.slice(1);
-  else if (compact.startsWith("00")) digits = compact.slice(2);
-  else if (compact.startsWith("0")) digits = `84${compact.slice(1)}`;
-  digits = digits.replace(/^840+/, "84");
-  return phoneDigitsPattern(minDigits).test(digits) ? digits : null;
-}
-
-export function storedPhoneFormats(phone: string) {
-  const formats = [phone, `+${phone}`, `00${phone}`];
-  if (phone.startsWith("84")) formats.push(`0${phone.slice(2)}`);
-  return formats;
+  return normalizeSharedPhone(value, minDigits);
 }
 
 /**

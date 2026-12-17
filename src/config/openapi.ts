@@ -11,6 +11,7 @@ import { menuPaths } from "./menu-openapi.ts";
 import { eventInvitationPaths } from "./event-invitations-openapi.ts";
 import { eventSchedulePaths } from "./event-schedules-openapi.ts";
 import { eventBookingSecuritySchemes, eventReservationPaths } from "./event-reservations-openapi.ts";
+import { eventAdmissionPaths } from "./event-admissions-openapi.ts";
 import { tablePaths } from "./tables-openapi.ts";
 import { roomPaths } from "./rooms-openapi.ts";
 import { bookingPaths, roomBookingSecuritySchemes } from "./bookings-openapi.ts";
@@ -74,6 +75,7 @@ export const openApiDocument = {
     ...eventInvitationPaths,
     ...eventSchedulePaths,
     ...eventReservationPaths,
+    ...eventAdmissionPaths,
     ...tablePaths,
     ...roomPaths,
     ...bookingPaths,
