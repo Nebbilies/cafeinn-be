@@ -29,8 +29,11 @@ export {
   cancelHeldBooking,
   releaseDueHeldBooking,
   releaseDueHeldBookings,
+  releaseExpiredHeldBookingsForRoom,
   type BookingTransition,
 } from './bookings.lifecycle.ts';
+
+export { ROOM_BOOKING_HASH_PREFIX } from './bookings.online.constants.ts';
 
 export type HeldBookingMaintenanceSummary = {
   id: number;

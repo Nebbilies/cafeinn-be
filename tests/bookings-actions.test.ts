@@ -1,8 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createApp } from '../src/app.ts';
-import { BOOKING_STAFF_ACTIONS } from '../src/modules/bookings/bookings.constants.ts';
-import { allowedBookingActions } from '../src/modules/bookings/bookings.policy.ts';
+import { MILLISECONDS_PER_MINUTE } from '../src/common/constants/time.constants.ts';
+import {
+  BOOKING_HOLD_GRACE_SETTING_KEY,
+  BOOKING_STAFF_ACTIONS,
+} from '../src/modules/bookings/bookings.constants.ts';
+import { createHeldRoomBooking } from '../src/modules/bookings/bookings.creation.ts';
+import { releaseDueHeldBookings } from '../src/modules/bookings/bookings.lifecycle.ts';
+import {
+  allowedBookingActions,
+  isEffectiveHold,
+} from '../src/modules/bookings/bookings.policy.ts';
+import { createFakeBookingStore } from './support/bookings-unit-tx.ts';
 import {
   expectForeignOriginRejected,
   expectInvalidBodies,
@@ -163,4 +173,181 @@ test('OpenAPI documents the staff no-show endpoint and its hold-deadline refusal
   assert.match(operation.description, /CHECKED_IN/);
   assert.match(operation.description, /rooms\.manage/);
   assert.match(operation.description, /sales\.manage/);
+});
+
+test('releaseDueHeldBookings samples now after acquiring the booking lock unless input.now is supplied', async (context) => {
+  const start = new Date('2027-01-10T10:00:00.000Z');
+  const end = new Date('2027-01-10T12:00:00.000Z');
+  const preLockClock = new Date(start.getTime() + 45 * MILLISECONDS_PER_MINUTE - 1_000);
+  context.mock.timers.enable({ apis: ['Date'], now: preLockClock });
+
+  const implicitStore = createFakeBookingStore({
+    bookings: [
+      {
+        id: 11,
+        roomId: 1,
+        contactName: 'Late Guest',
+        phone: '84900000011',
+        email: null,
+        channel: 'STAFF_ASSISTED',
+        guestCount: 2,
+        expectedCheckinAt: start,
+        expectedCheckoutAt: end,
+        status: 'HELD',
+        createdAt: start,
+      },
+    ],
+    onBookingLock: () => context.mock.timers.tick(2_000),
+  });
+
+  const implicitResult = await releaseDueHeldBookings(implicitStore.tx, {
+    bookingIds: [11],
+    actorId: 7,
+  });
+  assert.equal(implicitResult.length, 1);
+  assert.equal(implicitResult[0]?.applied, true);
+  assert.equal(implicitResult[0]?.booking.status, 'NO_SHOW');
+  assert.equal(implicitStore.audits.length, 1);
+  assert.equal(implicitStore.audits[0]?.action, 'BOOKING_HOLD_RELEASED');
+  assert.equal(implicitStore.audits[0]?.employeeId, 7);
+
+  context.mock.timers.setTime(preLockClock.getTime());
+  const explicitStore = createFakeBookingStore({
+    bookings: [
+      {
+        id: 12,
+        roomId: 1,
+        contactName: 'Sweep Guest',
+        phone: '84900000012',
+        email: null,
+        channel: 'ONLINE',
+        guestCount: 2,
+        expectedCheckinAt: start,
+        expectedCheckoutAt: end,
+        status: 'HELD',
+        createdAt: start,
+      },
+    ],
+    onBookingLock: () => context.mock.timers.tick(2_000),
+  });
+
+  const explicitResult = await releaseDueHeldBookings(explicitStore.tx, {
+    bookingIds: [12],
+    now: preLockClock,
+  });
+  assert.equal(explicitResult.length, 1);
+  assert.equal(explicitResult[0]?.applied, false);
+  assert.equal(explicitResult[0]?.booking.status, 'HELD');
+  assert.equal(explicitStore.audits.length, 0);
+});
+
+test('createHeldRoomBooking uses the post-lock clock, finalizes displaced holds, and preserves unreplaced holds', async (context) => {
+  const displacedStart = new Date('2027-01-10T10:00:00.000Z');
+  const displacedEnd = new Date('2027-01-10T12:00:00.000Z');
+  const unreplacedStart = new Date('2027-01-10T08:00:00.000Z');
+  const unreplacedEnd = new Date('2027-01-10T10:00:00.000Z');
+  const preLockClock = new Date(
+    displacedStart.getTime() + 45 * MILLISECONDS_PER_MINUTE - 1_000,
+  );
+  context.mock.timers.enable({ apis: ['Date'], now: preLockClock });
+
+  const store = createFakeBookingStore({
+    rooms: [
+      {
+        id: 1,
+        code: 'R101',
+        name: 'Quiet Pod',
+        capacity: 4,
+        hourlyRate: 60_000,
+        minimumDurationMinutes: 30,
+        status: 'ACTIVE',
+        deletedAt: null,
+      },
+    ],
+    bookings: [
+      {
+        id: 21,
+        roomId: 1,
+        contactName: 'Displaced Guest',
+        phone: '84901234567',
+        email: null,
+        channel: 'ONLINE',
+        guestCount: 2,
+        expectedCheckinAt: displacedStart,
+        expectedCheckoutAt: displacedEnd,
+        status: 'HELD',
+        createdAt: displacedStart,
+      },
+      {
+        id: 22,
+        roomId: 1,
+        contactName: 'Unreplaced Adjacent Guest',
+        phone: '84909999999',
+        email: null,
+        channel: 'STAFF_ASSISTED',
+        guestCount: 2,
+        expectedCheckinAt: unreplacedStart,
+        expectedCheckoutAt: unreplacedEnd,
+        status: 'HELD',
+        createdAt: unreplacedStart,
+      },
+    ],
+    onRoomLock: () => context.mock.timers.tick(2_000),
+  });
+
+  // Same phone as the displaced hold: post-lock clock expires it for both customer and room checks.
+  const created = await createHeldRoomBooking(store.tx, {
+    roomId: 1,
+    contactName: 'Replacement Guest',
+    phone: '0901234567',
+    email: null,
+    guestCount: 2,
+    channel: 'STAFF_ASSISTED',
+    interval: { start: displacedStart, end: displacedEnd },
+    employeeId: 5,
+  });
+  assert.equal(created.booking.status, 'HELD');
+
+  const displaced = store.bookings.find((row) => row.id === 21);
+  const unreplaced = store.bookings.find((row) => row.id === 22);
+  assert.equal(displaced?.status, 'NO_SHOW');
+  assert.equal(unreplaced?.status, 'HELD');
+
+  const releaseAudit = store.audits.find(
+    (entry) => entry.action === 'BOOKING_HOLD_RELEASED',
+  );
+  assert.ok(releaseAudit);
+  assert.equal(releaseAudit.employeeId, 5);
+  assert.deepEqual(releaseAudit.entityKey, { id: 21 });
+  assert.deepEqual(releaseAudit.details, {
+    before: { status: 'HELD' },
+    after: { status: 'NO_SHOW' },
+    expectedCheckinAt: displacedStart.toISOString(),
+    holdGraceMinutes: 45,
+    holdDeadline: new Date(
+      displacedStart.getTime() + 45 * MILLISECONDS_PER_MINUTE,
+    ).toISOString(),
+  });
+  assert.equal(
+    store.audits.filter((entry) => entry.action === 'BOOKING_HOLD_RELEASED').length,
+    1,
+  );
+
+  // Increasing hold_grace_minutes later cannot reactivate the displaced NO_SHOW hold, while the
+  // unreplaced hold on the active room still honors the new grace.
+  store.settings.set(BOOKING_HOLD_GRACE_SETTING_KEY, '240');
+  const postIncreaseNow = new Date();
+  assert.equal(isEffectiveHold(displaced, postIncreaseNow, 240), false);
+  assert.equal(isEffectiveHold(unreplaced, postIncreaseNow, 240), true);
+  const postSweep = await releaseDueHeldBookings(store.tx, {
+    bookingIds: [21, 22],
+    now: postIncreaseNow,
+  });
+  assert.deepEqual(
+    postSweep.map(({ booking, applied }) => [booking.id, booking.status, applied]),
+    [
+      [21, 'NO_SHOW', false],
+      [22, 'HELD', false],
+    ],
+  );
 });

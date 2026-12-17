@@ -11,6 +11,7 @@ import {
   type HeldBookingMaintenanceSummary,
   listUnexpiredHeldBookings,
   lockBookings,
+  releaseExpiredHeldBookingsForRoom,
   transferHeldBookingForMaintenance,
 } from '../bookings/bookings.public.ts';
 import { bookingCodeFor } from '../bookings/bookings.constants.ts';
@@ -734,8 +735,8 @@ async function lockAndVerifyAffectedBookings(
   tx: Transaction,
   roomId: number,
   resolutions: readonly MaintenanceResolutionInput[],
+  now: Date,
 ): Promise<Map<number, HeldBookingMaintenanceSummary>> {
-  const now = new Date();
   const initialAffected = await listUnexpiredHeldBookings(tx, roomId, now);
   await lockBookings(tx, [
     ...initialAffected.map((booking) => booking.id),
@@ -783,7 +784,13 @@ export async function enterMaintenance(
       throw new ApiError(409, 'ROOM_IN_USE');
     }
 
-    const affectedById = await lockAndVerifyAffectedBookings(tx, id, input.resolutions);
+    const now = new Date();
+    const affectedById = await lockAndVerifyAffectedBookings(
+      tx,
+      id,
+      input.resolutions,
+      now,
+    );
     const contacts = await applyMaintenanceResolutions(
       tx,
       sourceRoom,
@@ -791,6 +798,18 @@ export async function enterMaintenance(
       input.resolutions,
       affectedById,
     );
+    const released = await releaseExpiredHeldBookingsForRoom(tx, {
+      roomId: id,
+      now,
+      actorId: actor.id,
+    });
+    if (
+      released.some(
+        ({ booking, applied }) => !applied && booking.status === 'HELD',
+      )
+    ) {
+      throw new ApiError(409, 'ROOM_MAINTENANCE_PLAN_CHANGED');
+    }
 
     await updateStudyRoomStatusRecord(tx, id, 'MAINTENANCE');
     await audit(tx, {

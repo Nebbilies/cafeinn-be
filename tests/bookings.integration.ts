@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createApp } from '../src/app.ts';
 import { MILLISECONDS_PER_DAY } from '../src/common/constants/time.constants.ts';
 import { vietnamDate } from '../src/common/utils/time-interval.ts';
@@ -11,7 +12,11 @@ import {
   BOOKING_HOLD_GRACE_SETTING_KEY,
   type RoomBookingStatusValue,
 } from '../src/modules/bookings/bookings.constants.ts';
-import { bookingIdentityLockName } from '../src/modules/bookings/bookings.identity-locks.ts';
+import {
+  BOOKING_IDENTITY_LOCK_TIMEOUT_SECONDS,
+  bookingIdentityLockName,
+  withBookingIdentityLocks,
+} from '../src/modules/bookings/bookings.identity-locks.ts';
 import { hasRoomIntervalConflict } from '../src/modules/rooms/rooms.public.ts';
 import { releaseDueHeldBookings } from '../src/modules/bookings/bookings.public.ts';
 import {
@@ -598,20 +603,32 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
   const stuckLockGate = gate();
   const stuckLockHeld = gatedSignal();
   const stuckHolder = transaction(async (tx) => {
-    await tx.$queryRaw`SELECT GET_LOCK(${stuckLock}, 0) AS acquired`;
-    stuckLockHeld.signal();
-    await stuckLockGate.opened;
+    const rows = await tx.$queryRaw`SELECT GET_LOCK(${stuckLock}, 0) AS acquired`;
+    const acquired = (rows as { acquired?: unknown }[])[0]?.acquired;
+    assert.equal(Number(acquired), 1, 'stuck holder must acquire the identity lock');
+    try {
+      stuckLockHeld.signal();
+      await stuckLockGate.opened;
+    } finally {
+      await tx.$queryRaw`SELECT RELEASE_LOCK(${stuckLock})`.catch(() => undefined);
+    }
   });
   try {
-    await stuckLockHeld.reached;
+    await waitForLockPoint(stuckLockHeld.reached, stuckHolder, 'stuck identity lock holder');
     const startedAt = Date.now();
     const blocked = await book(
       salesSession.cookie,
       bookingBody(roomCrossB.id, { startTime: '22:30', endTime: '23:00' }, { phone: stuckPhone }),
     );
+    const elapsedMs = Date.now() - startedAt;
+    const maxWaitMs = BOOKING_IDENTITY_LOCK_TIMEOUT_SECONDS * 1_000 + 4_000;
     assert.equal(blocked.status, 409);
     assert.equal(blocked.body.error.code, 'BOOKING_CONFLICT');
-    assert.ok(Date.now() - startedAt >= 4_500, 'the wait must be bounded, not immediate');
+    assert.ok(elapsedMs >= 4_500, `the wait must be bounded, not immediate (took ${elapsedMs} ms)`);
+    assert.ok(
+      elapsedMs <= maxWaitMs,
+      `the wait must finish near the ${BOOKING_IDENTITY_LOCK_TIMEOUT_SECONDS}s lock timeout (took ${elapsedMs} ms)`,
+    );
     assert.equal(
       await db.roomBooking.count({ where: { phone: '84999000009' } }),
       0,
@@ -619,7 +636,7 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
     );
   } finally {
     stuckLockGate.release();
-    await stuckHolder;
+    await Promise.allSettled([stuckHolder]);
   }
 
   // --- 10. Staff calendar authorization: 401 without a session, 403 without a grant ---
@@ -1323,4 +1340,161 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
   );
   assert.equal(afterEarlyCheckout.status, 201, JSON.stringify(afterEarlyCheckout.body));
   assert.equal(afterEarlyCheckout.body.phone, '84900000081');
+
+  // --- 22. Replacement booking finalizes overlapping expired holds without affecting unreplaced ones ---
+  const roomReplace = await createRoom(base, managerSession.cookie, {
+    code: 'R224',
+    ...ROOM_DEFAULTS,
+  });
+  const roomUnreplaced = await createRoom(base, managerSession.cookie, {
+    code: 'R225',
+    ...ROOM_DEFAULTS,
+  });
+  const expiredAt = new Date(Date.now() - 60 * 60_000);
+  const displacedHold = await seedCalendarBooking(db, {
+    roomId: roomReplace.id,
+    startsAt: expiredAt,
+    endsAt: vietnamInstant(tomorrow, '11:00'),
+    status: 'HELD',
+    phone: '84900000090',
+    contactName: 'Displaced Expired Hold',
+  });
+  const sameRoomNonOverlapping = await seedCalendarBooking(db, {
+    roomId: roomReplace.id,
+    startsAt: expiredAt,
+    endsAt: vietnamInstant(tomorrow, '08:00'),
+    status: 'HELD',
+    phone: '84900000091',
+    contactName: 'Same Room Adjacent Expired Hold',
+  });
+  const activeRoomUnreplaced = await seedCalendarBooking(db, {
+    roomId: roomUnreplaced.id,
+    startsAt: expiredAt,
+    endsAt: vietnamInstant(tomorrow, '10:00'),
+    status: 'HELD',
+    phone: '84900000092',
+    contactName: 'Active Room Unreplaced Expired Hold',
+  });
+
+  const replacement = await book(
+    salesSession.cookie,
+    bookingBody(roomReplace.id, { startTime: '10:00', endTime: '11:00' }, { phone: '0900000093' }),
+  );
+  assert.equal(replacement.status, 201, JSON.stringify(replacement.body));
+
+  assert.equal(
+    (await db.roomBooking.findUniqueOrThrow({ where: { id: displacedHold.id } })).status,
+    'NO_SHOW',
+  );
+  const displacedAudits = await bookingAudits(db, 'BOOKING_HOLD_RELEASED', displacedHold.id);
+  assert.equal(displacedAudits.length, 1);
+  assert.equal(displacedAudits[0].employeeId, sales.id);
+
+  // Non-overlapping expired holds on the same room or another active room stay HELD until swept.
+  assert.equal(
+    (await db.roomBooking.findUniqueOrThrow({ where: { id: sameRoomNonOverlapping.id } })).status,
+    'HELD',
+  );
+  assert.equal((await bookingAudits(db, 'BOOKING_HOLD_RELEASED', sameRoomNonOverlapping.id)).length, 0);
+  assert.equal(
+    (await db.roomBooking.findUniqueOrThrow({ where: { id: activeRoomUnreplaced.id } })).status,
+    'HELD',
+  );
+  assert.equal((await bookingAudits(db, 'BOOKING_HOLD_RELEASED', activeRoomUnreplaced.id)).length, 0);
+
+  // Increasing hold_grace_minutes cannot reactivate the displaced NO_SHOW hold, while the unreplaced
+  // hold on an active room still honors the increased grace.
+  await db.systemSetting.upsert({
+    where: { key: BOOKING_HOLD_GRACE_SETTING_KEY },
+    create: { key: BOOKING_HOLD_GRACE_SETTING_KEY, value: '120' },
+    update: { value: '120' },
+  });
+  try {
+    assert.equal(
+      (await db.roomBooking.findUniqueOrThrow({ where: { id: displacedHold.id } })).status,
+      'NO_SHOW',
+    );
+    assert.equal(
+      await transaction((tx) =>
+        hasRoomIntervalConflict(
+          tx,
+          roomReplace.id,
+          { start: vietnamInstant(tomorrow, '08:30'), end: vietnamInstant(tomorrow, '09:30') },
+          new Date(),
+        ),
+      ),
+      false,
+      'a displaced hold stays finalized even when hold_grace_minutes increases',
+    );
+    assert.equal(
+      await transaction((tx) =>
+        hasRoomIntervalConflict(
+          tx,
+          roomUnreplaced.id,
+          { start: vietnamInstant(tomorrow, '09:00'), end: vietnamInstant(tomorrow, '10:00') },
+          new Date(),
+        ),
+      ),
+      true,
+      'an unreplaced hold on an active room still honors a live grace increase',
+    );
+  } finally {
+    await db.systemSetting.delete({ where: { key: BOOKING_HOLD_GRACE_SETTING_KEY } });
+  }
+
+  // --- 23. Timed-out identity-lock transaction releases its lock on pool return and keeps UTC ---
+  let timedOutConnectionId: number | undefined;
+  const timedOutPhone = '0999000010';
+  const timedOutIdentityKey = 'phone:84999000010';
+  const timedOutLock = bookingIdentityLockName(timedOutIdentityKey);
+  const timedOutHeld = gatedSignal();
+  const timeoutAbort = new AbortController();
+  let timedOutTx: Promise<unknown> | undefined;
+  try {
+    timedOutTx = db.$transaction(
+      async (tx) => {
+        const rows = await tx.$queryRaw`SELECT CONNECTION_ID() AS id`;
+        timedOutConnectionId = Number((rows as { id?: unknown }[])[0]?.id);
+        return withBookingIdentityLocks(tx, [timedOutIdentityKey], async () => {
+          timedOutHeld.signal();
+          await delay(400, undefined, { signal: timeoutAbort.signal }).catch(() => undefined);
+        });
+      },
+      { timeout: 50 },
+    );
+    await waitForLockPoint(timedOutHeld.reached, timedOutTx, 'timed-out identity lock holder');
+    await assert.rejects(timedOutTx);
+  } finally {
+    timeoutAbort.abort();
+    await Promise.allSettled([timedOutTx]);
+  }
+  assert.ok(
+    timedOutConnectionId !== undefined,
+    'timed-out transaction must record its connection id',
+  );
+  const lockState = await db.$queryRaw`SELECT IS_USED_LOCK(${timedOutLock}) AS holder`;
+  assert.equal(
+    (lockState as { holder?: unknown }[])[0]?.holder ?? null,
+    null,
+    'timed-out pooled connection must not retain its advisory lock',
+  );
+  const poolSessions = await Promise.all(
+    Array.from({ length: 10 }, () =>
+      db.$queryRaw`SELECT CONNECTION_ID() AS id, @@session.time_zone AS timeZone`,
+    ),
+  );
+  for (const sessionRows of poolSessions) {
+    const session = (sessionRows as { id?: unknown; timeZone?: string }[])[0];
+    assert.equal(session?.timeZone, '+00:00');
+  }
+  const afterTimeoutStartedAt = Date.now();
+  const afterTimeout = await book(
+    salesSession.cookie,
+    bookingBody(roomCrossB.id, { startTime: '22:30', endTime: '23:00' }, { phone: timedOutPhone }),
+  );
+  assert.equal(afterTimeout.status, 201, JSON.stringify(afterTimeout.body));
+  assert.ok(
+    Date.now() - afterTimeoutStartedAt < 2_000,
+    'a booking after a timed-out identity-lock transaction must succeed without waiting',
+  );
 });

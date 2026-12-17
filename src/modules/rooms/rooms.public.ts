@@ -17,6 +17,7 @@ import {
 import { parseRoundingMinutesSetting } from './rooms.schema.ts';
 
 export {
+  addVietnamDays,
   estimateRoomPrice,
   roomClockMinutes,
   roomWindowInterval,

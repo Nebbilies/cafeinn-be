@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createApp } from '../src/app.ts';
+import { vietnamDate } from '../src/common/utils/time-interval.ts';
+import { DEFAULT_ROOM_BOOKING_HORIZON_DAYS } from '../src/config/env.ts';
 import { ROOM_BOOKING_ESTIMATE_NOTE } from '../src/modules/bookings/bookings.constants.ts';
+import { addVietnamDays } from '../src/modules/rooms/rooms-calendar.ts';
 import {
   ROOM_BOOKING_HASH_PREFIX,
   ROOM_BOOKING_OTP_DIGITS,
@@ -107,6 +110,9 @@ test('public room booking and verification reject malformed bodies before storag
     { ...validBooking, startTime: '11:00', endTime: '11:00' },
     { ...validBooking, startTime: '10:15' },
     { ...validBooking, date: '2027-13-01' },
+    // Instants outside MySQL TIMESTAMP(3) bounds fail as invalid input.
+    { ...validBooking, date: '1970-01-01', startTime: '07:00', endTime: '08:00' },
+    { ...validBooking, date: '2038-01-19', startTime: '10:00', endTime: '11:00' },
     // The verification proof is required and has the documented shape.
     { ...validBooking, challenge: undefined },
     { ...validBooking, challenge: 'not-a-reference' },
@@ -151,6 +157,21 @@ test('challenge requests answer 503 when the room booking verification key is mi
   } finally {
     if (previous !== undefined) process.env.ROOM_BOOKING_SECRET = previous;
   }
+});
+
+test('online room booking rejects dates past the advertised last bookable day', async (context) => {
+  const today = vietnamDate(new Date());
+  const base = await serve(createApp(), context);
+  await expectInvalidBodies(base, 'POST', CREATE_PATH, [
+    { ...validBooking, date: addVietnamDays(today, DEFAULT_ROOM_BOOKING_HORIZON_DAYS) },
+  ]);
+
+  // The configured horizon moves the last bookable day: with one day only today is accepted,
+  // so tomorrow is refused before storage is accessed.
+  const shortHorizon = await serve(createApp({ roomBookingHorizonDays: 1 }), context);
+  await expectInvalidBodies(shortHorizon, 'POST', CREATE_PATH, [
+    { ...validBooking, date: addVietnamDays(today, 1) },
+  ]);
 });
 
 test('public room booking rejects a body above the documented limit', async (context) => {
@@ -208,6 +229,16 @@ test('online room booking schema requires a verified email and a six-digit code'
   assert.equal(onlineRoomBooking.safeParse({ ...validBooking, code: '1234567' }).success, false);
   assert.equal(
     onlineRoomBooking.safeParse({ ...validBooking, challenge: 'a'.repeat(200) }).success,
+    false,
+  );
+  // The online input inherits the MySQL TIMESTAMP(3) bounds from the assisted interval schema.
+  assert.equal(
+    onlineRoomBooking.safeParse({
+      ...validBooking,
+      date: '2038-01-19',
+      startTime: '10:00',
+      endTime: '11:00',
+    }).success,
     false,
   );
 });
@@ -325,6 +356,7 @@ test('OpenAPI documents the public room booking and verification endpoints with 
   }
   assert.match(create.responses['400'].description, /VERIFICATION_INVALID/);
   assert.match(create.responses['400'].description, /VERIFICATION_EXPIRED/);
+  assert.match(create.responses['400'].description, /last bookable day/);
   assert.match(create.responses['429'].description, /RATE_LIMITED/);
   assert.ok(create.responses['413']);
   assert.ok(create.responses['503']);

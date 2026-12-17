@@ -14,6 +14,7 @@ import {
 } from './bookings.constants.ts';
 import {
   roomClockMinutes,
+  roomWindowInterval,
   ROOM_CLOSING_MINUTES,
   ROOM_OPENING_MINUTES,
   ROOM_SLOT_TIME_PATTERN,
@@ -46,11 +47,22 @@ const intervalIssue = {
   message: 'Interval must satisfy 07:00 <= start < end <= 23:00 on the half-hour grid.',
 };
 
+/** MySQL `TIMESTAMP(3)` stores both interval columns, so instants outside this range fail on insert. */
+const MIN_MYSQL_TIMESTAMP_MS = Date.parse('1970-01-01T00:00:01.000Z');
+const MAX_MYSQL_TIMESTAMP_MS = Date.parse('2038-01-19T03:14:07.999Z');
+
+const timestampRangeIssue = {
+  path: ['date'],
+  message: 'Interval must fall within the supported MySQL TIMESTAMP(3) range.',
+};
+
 /**
  * Staff-assisted booking of a study room for a guest. The representative name and phone are
  * required; email is optional because counter and phone guests often have none. Absolute
  * opening hours keep every stored interval inside the room day; staff may record an interval
- * that already started, for example a guest who is waiting at the counter.
+ * that already started, for example a guest who is waiting at the counter. Both converted
+ * instants must also fit MySQL `TIMESTAMP(3)`, so out-of-range dates fail as 400 INVALID_INPUT
+ * instead of a storage error.
  */
 export const staffAssistedBooking = z
   .strictObject({
@@ -74,6 +86,18 @@ export const staffAssistedBooking = z
       start >= end
     ) {
       context.addIssue({ code: 'custom', ...intervalIssue });
+      return;
+    }
+    const interval = roomWindowInterval(input.date, input.startTime, input.endTime);
+    const startMs = interval.start.getTime();
+    const endMs = interval.end.getTime();
+    if (
+      startMs < MIN_MYSQL_TIMESTAMP_MS ||
+      startMs > MAX_MYSQL_TIMESTAMP_MS ||
+      endMs < MIN_MYSQL_TIMESTAMP_MS ||
+      endMs > MAX_MYSQL_TIMESTAMP_MS
+    ) {
+      context.addIssue({ code: 'custom', ...timestampRangeIssue });
     }
   });
 

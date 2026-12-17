@@ -488,7 +488,7 @@ export const roomPaths = {
           description: 'Affected bookings and active rentals.',
           content: content(maintenanceImpactOutput),
         },
-        ...errorResponses([400, 401, 403, 404], maintenanceImpactErrorDescriptions, {
+        ...errorResponses([400, 401, 403, 404, 500], maintenanceImpactErrorDescriptions, {
           500: { error: { code: 'BOOKING_POLICY_INVALID', message: 'BOOKING_POLICY_INVALID' } },
         }),
       },
@@ -520,7 +520,7 @@ export const roomPaths = {
             },
           },
         },
-        ...errorResponses([400, 401, 403, 404, 409, 422], enterMaintenanceErrorDescriptions, {
+        ...errorResponses([400, 401, 403, 404, 409, 422, 500], enterMaintenanceErrorDescriptions, {
           409: { error: { code: 'ROOM_MAINTENANCE_PLAN_CHANGED', message: 'ROOM_MAINTENANCE_PLAN_CHANGED' } },
           500: { error: { code: 'BOOKING_POLICY_INVALID', message: 'BOOKING_POLICY_INVALID' } },
         }),

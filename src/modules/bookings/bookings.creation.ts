@@ -23,6 +23,7 @@ import {
   type RoomBookingChannel,
 } from './bookings.constants.ts';
 import { withBookingIdentityLocks } from './bookings.identity-locks.ts';
+import { releaseExpiredHeldBookingsForRoom } from './bookings.lifecycle.ts';
 import {
   holdCutoff,
   readBookingPolicy,
@@ -105,8 +106,10 @@ function advisoryEstimate(
  *    creations for one customer serialise;
  * 2. the target room row lock, so same-room contention serialises;
  * 3. serviceability, capacity, effective busy interval, and same-customer checks re-read inside
- *    the transaction before the insert;
- * 4. the insert and its `BOOKING_CREATED` audit row.
+ *    the transaction using the post-lock clock;
+ * 4. any overlapping expired `HELD` bookings on the room are atomically marked `NO_SHOW` with
+ *    `BOOKING_HOLD_RELEASED` audits so a later grace increase cannot reactivate them;
+ * 5. the insert and its `BOOKING_CREATED` audit row.
  */
 export function createHeldRoomBooking(
   tx: Transaction,
@@ -115,7 +118,6 @@ export function createHeldRoomBooking(
   const phone = normalizePhone(input.phone);
   if (phone === null) throw new ApiError(400, 'INVALID_INPUT');
   const email = normalizeEmail(input.email);
-  const now = new Date();
 
   return withBookingIdentityLocks(
     tx,
@@ -125,6 +127,7 @@ export function createHeldRoomBooking(
       assertRoomServiceable(room);
       assertRoomCapacity(room, input.guestCount);
 
+      const now = new Date();
       const policy = await readBookingPolicy(tx);
       // The guest identity is checked first so a repeated booking is always reported as the
       // guest conflict, even when it also collides with the room it already occupies.
@@ -135,6 +138,20 @@ export function createHeldRoomBooking(
         holdCutoff(now, policy.holdGraceMinutes),
       );
       if (await hasRoomIntervalConflict(tx, room.id, input.interval, now)) {
+        throw new ApiError(409, 'BOOKING_SLOT_TAKEN');
+      }
+
+      const released = await releaseExpiredHeldBookingsForRoom(tx, {
+        roomId: room.id,
+        now,
+        interval: input.interval,
+        actorId: input.employeeId,
+      });
+      if (
+        released.some(
+          ({ booking, applied }) => !applied && booking.status === 'HELD',
+        )
+      ) {
         throw new ApiError(409, 'BOOKING_SLOT_TAKEN');
       }
 

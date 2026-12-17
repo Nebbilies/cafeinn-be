@@ -2,10 +2,14 @@ import { ApiError } from '../../common/api-error.ts';
 import { normalizeEmail } from '../../common/booking-identity.ts';
 import { VIETNAM_OFFSET_MS } from '../../common/constants/time.constants.ts';
 import { createLogger, resolveLogLevel } from '../../common/logger.ts';
+import { vietnamDate } from '../../common/utils/time-interval.ts';
 import type { Transaction } from '../../database/transaction.ts';
 import { sendMail } from '../notifications/mail.service.ts';
 import { safeMailError } from '../notifications/utils/mail-outcome.ts';
-import { roomWindowInterval } from '../rooms/rooms.public.ts';
+import {
+  addVietnamDays,
+  roomWindowInterval,
+} from '../rooms/rooms.public.ts';
 import { bookingCodeFor, ROOM_BOOKING_ESTIMATE_NOTE } from './bookings.constants.ts';
 import { createHeldRoomBooking, type CreatedRoomBooking } from './bookings.creation.ts';
 import {
@@ -228,15 +232,30 @@ export async function sendRoomBookingConfirmation(
 }
 
 /**
+ * The public availability calendar advertises the booking window as Asia/Ho_Chi_Minh dates from
+ * today through `bookingHorizonDays - 1` days ahead; online creation refuses anything later
+ * before touching storage, so the last bookable day stays the same across both endpoints.
+ */
+function assertWithinBookingHorizon(date: string, bookingHorizonDays: number): void {
+  const lastBookableDate = addVietnamDays(
+    vietnamDate(new Date()),
+    bookingHorizonDays - 1,
+  );
+  if (date > lastBookableDate) throw new ApiError(400, 'INVALID_INPUT');
+}
+
+/**
  * Creates one online study-room booking. The verified code is consumed in the same transaction
  * that locks the room and the guest identity, so a refused creation rolls the consumption back and
  * leaves the code usable. The confirmation email is sent only after commit.
  */
 export async function createOnlineRoomBooking(
   input: OnlineRoomBookingInput,
+  bookingHorizonDays: number,
   mailer: RoomBookingMailer = sendMail,
   loggerOverride?: RoomBookingLogger,
 ): Promise<RoomBookingReceipt> {
+  assertWithinBookingHorizon(input.date, bookingHorizonDays);
   const interval = roomWindowInterval(input.date, input.startTime, input.endTime);
   const email = normalizeEmail(input.email);
   const outcome = await bookingTransaction(async (tx) => {

@@ -101,6 +101,10 @@ test('assisted booking rejects malformed contacts, guest counts, and intervals b
       { ...validBooking, guestCount: 1.5 },
       { ...validBooking, date: '2027-13-01' },
       { ...validBooking, date: 'not-a-date' },
+      // Instants outside MySQL TIMESTAMP(3): 1970-01-01 07:00 +07:00 is below 00:00:01Z, and
+      // the 2038-01-19 evening window crosses the 03:14:07.999Z ceiling.
+      { ...validBooking, date: '1970-01-01', startTime: '07:00', endTime: '07:30' },
+      { ...validBooking, date: '2038-01-19', startTime: '10:00', endTime: '11:00' },
       // Outside the 07:00-23:00 opening day.
       { ...validBooking, startTime: '06:30', endTime: '07:30' },
       { ...validBooking, startTime: '22:30', endTime: '23:30' },
@@ -165,6 +169,29 @@ test('assisted booking schema normalises the contact and keeps the interval insi
       staffAssistedBooking.safeParse({ ...validBooking, ...interval }).success,
       false,
       JSON.stringify(interval),
+    );
+  }
+
+  // MySQL TIMESTAMP(3) bounds apply to both converted instants: 2038-01-19 09:00-10:00 +07:00
+  // ends at 03:00Z and stays valid, while the 1970 floor and any instant past 03:14:07.999Z fail.
+  assert.equal(
+    staffAssistedBooking.safeParse({
+      ...validBooking,
+      date: '2038-01-19',
+      startTime: '09:00',
+      endTime: '10:00',
+    }).success,
+    true,
+  );
+  for (const outOfRange of [
+    { date: '1970-01-01', startTime: '07:00', endTime: '07:30' },
+    { date: '2038-01-19', startTime: '10:00', endTime: '10:30' },
+    { date: '2038-01-19', startTime: '09:30', endTime: '10:30' },
+  ]) {
+    assert.equal(
+      staffAssistedBooking.safeParse({ ...validBooking, ...outOfRange }).success,
+      false,
+      JSON.stringify(outOfRange),
     );
   }
 });

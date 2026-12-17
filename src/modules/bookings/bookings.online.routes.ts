@@ -1,4 +1,5 @@
 import { Router, type ErrorRequestHandler } from 'express';
+import { DEFAULT_ROOM_BOOKING_HORIZON_DAYS } from '../../config/env.ts';
 import { createErrorHandler } from '../../common/middleware/error-handler.ts';
 import { rateLimit } from '../../common/middleware/rate-limit.ts';
 import { sendMail } from '../notifications/mail.service.ts';
@@ -50,12 +51,22 @@ export const roomBookingOnlineErrorHandler: ErrorRequestHandler = createErrorHan
   ROOM_POLICY_INVALID: 'The configured room pricing policy is invalid.',
 });
 
+/** Public booking settings: the confirmation mailer and the advertised booking horizon. */
+export type RoomBookingOnlineSettings = {
+  mailer?: RoomBookingMailer;
+  bookingHorizonDays?: number;
+};
+
 /**
  * Anonymous study-room booking: request a code for an address, then submit the booking with that
  * code. Both routes enforce the per-address budget; origin, body, and cache rules are applied by
- * the application-level gate so a foreign origin is refused before any handler runs.
+ * the application-level gate so a foreign origin is refused before any handler runs. Creation
+ * accepts only the advertised booking horizon: today through `bookingHorizonDays - 1` days ahead.
  */
-export function roomBookingOnlineRoutes(mailer: RoomBookingMailer = sendMail) {
+export function roomBookingOnlineRoutes({
+  mailer = sendMail,
+  bookingHorizonDays = DEFAULT_ROOM_BOOKING_HORIZON_DAYS,
+}: RoomBookingOnlineSettings = {}) {
   const router = Router();
   router.post(
     '/verification',
@@ -74,7 +85,13 @@ export function roomBookingOnlineRoutes(mailer: RoomBookingMailer = sendMail) {
   router.post('/', rateLimit(ROOM_BOOKING_REQUESTS_PER_MINUTE.create), async (req, res) => {
     res
       .status(201)
-      .json(await createOnlineRoomBooking(onlineRoomBooking.parse(req.body), mailer));
+      .json(
+        await createOnlineRoomBooking(
+          onlineRoomBooking.parse(req.body),
+          bookingHorizonDays,
+          mailer,
+        ),
+      );
   });
   router.post(
     '/management',

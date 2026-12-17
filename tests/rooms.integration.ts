@@ -643,7 +643,7 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
     action: 'TRANSFER',
     targetRoomId: roomB.id,
   } as const;
-  await db.roomBooking.create({
+  const expiredMaintenanceHold = await db.roomBooking.create({
     data: {
       roomId: roomA.id,
       contactName: 'Expired Hold',
@@ -652,6 +652,18 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
       guestCount: 2,
       expectedCheckinAt: new Date(Date.now() - 2 * 86_400_000),
       expectedCheckoutAt: new Date(Date.now() - 86_400_000),
+      status: 'HELD',
+    },
+  });
+  const ongoingExpiredMaintenanceHold = await db.roomBooking.create({
+    data: {
+      roomId: roomA.id,
+      contactName: 'Ongoing Expired Hold',
+      phone: '0900000017',
+      channel: 'STAFF_ASSISTED',
+      guestCount: 2,
+      expectedCheckinAt: new Date(Date.now() - 60 * MILLISECONDS_PER_MINUTE),
+      expectedCheckoutAt: atFutureUtc('18:00:00'),
       status: 'HELD',
     },
   });
@@ -1078,6 +1090,15 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
     (await db.roomBooking.findUniqueOrThrow({ where: { id: bookingMiddle.id } })).status,
     'CANCELLED',
   );
+  assert.equal(
+    (await db.roomBooking.findUniqueOrThrow({ where: { id: expiredMaintenanceHold.id } })).status,
+    'NO_SHOW',
+  );
+  assert.equal(
+    (await db.roomBooking.findUniqueOrThrow({ where: { id: ongoingExpiredMaintenanceHold.id } }))
+      .status,
+    'NO_SHOW',
+  );
 
   // Second resolution on cancelled booking fails with 409 BOOKING_NOT_RESOLVABLE
   await assert.rejects(
@@ -1119,6 +1140,51 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
   );
   assert.equal(exitAgain.status, 409);
   assert.equal(exitAgain.body.error.code, 'ROOM_NOT_IN_MAINTENANCE');
+
+  // Increasing hold_grace_minutes after maintenance cannot reactivate finalized holds on roomA,
+  // while an unreplaced expired hold on active roomB still honors the grace increase.
+  const unreplacedRoomBHold = await db.roomBooking.create({
+    data: {
+      roomId: roomB.id,
+      contactName: 'Unreplaced Active Hold',
+      phone: '0900000018',
+      channel: 'ONLINE',
+      guestCount: 2,
+      expectedCheckinAt: new Date(Date.now() - 60 * MILLISECONDS_PER_MINUTE),
+      expectedCheckoutAt: atFutureUtc('18:00:00'),
+      status: 'HELD',
+    },
+  });
+  await db.systemSetting.upsert({
+    where: { key: 'bookings.hold_grace_minutes' },
+    create: { key: 'bookings.hold_grace_minutes', value: '240' },
+    update: { value: '240' },
+  });
+  try {
+    const checkWindow = { start: atFutureUtc('16:30:00'), end: atFutureUtc('18:00:00') };
+    assert.equal(
+      (await db.roomBooking.findUniqueOrThrow({ where: { id: ongoingExpiredMaintenanceHold.id } }))
+        .status,
+      'NO_SHOW',
+    );
+    assert.equal(
+      await transaction((tx) =>
+        hasRoomIntervalConflict(tx, roomA.id, checkWindow, new Date()),
+      ),
+      false,
+      'maintenance-finalized expired hold stays NO_SHOW after grace increase',
+    );
+    assert.equal(
+      await transaction((tx) =>
+        hasRoomIntervalConflict(tx, roomB.id, checkWindow, new Date()),
+      ),
+      true,
+      'unreplaced expired hold on active room still honors live grace increase',
+    );
+  } finally {
+    await db.systemSetting.delete({ where: { key: 'bookings.hold_grace_minutes' } });
+    await db.roomBooking.delete({ where: { id: unreplacedRoomBHold.id } });
+  }
 
   // Concurrent enter-maintenance contention on roomSmall, gated on the real study_rooms row lock:
   // the first request holds the lock, the second blocks on it, then observes the committed status.
@@ -1411,6 +1477,25 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
     before: { roomId: roomA.id },
     after: { roomId: roomB.id },
   });
+
+  for (const finalizedHold of [expiredMaintenanceHold, ongoingExpiredMaintenanceHold]) {
+    const releaseAudit = audits.find(
+      (row) =>
+        row.action === 'BOOKING_HOLD_RELEASED' &&
+        row.entityType === 'room_bookings' &&
+        (row.entityKey as { id?: number } | null)?.id === finalizedHold.id,
+    );
+    assert.ok(releaseAudit, `Expected BOOKING_HOLD_RELEASED audit for ${finalizedHold.id}`);
+    assert.equal(releaseAudit.employeeId, admin.id);
+    const details = releaseAudit.details as {
+      before?: unknown;
+      after?: unknown;
+      holdGraceMinutes?: number;
+    } | null;
+    assert.deepEqual(details?.before, { status: 'HELD' });
+    assert.deepEqual(details?.after, { status: 'NO_SHOW' });
+    assert.equal(details?.holdGraceMinutes, 45);
+  }
 
   const enterAudit = audits.find(
     (row) =>

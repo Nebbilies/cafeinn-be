@@ -39,38 +39,75 @@ test('CORS allows only the configured frontend origin', async (context) => {
   assert.equal(blocked.headers.get('access-control-allow-origin'), null);
 });
 
-test('customer origin can read public programs and schedules with a separate staff origin', async (context) => {
+test('customer origin can read public programs, schedules, and room availability with a separate staff origin', async (context) => {
   const staffOrigin = 'https://staff.example.test';
   const customerOrigin = 'https://booking.example.test';
   const base = await serve(createApp({ corsOrigin: staffOrigin, eventBookingOrigin: customerOrigin }), context);
   const programs = '/api/v1/public/programs';
-  await Promise.all([programs + '?pageSize=51', programs + '/0', programs + '/0/schedule'].map(async (path) => {
+  const roomAvailability = '/api/v1/public/rooms/availability';
+  await Promise.all([programs + '?pageSize=51', programs + '/0', programs + '/0/schedule', roomAvailability].map(async (path) => {
     const response = await fetch(base + path, { headers: { Origin: customerOrigin } });
     assert.equal(response.status, 400, path);
     assert.equal(response.headers.get('access-control-allow-origin'), customerOrigin, path);
     assert.equal(response.headers.get('access-control-allow-credentials'), null, path);
   }));
 
-  const preflight = (method: string, origin = customerOrigin) => fetch(base + programs + '/1/schedule', {
+  const preflight = (path: string, method: string, origin = customerOrigin) => fetch(base + path, {
     method: 'OPTIONS',
     headers: { Origin: origin, 'Access-Control-Request-Method': method },
   });
-  const [read, head, write, unrelated, staffWrite] = await Promise.all([
-    preflight('GET'),
-    fetch(base + programs + '/0/schedule', { method: 'HEAD', headers: { Origin: customerOrigin } }),
-    preflight('POST'),
-    preflight('GET', 'https://outside.example.test'),
+  const head = (path: string, origin = customerOrigin) => fetch(base + path, {
+    method: 'HEAD',
+    headers: { Origin: origin },
+  });
+  const [
+    read,
+    programHead,
+    write,
+    unrelated,
+    staffWrite,
+    availabilityRead,
+    availabilityHead,
+    availabilityWrite,
+    availabilityUnrelated,
+    availabilityStaffWrite,
+  ] = await Promise.all([
+    preflight(programs + '/1/schedule', 'GET'),
+    head(programs + '/0/schedule'),
+    preflight(programs + '/1/schedule', 'POST'),
+    preflight(programs + '/1/schedule', 'GET', 'https://outside.example.test'),
     fetch(base + '/api/v1/programs/1/cancel', { method: 'POST', headers: { Origin: customerOrigin } }),
+    preflight(roomAvailability, 'GET'),
+    head(roomAvailability),
+    preflight(roomAvailability, 'POST'),
+    preflight(roomAvailability, 'GET', 'https://outside.example.test'),
+    fetch(base + roomAvailability, { method: 'POST', headers: { Origin: customerOrigin } }),
   ]);
   assert.equal(read.status, 204);
   assert.equal(read.headers.get('access-control-allow-origin'), customerOrigin);
-  assert.equal(head.status, 400);
-  assert.equal(head.headers.get('access-control-allow-origin'), customerOrigin);
+  assert.equal(read.headers.get('access-control-allow-credentials'), null);
+  assert.equal(programHead.status, 400);
+  assert.equal(programHead.headers.get('access-control-allow-origin'), customerOrigin);
+  assert.equal(programHead.headers.get('access-control-allow-credentials'), null);
   assert.equal(write.headers.get('access-control-allow-origin'), null);
   assert.equal(unrelated.headers.get('access-control-allow-origin'), null);
   assert.equal(staffWrite.status, 403);
   assert.equal(staffWrite.headers.get('access-control-allow-origin'), null);
   assert.equal((await staffWrite.json()).error.code, 'ORIGIN_REJECTED');
+
+  // Anonymous room availability reads accept the customer origin without staff credentials; a
+  // write preflight, an outside origin, and a customer-origin POST never receive CORS headers.
+  assert.equal(availabilityRead.status, 204);
+  assert.equal(availabilityRead.headers.get('access-control-allow-origin'), customerOrigin);
+  assert.equal(availabilityRead.headers.get('access-control-allow-credentials'), null);
+  assert.equal(availabilityHead.status, 400);
+  assert.equal(availabilityHead.headers.get('access-control-allow-origin'), customerOrigin);
+  assert.equal(availabilityHead.headers.get('access-control-allow-credentials'), null);
+  assert.equal(availabilityWrite.headers.get('access-control-allow-origin'), null);
+  assert.equal(availabilityUnrelated.headers.get('access-control-allow-origin'), null);
+  assert.equal(availabilityStaffWrite.status, 403);
+  assert.equal(availabilityStaffWrite.headers.get('access-control-allow-origin'), null);
+  assert.equal((await availabilityStaffWrite.json()).error.code, 'ORIGIN_REJECTED');
 });
 
 test('wildcard CORS keeps staff cookies and mutations limited to the local portal', async (context) => {

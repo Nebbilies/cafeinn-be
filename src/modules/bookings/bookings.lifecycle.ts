@@ -1,5 +1,6 @@
 import { ApiError } from '../../common/api-error.ts';
 import { audit } from '../../common/audit/audit.ts';
+import type { TimeWindow } from '../../common/utils/time-interval.ts';
 import type { Transaction } from '../../database/transaction.ts';
 import { ROOM_BOOKING_ENTITY_TYPE } from './bookings.constants.ts';
 import {
@@ -12,6 +13,7 @@ import {
   cancelRoomBookingRecord,
   findRoomBookingForMaintenance,
   findRoomBookingsForMaintenance,
+  listExpiredHeldBookingIdsForRoom,
   lockRoomBookings,
   noShowRoomBookingRecord,
   type MaintenanceBookingRow,
@@ -115,11 +117,11 @@ export async function releaseDueHeldBookings(
   tx: Transaction,
   input: { bookingIds: readonly number[]; now?: Date; actorId?: number },
 ): Promise<BookingTransition[]> {
-  const now = input.now ?? new Date();
   const ids = [...new Set(input.bookingIds)];
   if (ids.length === 0) return [];
 
   await lockRoomBookings(tx, ids);
+  const now = input.now ?? new Date();
   const policy = await readBookingPolicy(tx);
   const bookings = await findRoomBookingsForMaintenance(tx, ids);
   const transitions: BookingTransition[] = [];
@@ -136,6 +138,34 @@ export async function releaseDueHeldBookings(
     transitions.push({ booking: updated, applied: true });
   }
   return transitions;
+}
+
+/**
+ * Finds and atomically releases every expired `HELD` booking on `roomId` (optionally limited to
+ * stays intersecting `interval`), reusing `releaseDueHeldBookings` with the caller's `now` so
+ * the status transition and `BOOKING_HOLD_RELEASED` audit match the expiry sweep.
+ */
+export async function releaseExpiredHeldBookingsForRoom(
+  tx: Transaction,
+  input: {
+    roomId: number;
+    now: Date;
+    interval?: TimeWindow;
+    actorId?: number;
+  },
+): Promise<BookingTransition[]> {
+  const bookingIds = await listExpiredHeldBookingIdsForRoom(
+    tx,
+    input.roomId,
+    input.now,
+    input.interval,
+  );
+  if (bookingIds.length === 0) return [];
+  return releaseDueHeldBookings(tx, {
+    bookingIds,
+    now: input.now,
+    actorId: input.actorId,
+  });
 }
 
 /**

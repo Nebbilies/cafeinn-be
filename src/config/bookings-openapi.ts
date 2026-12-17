@@ -196,7 +196,7 @@ const customerLookupOutput: z.ZodType<RoomBookingCustomerLookup> = z.object({
 });
 
 const bookingCreateErrorDescriptions: Record<number, string> = {
-  400: 'Invalid request body or interval (INVALID_INPUT).',
+  400: 'Invalid request body or interval, including an interval outside the supported MySQL TIMESTAMP(3) range (INVALID_INPUT).',
   401: 'Authentication session required or expired (SESSION_REQUIRED).',
   403: 'Origin rejected, or the staff account holds neither rooms.manage nor sales.manage (FORBIDDEN).',
   404: 'Study room not found or already soft-deleted (ROOM_NOT_FOUND).',
@@ -248,7 +248,7 @@ export const bookingPaths = {
       tags: ['Bookings'],
       summary: 'Create an online study-room booking with a verified email',
       description:
-        'Creates one study-room booking after the customer verifies the representative email. The submitted code is consumed in the same transaction that locks the room and the guest identity, re-checks room serviceability, capacity, the effective busy intervals, and the same-guest rule, then inserts the booking as HELD with a BOOKING_CREATED audit entry. A refused creation rolls the consumption back, so the code stays usable. The representative name, phone, and email are required, and the interval follows the same half-hour opening-day rules as the assisted flow. The receipt is the customer-facing shape: the derived booking code, the room and stay, the instant self-cancellation closes, the advisory estimate, and `deliveryStatus`, the result of the confirmation email sent after commit (`SENT` or `FAILED`); a failed send never cancels the booking. The receipt never repeats the representative contact and carries no staff actions. Anonymous; a foreign origin is rejected with 403 ORIGIN_REJECTED and requests are rate-limited per caller address.',
+        'Creates one study-room booking after the customer verifies the representative email. The booking date must fall inside the advertised booking window from today through the last bookable day in Asia/Ho_Chi_Minh; later dates are refused with 400 INVALID_INPUT. The submitted code is consumed in the same transaction that locks the room and the guest identity, re-checks room serviceability, capacity, the effective busy intervals, and the same-guest rule, then inserts the booking as HELD with a BOOKING_CREATED audit entry. A refused creation rolls the consumption back, so the code stays usable. The representative name, phone, and email are required, and the interval follows the same half-hour opening-day rules as the assisted flow. The receipt is the customer-facing shape: the derived booking code, the room and stay, the instant self-cancellation closes, the advisory estimate, and `deliveryStatus`, the result of the confirmation email sent after commit (`SENT` or `FAILED`); a failed send never cancels the booking. The receipt never repeats the representative contact and carries no staff actions. Anonymous; a foreign origin is rejected with 403 ORIGIN_REJECTED and requests are rate-limited per caller address.',
       security: [],
       requestBody: {
         required: true,
@@ -261,7 +261,7 @@ export const bookingPaths = {
           content: jsonContent(roomBookingReceipt),
         },
         ...errorResponses([400, 403, 404, 409, 413, 422, 429, 500, 503], {
-          400: 'Invalid request body or interval (INVALID_INPUT), a wrong, used, or attempt-exhausted code (VERIFICATION_INVALID), or an expired code (VERIFICATION_EXPIRED). No booking is created.',
+          400: 'Invalid request body or interval, including an interval outside the supported MySQL TIMESTAMP(3) range (INVALID_INPUT), a booking date past the advertised last bookable day (INVALID_INPUT), a wrong, used, or attempt-exhausted code (VERIFICATION_INVALID), or an expired code (VERIFICATION_EXPIRED). No booking is created.',
           403: 'Foreign origin (ORIGIN_REJECTED).',
           404: 'Study room not found or already soft-deleted (ROOM_NOT_FOUND).',
           409: 'Guest count above room capacity (ROOM_CAPACITY_EXCEEDED), an effective booking or active rental in the interval (BOOKING_SLOT_TAKEN), the same customer already holds an overlapping booking in any room (CUSTOMER_BOOKING_CONFLICT), or a concurrent booking for the same customer is in progress (BOOKING_CONFLICT).',

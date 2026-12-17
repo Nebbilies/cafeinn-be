@@ -67,8 +67,10 @@ export async function withBookingIdentityLocks<T>(
     }
     return await work();
   } finally {
-    // A deadlock or timeout can leave the release statement failing; the caller is already
-    // unwinding with the real error, and the session ends the lock when the connection closes.
+    // A deadlock or transaction timeout can prevent the release statement from running on `tx`;
+    // the caller is already unwinding with the real error, and returning the connection to the
+    // pool with `resetAfterUse: true` resets session state (releasing any held locks on MariaDB)
+    // or destroys the connection when reset fails.
     for (const name of held) {
       await releaseIdentityLock(tx, name).catch(() => undefined); // NOSONAR
     }

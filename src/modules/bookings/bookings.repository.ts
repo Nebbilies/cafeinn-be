@@ -80,6 +80,37 @@ export async function listDueHeldBookingRows(
   });
 }
 
+/**
+ * Lists `HELD` booking IDs on one room whose hold grace has elapsed at `now`
+ * (`expectedCheckinAt <= holdCutoff`), optionally narrowed to stays intersecting `interval`.
+ */
+export async function listExpiredHeldBookingIdsForRoom(
+  tx: Transaction,
+  roomId: number,
+  now: Date,
+  interval?: TimeWindow,
+): Promise<number[]> {
+  const policy = await readBookingPolicy(tx);
+  const rows = await tx.roomBooking.findMany({
+    where: {
+      roomId,
+      status: 'HELD',
+      AND: [
+        { expectedCheckinAt: { lte: holdCutoff(now, policy.holdGraceMinutes) } },
+        ...(interval === undefined
+          ? []
+          : [
+              { expectedCheckinAt: { lt: interval.end } },
+              { expectedCheckoutAt: { gt: interval.start } },
+            ]),
+      ],
+    },
+    orderBy: { id: 'asc' },
+    select: { id: true },
+  });
+  return rows.map((row) => row.id);
+}
+
 export function findRoomBookingForMaintenance(
   tx: Transaction,
   id: number,

@@ -71,6 +71,7 @@ const publicBookingPaths = [
   "/api/v1/public/programs/:programId/booking-terms",
 ];
 const publicRoomBookingPaths = ["/api/v1/public/room-bookings"];
+const publicRoomAvailabilityPath = "/api/v1/public/rooms/availability";
 const defaultRoomAvailabilityRateLimits: RoomAvailabilityRateLimits = {
   publicPerMinute: DEFAULT_ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT,
   staffPerMinute: DEFAULT_ROOM_AVAILABILITY_STAFF_RATE_LIMIT,
@@ -146,7 +147,13 @@ export function createApp({
     ),
   );
   app.use("/api/v1/public", publicEventBookingRoutes(bookingMailer));
-  app.use("/api/v1/public/room-bookings", roomBookingOnlineRoutes(bookingMailer));
+  app.use(
+    "/api/v1/public/room-bookings",
+    roomBookingOnlineRoutes({
+      mailer: bookingMailer,
+      bookingHorizonDays: roomBookingHorizonDays,
+    }),
+  );
   const customerReadCors = cors((request, callback) => {
     const origin = request.headers.origin;
     const method = request.method === "OPTIONS"
@@ -158,6 +165,8 @@ export function createApp({
   });
   app.get(publicProgramReadPaths, customerReadCors);
   app.options(publicProgramReadPaths, customerReadCors);
+  app.get(publicRoomAvailabilityPath, customerReadCors);
+  app.options(publicRoomAvailabilityPath, customerReadCors);
   app.use(
     cors((request, callback) => {
       const origin = request.headers.origin;
