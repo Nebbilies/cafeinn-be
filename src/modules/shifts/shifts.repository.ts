@@ -16,6 +16,20 @@ export type ShiftRecord = Prisma.CashierShiftGetPayload<{
   select: typeof shiftFields;
 }>;
 
+export const shiftCashMovementFields = {
+  id: true,
+  shiftId: true,
+  kind: true,
+  amount: true,
+  reason: true,
+  employeeId: true,
+  createdAt: true,
+} as const;
+
+export type ShiftCashMovementRecord = Prisma.ShiftCashMovementGetPayload<{
+  select: typeof shiftCashMovementFields;
+}>;
+
 /**
  * The globally open shift, deterministically the lowest ID if legacy data
  * already contains more than one open row.
@@ -32,9 +46,14 @@ export function findOpenShift(tx: Transaction) {
 export function findLatestClosedShift(tx: Transaction) {
   return tx.cashierShift.findFirst({
     where: { closedAt: { not: null } },
-    select: { id: true, countedCash: true },
+    select: shiftFields,
     orderBy: [{ closedAt: "desc" }, { id: "desc" }],
   });
+}
+
+/** Lock the specific shift row so a movement cannot land on a concurrently closed shift. */
+export async function lockShiftRow(tx: Transaction, shiftId: number) {
+  await tx.$queryRaw`SELECT id FROM cashier_shifts WHERE id = ${shiftId} FOR UPDATE`;
 }
 
 export function createCashierShift(
@@ -42,6 +61,13 @@ export function createCashierShift(
   data: Prisma.CashierShiftUncheckedCreateInput,
 ) {
   return tx.cashierShift.create({ data, select: shiftFields });
+}
+
+export function createShiftCashMovement(
+  tx: Transaction,
+  data: Prisma.ShiftCashMovementUncheckedCreateInput,
+) {
+  return tx.shiftCashMovement.create({ data, select: shiftCashMovementFields });
 }
 
 /** Serialize shift writes with a transaction-scoped row lock; never waits. */

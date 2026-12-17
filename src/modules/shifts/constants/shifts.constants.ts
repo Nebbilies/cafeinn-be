@@ -7,6 +7,13 @@ export const SHIFT_CASH_MOVEMENT_KINDS = ["CASH_IN", "CASH_OUT"] as const;
 
 export const MAX_SHIFT_REASON_LENGTH = 255;
 
+/** Refund requests that still represent unresolved handover work. */
+export const PENDING_HANDOVER_REFUND_STATUSES = [
+  "PENDING_APPROVAL",
+  "APPROVED",
+  "FAILED",
+] as const;
+
 /**
  * One immediate `FOR UPDATE NOWAIT` attempt plus a final blocking `FOR UPDATE`
  * attempt. The immediate attempts fail fast so concurrent opens can be observed

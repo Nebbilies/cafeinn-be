@@ -1,45 +1,35 @@
 import { ApiError } from "../../common/api-error.ts";
 import { audit } from "../../common/audit/audit.ts";
-import { isMysqlLockConflict } from "../../database/mysql-lock-conflict.ts";
-import { transaction, type Transaction } from "../../database/transaction.ts";
+import { transaction } from "../../database/transaction.ts";
 import { authorize } from "../auth/auth.service.ts";
 import {
   CASHIER_SHIFT_ENTITY_TYPE,
-  SHIFT_LOCK_ATTEMPTS,
   SHIFTS_MANAGE_PERMISSION,
 } from "./constants/shifts.constants.ts";
-import { shiftDto } from "./shifts.presenter.ts";
+import { openingBalanceFor, readShiftCash } from "./shifts.expected-cash.ts";
+import {
+  pendingHandoverDto,
+  preservedHandoverDto,
+} from "./shifts.handover.presenter.ts";
+import {
+  findPendingHandover,
+  findShiftClosedAuditDetails,
+} from "./shifts.handover.repository.ts";
+import {
+  closedShiftSummaryDto,
+  currentShiftDto,
+  drawerMovementDto,
+  shiftDto,
+} from "./shifts.presenter.ts";
 import {
   createCashierShift,
+  createShiftCashMovement,
   findLatestClosedShift,
   findOpenShift,
-  lockShiftWriteSentinel,
-  waitShiftWriteSentinel,
+  lockShiftRow,
 } from "./shifts.repository.ts";
-import type { OpenShiftInput } from "./shifts.schema.ts";
-
-/**
- * Acquire the sentinel row inside the caller's transaction. Immediate attempts
- * use `NOWAIT` so a competing writer is rejected by the server instead of
- * parking; the last bounded attempt waits, then the state check reports
- * `SHIFT_ALREADY_OPEN`. A lock wait that still times out is reported as a
- * stable 409 rather than an internal error.
- */
-async function acquireShiftWriteLock(tx: Transaction, attempt = 1): Promise<void> {
-  try {
-    if (attempt >= SHIFT_LOCK_ATTEMPTS) {
-      await waitShiftWriteSentinel(tx);
-      return;
-    }
-    await lockShiftWriteSentinel(tx);
-  } catch (error) {
-    if (!isMysqlLockConflict(error)) throw error;
-    if (attempt >= SHIFT_LOCK_ATTEMPTS) {
-      throw new ApiError(409, "SHIFT_WRITE_CONFLICT");
-    }
-    return acquireShiftWriteLock(tx, attempt + 1);
-  }
-}
+import type { OpenShiftInput, ShiftCashMovementInput } from "./shifts.schema.ts";
+import { acquireShiftWriteLock } from "./shifts.write-lock.ts";
 
 /**
  * Open the single cashier shift. The drawer starts from the previous closed
@@ -74,4 +64,85 @@ export function openShift(token: string, input: OpenShiftInput) {
     });
     return shiftDto(row, openingBalance);
   });
+}
+
+/**
+ * Record a valid non-sales drawer movement (`thu chi hợp lệ`) against the open
+ * shift. The sentinel and the shift row are locked first, so a movement can
+ * never land on a shift that closes concurrently. The movement creates no sales
+ * order or payment transaction; it only changes expected cash.
+ */
+export function recordShiftCashMovement(
+  token: string,
+  input: ShiftCashMovementInput,
+) {
+  return transaction(async (tx) => {
+    const actor = await authorize(tx, token, SHIFTS_MANAGE_PERMISSION);
+    await acquireShiftWriteLock(tx);
+    const shift = await findOpenShift(tx);
+    if (!shift) throw new ApiError(409, "SHIFT_NOT_OPEN");
+    await lockShiftRow(tx, shift.id);
+    const movement = await createShiftCashMovement(tx, {
+      shiftId: shift.id,
+      kind: input.kind,
+      amount: input.amount,
+      reason: input.reason,
+      employeeId: actor.id,
+    });
+    await audit(tx, {
+      employeeId: actor.id,
+      action: "SHIFT_CASH_MOVEMENT_RECORDED",
+      entityType: CASHIER_SHIFT_ENTITY_TYPE,
+      entityKey: { id: shift.id },
+      details: { kind: input.kind, amount: input.amount, reason: input.reason },
+    });
+    return drawerMovementDto(movement);
+  });
+}
+
+/**
+ * Read the open shift with live expected cash, cash/bank-transfer/drawer
+ * breakdowns, and pending handover work. A `RepeatableRead` snapshot keeps the
+ * movement totals and the handover list consistent with each other.
+ */
+export function readCurrentShift(token: string) {
+  return transaction(async (tx) => {
+    await authorize(tx, token, SHIFTS_MANAGE_PERMISSION);
+    const shift = await findOpenShift(tx);
+    if (!shift) throw new ApiError(409, "SHIFT_NOT_OPEN");
+    const cash = await readShiftCash(tx, shift);
+    const pending = await findPendingHandover(tx);
+    return currentShiftDto(shift, cash, pendingHandoverDto(pending));
+  }, "RepeatableRead");
+}
+
+/**
+ * Read-only pre-open handover preview. Shows the latest closed shift's counted
+ * cash and preserved handover summary next to the live pending work, whether or
+ * not a shift is currently open. Nothing is written.
+ */
+export function readHandoverPreview(token: string) {
+  return transaction(async (tx) => {
+    await authorize(tx, token, SHIFTS_MANAGE_PERMISSION);
+    const openShift = await findOpenShift(tx);
+    const closedShift = await findLatestClosedShift(tx);
+    const pending = await findPendingHandover(tx);
+    const closeAudit =
+      closedShift === null
+        ? null
+        : await findShiftClosedAuditDetails(tx, closedShift.id);
+    const currentShift =
+      openShift === null
+        ? null
+        : shiftDto(openShift, await openingBalanceFor(tx, openShift));
+    return {
+      shiftOpen: openShift !== null,
+      currentShift,
+      previousClosedShift:
+        closedShift === null ? null : closedShiftSummaryDto(closedShift),
+      previousCountedCash: closedShift?.countedCash ?? 0,
+      preservedHandover: preservedHandoverDto(closeAudit?.details),
+      pendingHandover: pendingHandoverDto(pending),
+    };
+  }, "RepeatableRead");
 }
