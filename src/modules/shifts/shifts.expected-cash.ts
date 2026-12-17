@@ -73,8 +73,12 @@ export async function openingBalanceFor(tx: Transaction, shift: ShiftRecord) {
 export async function readShiftCash(
   tx: Transaction,
   shift: ShiftRecord,
+  previousCountedCash?: number,
 ): Promise<ShiftCash> {
-  const openingBalance = await openingBalanceFor(tx, shift);
+  const openingBalance =
+    previousCountedCash === undefined
+      ? await openingBalanceFor(tx, shift)
+      : previousCountedCash + shift.openingCashAdjustment;
   const payments = await findSucceededPaymentTotals(tx, shift.id);
   const movements = await findDrawerMovements(tx, shift.id);
   const cashCollections = paymentTotals(payments, "COLLECTION", "CASH");

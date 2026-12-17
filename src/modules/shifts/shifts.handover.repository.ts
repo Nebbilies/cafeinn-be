@@ -2,9 +2,15 @@ import type { Prisma } from "../../generated/prisma/client.ts";
 import type { Transaction } from "../../database/transaction.ts";
 import { CASHIER_SHIFT_ENTITY_TYPE, PENDING_HANDOVER_REFUND_STATUSES } from "./constants/shifts.constants.ts";
 
-/** Collections that count toward an order's or rental's collected amount. */
+/** Collections that count toward an order's or rental's net collected amount. */
 const collectedAllocations = {
-  select: { amount: true },
+  select: {
+    amount: true,
+    refundRequests: {
+      where: { status: "COMPLETED" as const },
+      select: { amount: true },
+    },
+  },
   where: { transaction: { kind: "COLLECTION", status: "SUCCEEDED" } },
 } as const;
 

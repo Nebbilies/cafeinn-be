@@ -2,6 +2,8 @@ import type { Transaction } from "../../database/transaction.ts";
 import { ApiError } from "../../common/api-error.ts";
 import {
   findOpenShift as findOpenShiftRow,
+  findShiftById,
+  lockOpenShiftShared,
   type ShiftRecord,
 } from "./shifts.repository.ts";
 
@@ -16,11 +18,15 @@ export function findOpenShift(tx: Transaction) {
 
 /**
  * Require an open cashier shift inside the caller's transaction, throwing
- * `409 SHIFT_NOT_OPEN` when none is open. The seam deliberately exposes no
- * close operation: other modules must never end another cashier's custody.
+ * `409 SHIFT_NOT_OPEN` when none is open. Acquires a shared row lock on the
+ * open shift so concurrent writes stay parallel while a shift close waits for
+ * in-flight writes before freezing expected cash. The seam deliberately exposes
+ * no close operation: other modules must never end another cashier's custody.
  */
 export async function requireOpenShift(tx: Transaction): Promise<ShiftRecord> {
-  const shift = await findOpenShift(tx);
-  if (!shift) throw new ApiError(409, "SHIFT_NOT_OPEN");
+  const shiftId = await lockOpenShiftShared(tx);
+  if (shiftId === null) throw new ApiError(409, "SHIFT_NOT_OPEN");
+  const shift = await findShiftById(tx, shiftId);
+  if (shift?.closedAt !== null) throw new ApiError(409, "SHIFT_NOT_OPEN");
   return shift;
 }

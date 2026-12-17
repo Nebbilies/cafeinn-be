@@ -817,8 +817,8 @@ test("cashier shift open chains the drawer handover without moving prior money",
           serviceType: "TAKEAWAY",
           status: "OPEN",
           totalAmount: 100_000,
-          collectedAmount: 75_000,
-          remainingAmount: 25_000,
+          collectedAmount: 72_500,
+          remainingAmount: 27_500,
           createdAt: openOrder.createdAt.toISOString(),
         },
       ]);
@@ -1108,7 +1108,7 @@ test("cashier shift open chains the drawer handover without moving prior money",
 
       assert.deepEqual(
         closedResult.handover.orders.map(({ id, remainingAmount }) => ({ id, remainingAmount })),
-        [{ id: openOrder.id, remainingAmount: 25_000 }],
+        [{ id: openOrder.id, remainingAmount: 27_500 }],
       );
       assert.deepEqual(
         closedResult.handover.roomRentals.map(({ id, totalAmount, remainingAmount }) => ({
@@ -1344,6 +1344,113 @@ test("cashier shift open chains the drawer handover without moving prior money",
         await db.cashierShift.count({ where: { closedAt: null } }),
         0,
         "both closes leave the drawer closed exactly once",
+      );
+    },
+  );
+
+  await context.test(
+    "an in-flight open-shift payment blocks close until committed and lands in expected cash",
+    async () => {
+      const seamShift = await openShiftOrFail(base, firstCookie, {});
+      assert.equal(seamShift.openingBalance, 362_000);
+
+      let resolveSeamAcquired!: () => void;
+      const seamAcquired = new Promise<void>((resolve) => {
+        resolveSeamAcquired = resolve;
+      });
+      let releaseSeam!: () => void;
+      const seamReleased = new Promise<void>((resolve) => {
+        releaseSeam = resolve;
+      });
+      const paymentWorker = transaction(async (tx) => {
+        const open = await requireOpenShift(tx);
+        resolveSeamAcquired();
+        await seamReleased;
+        await tx.paymentTransaction.create({
+          data: {
+            receivedInShiftId: open.id,
+            kind: "COLLECTION",
+            method: "CASH",
+            amount: 25_000,
+            cashTendered: 25_000,
+            status: "SUCCEEDED",
+          },
+        });
+        return open.id;
+      });
+
+      let closeWorker: Promise<Response> | undefined;
+      try {
+        await Promise.race([
+          seamAcquired,
+          paymentWorker.then(
+            () => {
+              throw new Error("payment finished before signaling shared lock");
+            },
+            (error: unknown) => {
+              throw error;
+            },
+          ),
+          lockProbeTimeout("open-shift seam"),
+        ]);
+
+        // Prove requireOpenShift holds a real InnoDB shared lock on the open
+        // shift row so closeShift's FOR UPDATE must wait for this payment.
+        await assert.rejects(
+          transaction(async (tx) => {
+            await tx.$queryRaw`
+              SELECT id FROM cashier_shifts WHERE id = ${seamShift.id} FOR UPDATE NOWAIT
+            `;
+          }),
+          "FOR UPDATE NOWAIT must conflict while requireOpenShift holds its shared lock",
+        );
+
+        closeWorker = closeShiftRequest(base, firstCookie, seamShift.id, {
+          countedCash: 387_000,
+        });
+        releaseSeam();
+        assert.equal(await paymentWorker, seamShift.id);
+
+        const closed = shiftCloseOutput.parse(await readJson(await closeWorker, 200));
+        assert.equal(closed.expectedCash, 387_000);
+        assert.equal(closed.difference, 0);
+      } finally {
+        releaseSeam();
+        await Promise.allSettled(closeWorker ? [paymentWorker, closeWorker] : [paymentWorker]);
+      }
+    },
+  );
+
+  await context.test(
+    "a drawer cash movement racing a close serializes and never lands on the closed shift",
+    async () => {
+      const movementRaceShift = await openShiftOrFail(base, firstCookie, {});
+      assert.equal(movementRaceShift.openingBalance, 387_000);
+
+      const [closeResponse, movementResponse] = await raceConcurrentShiftWrites(
+        db,
+        "close-vs-movement",
+        [
+          () =>
+            closeShiftRequest(base, firstCookie, movementRaceShift.id, {
+              countedCash: 387_000,
+            }),
+          () =>
+            movementRequest(base, secondCookie, {
+              kind: "CASH_IN",
+              amount: 15_000,
+              reason: "Late change top-up",
+            }),
+        ],
+      );
+      const closed = shiftCloseOutput.parse(await readJson(closeResponse, 200));
+      assert.equal(closed.expectedCash, 387_000);
+      assert.equal(movementResponse.status, 409);
+      assert.equal((await movementResponse.json()).error.code, "SHIFT_NOT_OPEN");
+      assert.equal(
+        await db.shiftCashMovement.count({ where: { shiftId: movementRaceShift.id } }),
+        0,
+        "no drawer movement may land on a shift that closed concurrently",
       );
     },
   );
@@ -1620,10 +1727,10 @@ test("cashier shift open chains the drawer handover without moving prior money",
       const detail = await readShiftDetailOrFail(base, reportCookie, reportShift.id);
       assert.equal(detail.shift.id, reportShift.id);
       assert.equal(detail.shift.closedAt, null);
-      assert.equal(detail.shift.openingBalance, 362_000);
+      assert.equal(detail.shift.openingBalance, 387_000);
       assert.equal(detail.employee.id, firstCashier.id);
       assert.equal(detail.employee.fullName, "shifts-sales-1");
-      assert.equal(detail.expectedCash, 399_000);
+      assert.equal(detail.expectedCash, 424_000);
       assert.equal(detail.countedCash, null);
       assert.equal(detail.difference, null);
       assert.equal(detail.explanation, null);

@@ -99,7 +99,6 @@ export function recordShiftCashMovement(
     await acquireShiftWriteLock(tx);
     const shift = await findOpenShift(tx);
     if (!shift) throw new ApiError(409, "SHIFT_NOT_OPEN");
-    await lockShiftRow(tx, shift.id);
     const movement = await createShiftCashMovement(tx, {
       shiftId: shift.id,
       kind: input.kind,
@@ -346,7 +345,7 @@ export async function readShiftReportDetail(token: string, shiftId: number) {
   return transaction(async (tx) => {
     const row = await findShiftReport(tx, shiftId);
     if (row === null) throw new ApiError(404, "SHIFT_NOT_FOUND");
-    const cash = await readShiftCash(tx, row);
+    const cash = await readShiftCash(tx, row, row.previousShift?.countedCash ?? 0);
     if (row.closedAt === null) return shiftDetailDto(row, cash, null, null);
     const evidence = await findShiftCloseEvidence(tx, row.id);
     return shiftDetailDto(row, cash, evidence.reconciliation, evidence.handover);

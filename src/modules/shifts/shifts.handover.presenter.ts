@@ -3,8 +3,20 @@ import type { RefundStatus } from "../../generated/prisma/enums.ts";
 import type { PendingHandoverRows } from "./shifts.handover.repository.ts";
 import { pendingHandover, type PendingHandoverDto } from "./shifts.schema.ts";
 
-function sumAmounts(allocations: readonly { amount: number }[]) {
-  return allocations.reduce((total, allocation) => total + allocation.amount, 0);
+function sumNetCollected(
+  allocations: readonly {
+    amount: number;
+    refundRequests: readonly { amount: number }[];
+  }[],
+) {
+  const net = allocations.reduce((total, allocation) => {
+    const refunded = allocation.refundRequests.reduce(
+      (refundTotal, request) => refundTotal + request.amount,
+      0,
+    );
+    return total + allocation.amount - refunded;
+  }, 0);
+  return Math.max(0, net);
 }
 
 function unresolvedRefundStatus(
@@ -24,7 +36,7 @@ function unresolvedRefundStatus(
 export function pendingHandoverDto(rows: PendingHandoverRows): PendingHandoverDto {
   return {
     orders: rows.orders.map((order) => {
-      const collectedAmount = sumAmounts(order.paymentAllocations);
+      const collectedAmount = sumNetCollected(order.paymentAllocations);
       return {
         id: order.id,
         serviceType: order.serviceType,
@@ -36,7 +48,7 @@ export function pendingHandoverDto(rows: PendingHandoverRows): PendingHandoverDt
       };
     }),
     roomRentals: rows.roomRentals.map((rental) => {
-      const collectedAmount = sumAmounts(rental.paymentAllocations);
+      const collectedAmount = sumNetCollected(rental.paymentAllocations);
       return {
         id: rental.id,
         roomId: rental.roomId,

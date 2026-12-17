@@ -76,6 +76,19 @@ export async function lockShiftRow(tx: Transaction, shiftId: number) {
   await tx.$queryRaw`SELECT id FROM cashier_shifts WHERE id = ${shiftId} FOR UPDATE`;
 }
 
+/**
+ * Lock the open shift row with a shared lock so concurrent payments stay
+ * parallel while a shift close waits for in-flight writes before freezing
+ * expected cash.
+ */
+export async function lockOpenShiftShared(tx: Transaction): Promise<number | null> {
+  const rows = await tx.$queryRaw<{ id: number | bigint }[]>`
+    SELECT id FROM cashier_shifts WHERE closed_at IS NULL ORDER BY id ASC LIMIT 1 LOCK IN SHARE MODE
+  `;
+  const first = rows[0];
+  return first === undefined ? null : Number(first.id);
+}
+
 export function createCashierShift(
   tx: Transaction,
   data: Prisma.CashierShiftUncheckedCreateInput,
