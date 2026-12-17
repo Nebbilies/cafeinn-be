@@ -46,6 +46,20 @@ const validMovementBody = {
   reason: "Change top-up",
 };
 
+async function expectInvalidPaths(
+  base: string,
+  paths: readonly string[],
+  init: RequestInit,
+): Promise<void> {
+  await Promise.all(
+    paths.map(async (path) => {
+      const response = await fetch(base + path, init);
+      assert.equal(response.status, 400, path);
+      assert.equal((await response.json()).error.code, "INVALID_INPUT", path);
+    }),
+  );
+}
+
 const invalidMovementBodies: readonly unknown[] = [
   { ...validMovementBody, amount: 0 },
   { ...validMovementBody, amount: -1 },
@@ -483,17 +497,14 @@ test("shift closes reject invalid counted cash, explanations, identifiers, and b
     sessionCookie,
   );
 
-  const invalidPaths = ["/api/v1/shifts/0/close", "/api/v1/shifts/not-a-number/close"];
-  await Promise.all(
-    invalidPaths.map(async (path) => {
-      const response = await fetch(base + path, {
-        method: "POST",
-        headers: { cookie: sessionCookie, "content-type": "application/json" },
-        body: JSON.stringify({ countedCash: 0 }),
-      });
-      assert.equal(response.status, 400, path);
-      assert.equal((await response.json()).error.code, "INVALID_INPUT", path);
-    }),
+  await expectInvalidPaths(
+    base,
+    ["/api/v1/shifts/0/close", "/api/v1/shifts/not-a-number/close"],
+    {
+      method: "POST",
+      headers: { cookie: sessionCookie, "content-type": "application/json" },
+      body: JSON.stringify({ countedCash: 0 }),
+    },
   );
 });
 
@@ -573,6 +584,7 @@ test("OpenAPI documents the shift close path, schemas, security, and error codes
 
   const closed = operation.responses["200"].content["application/json"].schema;
   assert.equal(closed.additionalProperties, false);
+  const closedRequired = new Set<string>(closed.required);
   for (const field of [
     "shift",
     "expectedCash",
@@ -581,7 +593,7 @@ test("OpenAPI documents the shift close path, schemas, security, and error codes
     "explanation",
     "handover",
   ]) {
-    assert.ok(closed.required.includes(field), field);
+    assert.ok(closedRequired.has(field), field);
   }
   for (const status of [400, 401, 403, 404, 409, 500]) {
     assert.ok(operation.responses[status], String(status));
@@ -620,17 +632,10 @@ test("shift history rejects invalid pagination, filters, sort, and identifiers",
     sessionCookie,
   );
 
-  const invalidPaths = [
-    "/api/v1/shifts/0",
-    "/api/v1/shifts/not-a-number",
-    "/api/v1/shifts/2147483648",
-  ];
-  await Promise.all(
-    invalidPaths.map(async (path) => {
-      const response = await fetch(base + path, { headers: { cookie: sessionCookie } });
-      assert.equal(response.status, 400, path);
-      assert.equal((await response.json()).error.code, "INVALID_INPUT", path);
-    }),
+  await expectInvalidPaths(
+    base,
+    ["/api/v1/shifts/0", "/api/v1/shifts/not-a-number", "/api/v1/shifts/2147483648"],
+    { headers: { cookie: sessionCookie } },
   );
 });
 
@@ -776,6 +781,7 @@ test("OpenAPI documents the shift history list and detail paths", async (context
   assert.match(detail.responses["404"].description, /SHIFT_NOT_FOUND/);
   const found = detail.responses["200"].content["application/json"].schema;
   assert.equal(found.additionalProperties, false);
+  const foundRequired = new Set<string>(found.required);
   for (const field of [
     "shift",
     "employee",
@@ -786,7 +792,7 @@ test("OpenAPI documents the shift history list and detail paths", async (context
     "cash",
     "handover",
   ]) {
-    assert.ok(found.required.includes(field), field);
+    assert.ok(foundRequired.has(field), field);
   }
   assert.equal((await fetch(base + "/api-docs/")).status, 200);
 });

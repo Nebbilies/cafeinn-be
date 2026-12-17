@@ -17,12 +17,7 @@ import type {
   ShiftReportRecord,
 } from "./shifts.repository.ts";
 
-/**
- * Cashier shift response. `openingBalance` is derived at read time from the
- * predecessor's counted cash plus this shift's stored adjustment, so the
- * handover figure is always the same arithmetic the close recorded.
- */
-export function shiftDto(row: ShiftRecord, openingBalance: number): ShiftDto {
+function shiftCustodyDto(row: ShiftRecord): ClosedShiftSummaryDto {
   return {
     id: row.id,
     employeeId: row.employeeId,
@@ -30,8 +25,19 @@ export function shiftDto(row: ShiftRecord, openingBalance: number): ShiftDto {
     openedAt: row.openedAt.toISOString(),
     closedAt: row.closedAt?.toISOString() ?? null,
     openingCashAdjustment: row.openingCashAdjustment,
-    openingBalance,
     countedCash: row.countedCash,
+  };
+}
+
+/**
+ * Cashier shift response. `openingBalance` is derived at read time from the
+ * predecessor's counted cash plus this shift's stored adjustment, so the
+ * handover figure is always the same arithmetic the close recorded.
+ */
+export function shiftDto(row: ShiftRecord, openingBalance: number): ShiftDto {
+  return {
+    ...shiftCustodyDto(row),
+    openingBalance,
   };
 }
 
@@ -117,15 +123,7 @@ export function shiftDetailDto(
 }
 
 export function closedShiftSummaryDto(row: ShiftRecord): ClosedShiftSummaryDto {
-  return {
-    id: row.id,
-    employeeId: row.employeeId,
-    previousShiftId: row.previousShiftId,
-    openedAt: row.openedAt.toISOString(),
-    closedAt: row.closedAt?.toISOString() ?? null,
-    openingCashAdjustment: row.openingCashAdjustment,
-    countedCash: row.countedCash,
-  };
+  return shiftCustodyDto(row);
 }
 
 /**

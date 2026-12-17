@@ -17,9 +17,9 @@ function unresolvedRefundStatus(
 }
 
 /**
- * Live pending handover list. Wave 3 serializes this same payload into the
- * `SHIFT_CLOSED` audit details, so the preview and the preserved close summary
- * stay one contract.
+ * Live pending handover list. Closing a shift serializes this same payload into
+ * the `SHIFT_CLOSED` audit details, so the preview and the preserved close
+ * summary stay one contract.
  */
 export function pendingHandoverDto(rows: PendingHandoverRows): PendingHandoverDto {
   return {

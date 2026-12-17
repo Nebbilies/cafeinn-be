@@ -30,12 +30,12 @@ export function fakeAuthTx(
   };
   const refreshes: Date[] = [];
   const tx = {
-    $queryRaw: async () => (employee ? [{ id: employee.id }] : []),
+    $queryRaw: () => Promise.resolve(employee ? [{ id: employee.id }] : []),
     authSession: {
-      findUnique: async () => session,
-      update: async ({ data }: { data: { updatedAt: Date } }) => {
+      findUnique: () => Promise.resolve(session),
+      update: ({ data }: { data: { updatedAt: Date } }) => {
         refreshes.push(data.updatedAt);
-        return {};
+        return Promise.resolve({});
       },
     },
   } as unknown as Transaction;

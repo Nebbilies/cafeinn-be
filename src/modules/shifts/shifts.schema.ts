@@ -80,15 +80,19 @@ export const listShiftsQuery = paginationQuery
   .strict()
   .refine(orderedShiftInstants, { path: ["to"], message: "End must be after start." });
 
-export const shiftOutput = z.strictObject({
+const shiftCustodyFields = {
   id: z.int(),
   employeeId: z.int(),
   previousShiftId: z.int().nullable(),
   openedAt: z.iso.datetime(),
   closedAt: z.iso.datetime().nullable(),
   openingCashAdjustment: z.int(),
-  openingBalance: z.int().nonnegative(),
   countedCash: z.int().nonnegative().nullable(),
+};
+
+export const shiftOutput = z.strictObject({
+  ...shiftCustodyFields,
+  openingBalance: z.int().nonnegative(),
 });
 
 export const shiftCashMovementOutput = z.strictObject({
@@ -106,13 +110,17 @@ const cashTotals = z.strictObject({
   total: z.int().nonnegative(),
 });
 
-export const shiftCashBreakdown = z.strictObject({
+const shiftCashTotalFields = {
   cashCollections: cashTotals,
   cashRefunds: cashTotals,
   bankTransferCollections: cashTotals,
   bankTransferRefunds: cashTotals,
   cashIn: cashTotals,
   cashOut: cashTotals,
+};
+
+export const shiftCashBreakdown = z.strictObject({
+  ...shiftCashTotalFields,
   movements: z.array(shiftCashMovementOutput),
 });
 
@@ -203,15 +211,7 @@ export const currentShiftOutput = z.strictObject({
   pendingHandover,
 });
 
-export const closedShiftSummary = z.strictObject({
-  id: z.int(),
-  employeeId: z.int(),
-  previousShiftId: z.int().nullable(),
-  openedAt: z.iso.datetime(),
-  closedAt: z.iso.datetime().nullable(),
-  openingCashAdjustment: z.int(),
-  countedCash: z.int().nonnegative().nullable(),
-});
+export const closedShiftSummary = z.strictObject(shiftCustodyFields);
 
 export const handoverPreviewOutput = z.strictObject({
   shiftOpen: z.boolean(),
@@ -235,12 +235,7 @@ export const shiftClosedDetails = z.strictObject({
   difference: z.int(),
   openingBalance: z.int(),
   openingCashAdjustment: z.int(),
-  cashCollections: cashTotals,
-  cashRefunds: cashTotals,
-  bankTransferCollections: cashTotals,
-  bankTransferRefunds: cashTotals,
-  cashIn: cashTotals,
-  cashOut: cashTotals,
+  ...shiftCashTotalFields,
   ownerEmployeeId: z.int(),
   closedByEmployeeId: z.int(),
   explanation: z.string().nullable(),

@@ -216,6 +216,21 @@ async function readJson(response: Response, status: number) {
   return response.json();
 }
 
+/** Assert every GET path rejects the caller with 403 FORBIDDEN. */
+async function expectForbiddenGets(
+  base: string,
+  cookie: string,
+  paths: readonly string[],
+): Promise<void> {
+  await Promise.all(
+    paths.map(async (path) => {
+      const denied = await getWithCookie(base, path, cookie);
+      assert.equal(denied.status, 403, path);
+      assert.equal((await denied.json()).error.code, "FORBIDDEN", path);
+    }),
+  );
+}
+
 /** Read the open shift with live expected cash and pending work. */
 async function readCurrentShiftOrFail(base: string, cookie: string) {
   return currentShiftOutput.parse(
@@ -678,15 +693,10 @@ test("cashier shift open chains the drawer handover without moving prior money",
           });
           assert.equal(denyMovement.status, 403);
           assert.equal((await denyMovement.json()).error.code, "FORBIDDEN");
-          await Promise.all(
-            ["/api/v1/shifts/current", "/api/v1/shifts/handover-preview"].map(
-              async (path) => {
-                const denied = await getWithCookie(base, path, cookie);
-                assert.equal(denied.status, 403, path);
-                assert.equal((await denied.json()).error.code, "FORBIDDEN", path);
-              },
-            ),
-          );
+          await expectForbiddenGets(base, cookie, [
+            "/api/v1/shifts/current",
+            "/api/v1/shifts/handover-preview",
+          ]);
         }),
       );
       assert.equal(await db.shiftCashMovement.count({ where: { shiftId: drawerShift.id } }), 2);
@@ -1393,16 +1403,12 @@ test("cashier shift open chains the drawer handover without moving prior money",
     "shift history requires reports.read and grants no drawer control",
     async () => {
       await Promise.all(
-        [secondCookie, eventCookie, adminCookie].map(async (cookie) => {
-          const paths = ["/api/v1/shifts", `/api/v1/shifts/${closeShiftId}`];
-          await Promise.all(
-            paths.map(async (path) => {
-              const denied = await getWithCookie(base, path, cookie);
-              assert.equal(denied.status, 403, path);
-              assert.equal((await denied.json()).error.code, "FORBIDDEN", path);
-            }),
-          );
-        }),
+        [secondCookie, eventCookie, adminCookie].map((cookie) =>
+          expectForbiddenGets(base, cookie, [
+            "/api/v1/shifts",
+            `/api/v1/shifts/${closeShiftId}`,
+          ]),
+        ),
       );
     },
   );
