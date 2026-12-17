@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import mariadb, { type Connection } from "mariadb";
@@ -31,6 +32,12 @@ type HttpResult = { status: number; body: {
   pagination: { totalItems: number };
   heldGuestCount: number;
   status: string;
+  attendanceId: number;
+  surchargeId: number;
+  replayed: boolean;
+  held: number;
+  remaining: number;
+  arrived: number;
 } };
 
 async function waitForAreaLock(blocker: Connection, areaId: number, workers: Promise<{ status: number }>[]) {
@@ -200,6 +207,111 @@ test("BL-052 reservations use the published program and enforce the shared capac
     } });
     return row;
   }
+
+  const admissionPath = (id: number, flow: string) => `/api/v1/programs/${id}/admissions/${flow}`;
+  const admissionInput = { guestCount: 1, guestConfirmed: true, expectedSurchargePerPerson: 40_000 };
+  async function liveEvent(name: string, capacity: number) {
+    const event = await fixture(name, capacity);
+    const now = Date.now();
+    return db.program.update({ where: { id: event.id }, data: {
+      startsAt: new Date(now - 60_000), endsAt: new Date(now + 3_600_000),
+    } });
+  }
+
+  await context.test("BL-053 reservation batches, replays and direct arrivals share capacity without duplicate charges", async () => {
+    const event = await liveEvent("Batch check-in", 4);
+    const booking = await addBooking(event.id, { guests: 3, phone: "0901234567" });
+    const first = { ...admissionInput, operationId: randomUUID(), expectedArrivedGuestCount: 0, bookingCode: bookingCode(booking.id) };
+    const direct = {
+      ...admissionInput, operationId: randomUUID(), source: "ALREADY_SEATED", phone: "+84 901234567", contactName: "Another guest",
+    };
+    const bookedPath = admissionPath(event.id, "bookings");
+    const walkInPath = admissionPath(event.id, "walk-ins");
+
+    error(await post(bookedPath, first, sales), 403, "FORBIDDEN");
+    error(await post(walkInPath, direct, staff), 409, "DIRECT_ADMISSION_ACTIVE_BOOKING");
+    error(await post(bookedPath, { ...first, guestCount: 4 }, staff), 409, "BOOKING_HOLD_EXCEEDED");
+    const admitted = await post(bookedPath, first, staff);
+    assert.equal(admitted.status, 201, JSON.stringify(admitted.body));
+    assert.deepEqual([admitted.body.arrived, admitted.body.held, admitted.body.remaining], [1, 2, 1]);
+    error(await post(bookedPath, { ...first, operationId: randomUUID() }, secondStaff), 409, "BOOKING_ARRIVALS_CHANGED");
+    const second = await post(bookedPath, {
+      ...first, operationId: randomUUID(), guestCount: 2, expectedArrivedGuestCount: 1,
+    }, secondStaff);
+    assert.equal(second.status, 201, JSON.stringify(second.body));
+    assert.equal(second.body.attendanceId, admitted.body.attendanceId);
+    assert.deepEqual([second.body.arrived, second.body.held, second.body.remaining], [3, 0, 1]);
+    assert.equal((await db.eventBooking.findUniqueOrThrow({ where: { id: booking.id } })).status, "ARRIVED");
+    assert.deepEqual(await post(bookedPath, first, staff), { status: 200, body: { ...admitted.body, replayed: true } });
+    error(await post(bookedPath, { ...first, guestCount: 2 }, staff), 409, "ADMISSION_OPERATION_CONFLICT");
+    error(await post(walkInPath, direct, staff), 409, "DIRECT_ADMISSION_CONFIRM_NEW_GUESTS");
+    const walkIn = await post(walkInPath, { ...direct, newGuestsConfirmed: true }, staff);
+    assert.equal(walkIn.status, 201, JSON.stringify(walkIn.body));
+    assert.notEqual(walkIn.body.attendanceId, admitted.body.attendanceId);
+    assert.equal(walkIn.body.remaining, 0);
+    const charges = await db.eventSurcharge.findMany({
+      where: { checkIn: { attendance: { specialEventId: event.id } } }, orderBy: { id: "asc" },
+    });
+    assert.deepEqual(charges.map(({ amount, orderId }) => [amount, orderId]), [
+      [40_000, null], [80_000, null], [40_000, null],
+    ]);
+    const record = await fetch(base + admissionPath(event.id, String(admitted.body.attendanceId)), { headers: staff });
+    assert.equal(record.status, 200);
+    const detail = await record.json();
+    assert.deepEqual(detail.checkIns.map(({ guestCount }: { guestCount: number }) => guestCount), [1, 2]);
+    assert.equal(detail.checkIns[0].metadata.source, "BOOKING");
+  });
+
+  await context.test("BL-053 last-place admission serializes concurrent writers and records a free surcharge", async () => {
+    const event = await liveEvent("One place at a free event", 1);
+    const path = admissionPath(event.id, "walk-ins");
+    await db.specialEvent.update({ where: { programId: event.id }, data: { surchargePerPerson: 0 } });
+    const input = {
+      ...admissionInput, operationId: randomUUID(), source: "WALK_IN", phone: "0910000001", contactName: "Free guest",
+    };
+    error(await post(path, input, staff), 409, "EVENT_SURCHARGE_CHANGED");
+    const confirmed = { ...input, expectedSurchargePerPerson: 0 };
+    error(await post(path, { ...confirmed, guestConfirmed: false }, staff), 422, "SURCHARGE_NOT_ACCEPTED");
+    const results = await raceAtAreaLock(area.id, [
+      () => post(path, confirmed, staff),
+      () => post(path, { ...confirmed, operationId: randomUUID(), phone: "0910000002" }, secondStaff),
+    ]);
+    const accepted = results.find(({ status }) => status === 201);
+    const rejected = results.find(({ status }) => status === 409);
+    assert.ok(accepted);
+    assert.ok(rejected);
+    error(rejected, 409, "EVENT_CAPACITY_EXCEEDED");
+    const charges = await db.eventSurcharge.findMany({ where: { checkIn: { attendance: { specialEventId: event.id } } } });
+    assert.deepEqual(charges.map(({ amount, orderId }) => [amount, orderId]), [[0, null]]);
+    assert.equal(await db.eventAttendance.count({ where: { specialEventId: event.id } }), 1);
+  });
+
+  await context.test("BL-053 preserves previous arrivals after expiry and pauses both flows during disruption", async () => {
+    const event = await liveEvent("Expired partial group with an updating schedule", 3);
+    const phone = "0901234567";
+    const booking = await addBooking(event.id, {
+      guests: 3, arrived: 1, phone, holdUntil: new Date(Date.now() - 60_000),
+    });
+    const bookedPath = admissionPath(event.id, "bookings");
+    const directPath = admissionPath(event.id, "walk-ins");
+    const batch = {
+      ...admissionInput, operationId: randomUUID(), expectedArrivedGuestCount: 1, bookingCode: bookingCode(booking.id),
+    };
+    const direct = {
+      ...admissionInput, operationId: randomUUID(), source: "WALK_IN", phone, contactName: "Late guest", newGuestsConfirmed: true,
+    };
+    await db.program.update({ where: { id: event.id }, data: { scheduleDisruptedAt: new Date() } });
+    error(await post(bookedPath, batch, staff), 409, "EVENT_ADMISSION_UPDATING");
+    error(await post(directPath, direct, staff), 409, "EVENT_ADMISSION_UPDATING");
+    await db.program.update({ where: { id: event.id }, data: { scheduleDisruptedAt: null } });
+    error(await post(bookedPath, batch, staff), 409, "BOOKING_HOLD_UNAVAILABLE");
+    error(await post(directPath, { ...direct, newGuestsConfirmed: false }, staff), 409, "DIRECT_ADMISSION_CONFIRM_NEW_GUESTS");
+    assert.equal(await db.eventCheckIn.count({ where: { attendance: { specialEventId: event.id } } }), 1);
+    const admitted = await post(directPath, direct, staff);
+    assert.equal(admitted.status, 201, JSON.stringify(admitted.body));
+    assert.deepEqual([admitted.body.arrived, admitted.body.held, admitted.body.remaining], [2, 0, 1]);
+    assert.equal(await db.eventCheckIn.count({ where: { attendance: { eventBookingId: booking.id } } }), 1);
+  });
 
   await context.test("email OTP scope, single use, SMTP refusal and verified resend", async () => {
     const event = await fixture("Online OTP");

@@ -58,6 +58,17 @@ function searchCondition(search: Search) {
   `;
 }
 
+export async function findBookingsByPhone(tx: Transaction, programId: number, phone: string) {
+  const ids = await tx.$queryRaw<{ id: number }[]>`
+    SELECT id FROM event_bookings WHERE special_event_id = ${programId}
+      AND ${searchCondition({ by: "PHONE", value: phone })}
+  `;
+  return tx.eventBooking.findMany({
+    where: { id: { in: ids.map(({ id }) => id) } },
+    include: { eventAttendance: attendance },
+  });
+}
+
 export async function findBookingPage(
   tx: Transaction,
   search: Search,
