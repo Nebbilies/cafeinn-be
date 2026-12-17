@@ -278,10 +278,17 @@ async function invalidateProposalsAfterDraftMove(tx: Transaction, program: Progr
   await invalidateOpenProposals(tx, program.id, { windows, now: new Date() });
 }
 
+async function authorizeDraftOwner(tx: Transaction, token: string, ownerAccountId: number) {
+  const actor = await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
+  if (actor.id !== ownerAccountId) throw new ApiError(409, "DRAFT_OWNER_CHANGED", "Sign in as the account that owns this draft.");
+  return actor;
+}
+
 export async function save(token: string, programId: number, versionId: number, input: z.output<typeof saveDraft>, image?: ImageInput) {
+  if (image) await transaction((tx) => authorizeDraftOwner(tx, token, input.ownerAccountId));
   const { detail, retired } = await saveWithProgramCover(token, image, input.snapshot.program.coverImageUrl,
     (upload) => transaction(async (tx) => {
-    const actor = await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
+    const actor = await authorizeDraftOwner(tx, token, input.ownerAccountId);
     const program = await lockProgramContext(tx, programId, input.snapshot.program.areaId);
     requireRevision(program, input.programRevision);
     const version = await requireVersion(tx, programId, versionId);

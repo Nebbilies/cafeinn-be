@@ -165,7 +165,7 @@ function operation(
       ? {
           requestBody: {
             required: true,
-            content: { ...content(options.input, "input"), ...(options.image && imageMultipartContent) },
+            content: { ...content(options.input, "input"), ...(options.image && imageMultipartContent()) },
           },
         }
       : {}),
