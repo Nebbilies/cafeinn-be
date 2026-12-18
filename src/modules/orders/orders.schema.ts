@@ -5,6 +5,7 @@ import {
 } from "../../common/constants/database-limits.constants.ts";
 import { positiveIntId } from "../../common/schemas/positive-int-id.schema.ts";
 import {
+  MAX_ORDER_LINES_PER_REQUEST,
   MAX_ORDER_NOTE_LENGTH,
   MAX_ORDER_REQUEST_KEY_LENGTH,
 } from "./orders.constants.ts";
@@ -99,6 +100,11 @@ export const orderLineInput = z.strictObject({
 const requestKeyValue = z.string().min(1).max(MAX_ORDER_REQUEST_KEY_LENGTH);
 const requestKey = requestKeyValue.optional();
 
+const orderEntryLines = z
+  .array(orderLineInput)
+  .max(MAX_ORDER_LINES_PER_REQUEST)
+  .default([]);
+
 /**
  * A dine-in entry needs a dining table and no rental. The strict object rejects a
  * supplied `roomRentalId` or any other unknown key as invalid input, while an
@@ -107,7 +113,7 @@ const requestKey = requestKeyValue.optional();
 const dineInOrderEntry = z.strictObject({
   serviceType: z.literal("DINE_IN"),
   diningTableId: id,
-  lines: z.array(orderLineInput).default([]),
+  lines: orderEntryLines,
   requestId: requestKey,
 });
 
@@ -119,7 +125,7 @@ const dineInOrderEntry = z.strictObject({
 const studyRoomOrderEntry = z.strictObject({
   serviceType: z.literal("STUDY_ROOM"),
   roomRentalId: id,
-  lines: z.array(orderLineInput).default([]),
+  lines: orderEntryLines,
   requestId: requestKey,
 });
 
@@ -130,7 +136,7 @@ const studyRoomOrderEntry = z.strictObject({
  */
 const takeawayOrderEntry = z.strictObject({
   serviceType: z.literal("TAKEAWAY"),
-  lines: z.array(orderLineInput).default([]),
+  lines: orderEntryLines,
   requestId: requestKeyValue,
 });
 
@@ -157,7 +163,7 @@ export const orderEntryOutput = z.strictObject({
  * what separates a double submit from a second round.
  */
 export const orderItemsInput = z.strictObject({
-  lines: z.array(orderLineInput).min(1),
+  lines: z.array(orderLineInput).min(1).max(MAX_ORDER_LINES_PER_REQUEST),
   requestId: requestKeyValue,
 });
 

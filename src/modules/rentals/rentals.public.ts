@@ -4,12 +4,22 @@ import { MAX_ACTIVE_RENTAL_LOCK_ATTEMPTS } from "./rentals.constants.ts";
 import {
   linkRentalChargeOrder,
   lockRentalRow,
+  lockRentalRowsOrdered,
   readRentalChain,
   type RentalContext,
 } from "./rentals.repository.ts";
 
+export { RENTAL_TRANSFER_EDGES_CTE } from "./rentals.repository.ts";
+
 /** An active rental together with every rental in its transfer chain. */
 export type LockedActiveRental = RentalContext & { chainIds: number[] };
+
+/** One rental locked alongside the current head of its transfer chain. */
+export type LockedRentalWithChain = {
+  rental: RentalContext;
+  currentId: number;
+  chainIds: number[];
+};
 
 /**
  * Lock one rental row in any lifecycle state inside the caller's transaction
@@ -79,4 +89,39 @@ export function lockActiveRental(
   rentalId: number,
 ): Promise<LockedActiveRental> {
   return lockActiveRentalAttempt(tx, rentalId, 1);
+}
+
+async function lockRentalWithChainAttempt(
+  tx: Transaction,
+  rentalId: number,
+  attempt: number,
+): Promise<LockedRentalWithChain> {
+  const chainIds = await readRentalChain(tx, rentalId);
+  const currentId = chainIds.at(-1);
+  if (currentId === undefined) throw new ApiError(404, "RENTAL_NOT_FOUND");
+  const locked = await lockRentalRowsOrdered(tx, [rentalId, currentId]);
+  const rental = locked.get(rentalId);
+  const current = locked.get(currentId);
+  if (rental === undefined || current === undefined) {
+    throw new ApiError(404, "RENTAL_NOT_FOUND");
+  }
+  if (current.checkedOutAt !== null && attempt < MAX_ACTIVE_RENTAL_LOCK_ATTEMPTS) {
+    const refreshedChain = await readRentalChain(tx, rentalId);
+    if (refreshedChain.at(-1) !== currentId) {
+      return lockRentalWithChainAttempt(tx, rentalId, attempt + 1);
+    }
+  }
+  return { rental, currentId, chainIds };
+}
+
+/**
+ * Lock both `rentalId` and the current head of its transfer chain in ascending
+ * ID order so room-charge linkage on an earlier rental serializes cleanly with
+ * counter orders on the current stay without deadlocking.
+ */
+export function lockRentalWithChain(
+  tx: Transaction,
+  rentalId: number,
+): Promise<LockedRentalWithChain> {
+  return lockRentalWithChainAttempt(tx, rentalId, 1);
 }

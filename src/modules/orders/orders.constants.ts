@@ -23,3 +23,6 @@ export const ORDER_ITEM_EDIT_SCOPE = "ORDER_ITEM_EDIT" as const;
 /** `order_items.notes` and the client request key column are both VARCHAR(255)/VARCHAR(128). */
 export const MAX_ORDER_NOTE_LENGTH = 255;
 export const MAX_ORDER_REQUEST_KEY_LENGTH = 128;
+
+/** Cap lines per order write request, matching `MAX_PREPARATION_LINES_PER_REQUEST`. */
+export const MAX_ORDER_LINES_PER_REQUEST = 100;

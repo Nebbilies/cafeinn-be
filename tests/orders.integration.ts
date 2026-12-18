@@ -2781,4 +2781,101 @@ test("POS order foundation on isolated MySQL", async (context) => {
       "the refused preparation wrote nothing",
     );
   });
+
+  await context.test("concurrent room-charge linkage on an earlier rental and counter entry on the active stay create one open order", async () => {
+    const fromRoom = await seedRoom(db, "S18", "POS race transfer from");
+    const toRoom = await seedRoom(db, "S19", "POS race transfer to");
+    const { from: earlierRental, to: activeRental } = await seedTransferChain(db, {
+      fromRoomId: fromRoom.id,
+      toRoomId: toRoom.id,
+      checkedInAt: addHours(POS_NOON, 80),
+      transferredAt: addHours(POS_NOON, 81),
+      fromAmount: 60_000,
+    });
+
+    const [chargeOrder, counterResponse] = await raceRowLock<
+      Awaited<ReturnType<typeof openOrReuseRoomChargeOrder>> | HttpResult
+    >(
+      "transferred room-charge vs counter entry",
+      "room_rentals",
+      activeRental.id,
+      () =>
+        transaction((tx) =>
+          openOrReuseRoomChargeOrder(tx, {
+            rentalId: earlierRental.id,
+            createdInShiftId: base.shift.id,
+            createdByEmployeeId: base.employee.id,
+          }),
+        ),
+      () =>
+        requestJson(http, "POST", "/api/v1/orders", viewer.cookie, {
+          serviceType: "STUDY_ROOM",
+          roomRentalId: activeRental.id,
+          lines: [{ menuItemId: base.menuItem.id, quantity: 1 }],
+        }),
+    );
+
+    const charged = chargeOrder as Awaited<
+      ReturnType<typeof openOrReuseRoomChargeOrder>
+    >;
+    const counter = counterResponse as HttpResult;
+    assert.equal(counter.status, 200, JSON.stringify(counter.body));
+    assert.equal(counter.body.created, false);
+    assert.equal(counter.body.order.id, charged.orderId);
+    const openOrders = await db.order.findMany({
+      where: {
+        status: "OPEN",
+        roomRentalId: { in: [earlierRental.id, activeRental.id] },
+      },
+      select: { id: true },
+    });
+    assert.equal(openOrders.length, 1);
+  });
+
+  await context.test("quantities that overflow Order.totalAmount fail with 400 INVALID_INPUT and write nothing", async () => {
+    const expensive = await db.menuItem.create({
+      data: {
+        name: "POS luxury platter",
+        categoryId: base.menuItem.categoryId,
+        unitPrice: 100_000,
+        status: "AVAILABLE",
+      },
+      select: { id: true },
+    });
+    const ordersBefore = await db.order.count();
+    const response = await requestJson(http, "POST", "/api/v1/orders", viewer.cookie, {
+      serviceType: "TAKEAWAY",
+      requestId: "takeaway-overflow-0001",
+      lines: [{ menuItemId: expensive.id, quantity: 50_000 }],
+    });
+    assert.equal(response.status, 400, JSON.stringify(response.body));
+    assert.equal(response.body.error.code, "INVALID_INPUT");
+    assert.equal(await db.order.count(), ordersBefore);
+  });
+
+  await context.test("deleting an unprepared line with a cancellation request fails with 409 ORDER_CHANGE_NOT_ALLOWED", async () => {
+    const { order, line } = await seedOrderLine(db, {
+      shiftId: base.shift.id,
+      menuItemId: base.menuItem.id,
+      quantity: 2,
+      unitPrice: 25_000,
+    });
+    await db.itemCancellationRequest.create({
+      data: {
+        orderItemId: line.id,
+        quantity: 1,
+        reason: "Customer asked to cancel",
+      },
+    });
+    await expectLineEditError(
+      http,
+      viewer.cookie,
+      { orderId: order.id, itemId: line.id },
+      { quantity: 0, requestId: "edit-cancel-fk-0001" },
+      409,
+      "ORDER_CHANGE_NOT_ALLOWED",
+    );
+    const stillThere = await db.orderItem.findUnique({ where: { id: line.id } });
+    assert.ok(stillThere !== null, "the referenced order line must remain intact");
+  });
 });

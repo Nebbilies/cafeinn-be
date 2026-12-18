@@ -24,7 +24,7 @@ import {
   ORDERS_MANAGE_PERMISSION,
 } from "./orders.constants.ts";
 import { presentOrder } from "./orders.presenter.ts";
-import { recalculateOrderTotal } from "./orders.public.ts";
+import { assertOrderTotalWithinLimit } from "./orders.public.ts";
 import {
   attachOrderEntryKeyOrder,
   createDiningTableOrder,
@@ -38,9 +38,11 @@ import {
   findOrderDetail,
   findOrderEntryKey,
   findOrderItemSnapshots,
+  hasOrderItemCancellationRequest,
   lockOrderItemRow,
   lockOrderRow,
   updateOrderItemLine,
+  updateOrderTotal,
   type LockedOrderItem,
   type OrderItemSnapshot,
 } from "./orders.repository.ts";
@@ -282,7 +284,20 @@ function recordOrderCreated(
   });
 }
 
-/** Insert this round's lines, then persist the recomputed three-source total. */
+/**
+ * Load one locked order once, verify its recomputed three-source total fits
+ * `UNSIGNED INT`, persist `orders.total_amount`, and return the presented DTO.
+ */
+async function persistAndPresentOrder(tx: Transaction, orderId: number) {
+  const detail = await findOrderDetail(tx, orderId);
+  if (detail === null) throw new ApiError(404, "ORDER_NOT_FOUND");
+  const dto = presentOrder(detail);
+  assertOrderTotalWithinLimit(dto.totalAmount);
+  const updated = await updateOrderTotal(tx, orderId, dto.totalAmount);
+  return { ...dto, updatedAt: updated.updatedAt.toISOString() };
+}
+
+/** Insert this round's lines (if any) under the caller's order lock. */
 async function applyEntryLines(
   tx: Transaction,
   employeeId: number,
@@ -293,10 +308,9 @@ async function applyEntryLines(
   if (lines.length > 0) {
     await addOrderLines(tx, employeeId, orderId, lines, priceByItemId);
   }
-  await recalculateOrderTotal(tx, orderId);
 }
 
-/** Attach the committed order to its request key and present the entry result. */
+/** Attach the committed order to its request key, persist its total, and present the result. */
 async function completeEntry(
   tx: Transaction,
   orderId: number,
@@ -306,7 +320,7 @@ async function completeEntry(
   if (entryKey !== null) {
     await attachOrderEntryKeyOrder(tx, entryKey.id, orderId);
   }
-  return presentEntryResult(tx, orderId, created);
+  return { order: await persistAndPresentOrder(tx, orderId), created };
 }
 
 /**
@@ -587,8 +601,7 @@ async function addItemsToOrder(
   });
   const priceByItemId = await resolveEntryPrices(tx, input.lines);
   await addOrderLines(tx, actor.id, orderId, input.lines, priceByItemId);
-  await recalculateOrderTotal(tx, orderId);
-  return { order: await presentOrderById(tx, orderId), replayed: false };
+  return { order: await persistAndPresentOrder(tx, orderId), replayed: false };
 }
 
 /** The committed order of one request key, or null when none exists. */
@@ -725,6 +738,9 @@ async function applyOrderLineEdit(
     notes: plan.notes === undefined ? item.notes : plan.notes,
   };
   if (plan.remove) {
+    if (await hasOrderItemCancellationRequest(tx, item.id)) {
+      throw new ApiError(409, "ORDER_CHANGE_NOT_ALLOWED");
+    }
     await deleteOrderItemRow(tx, item.id);
     after = null;
   } else if (plan.quantity !== undefined || plan.notes !== undefined) {
@@ -787,8 +803,7 @@ async function editOrderLine(
     orderId,
   });
   await applyOrderLineEdit(tx, actor.id, orderId, item, plan);
-  await recalculateOrderTotal(tx, orderId);
-  return { order: await presentOrderById(tx, orderId) };
+  return { order: await persistAndPresentOrder(tx, orderId) };
 }
 
 /**

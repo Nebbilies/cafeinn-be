@@ -1,5 +1,6 @@
 import { Prisma } from "../../generated/prisma/client.ts";
 import type { Transaction } from "../../database/transaction.ts";
+import { RENTAL_TRANSFER_EDGES_CTE } from "../rentals/rentals.public.ts";
 import { pageOffset } from "../../common/pagination.ts";
 import type { TimeWindow } from "../../common/utils/time-interval.ts";
 import {
@@ -23,23 +24,7 @@ export type PreparationQueueRow = {
 function locations(orders: Prisma.Sql) {
   return Prisma.sql`
     WITH RECURSIVE selected_orders AS (${orders}),
-    moves AS (
-      SELECT COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(details, '$.from_rental_id')), 'null'),
-                      JSON_UNQUOTE(JSON_EXTRACT(details, '$.oldRentalId'))) AS from_id,
-             COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(details, '$.to_rental_id')), 'null'),
-                      JSON_UNQUOTE(JSON_EXTRACT(details, '$.newRentalId'))) AS to_id
-      FROM audit_logs
-      WHERE action = 'ROOM_MOVED' AND entity_type = 'RoomRental'
-    ),
-    rental_edges AS (
-      SELECT source.id AS source_id, MIN(destination.id) AS destination_id
-      FROM moves
-      JOIN room_rentals source ON CAST(source.id AS CHAR) = moves.from_id
-      JOIN room_rentals destination ON CAST(destination.id AS CHAR) = moves.to_id
-      WHERE destination.id > source.id AND source.checked_out_at = destination.checked_in_at
-      GROUP BY source.id
-      HAVING COUNT(DISTINCT destination.id) = 1
-    ),
+    ${RENTAL_TRANSFER_EDGES_CTE},
     rental_chain AS (
       SELECT id AS order_id, room_rental_id AS rental_id
       FROM selected_orders WHERE room_rental_id IS NOT NULL

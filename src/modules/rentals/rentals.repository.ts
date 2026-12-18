@@ -20,13 +20,12 @@ export type RentalContext = Prisma.RoomRentalGetPayload<{
 }>;
 
 /**
- * Transfer edges use the same audit convention and uniqueness rule as the
- * preparation queue: one unambiguous successor whose check-in equals the
- * predecessor's check-out. Ambiguous or hand-edited movement rows add no edge.
+ * Shared `moves` and `rental_edges` CTE clauses for room-transfer resolution.
+ * One unambiguous successor whose check-in equals the predecessor's check-out
+ * forms an edge; ambiguous or hand-edited movement rows add no edge.
  */
-function rentalChainCte(rentalId: number) {
-  return Prisma.sql`
-    WITH RECURSIVE moves AS (
+export const RENTAL_TRANSFER_EDGES_CTE = Prisma.sql`
+    moves AS (
       SELECT COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(details, '$.from_rental_id')), 'null'),
                       JSON_UNQUOTE(JSON_EXTRACT(details, '$.oldRentalId'))) AS from_id,
              COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(details, '$.to_rental_id')), 'null'),
@@ -42,7 +41,11 @@ function rentalChainCte(rentalId: number) {
       WHERE destination.id > source.id AND source.checked_out_at = destination.checked_in_at
       GROUP BY source.id
       HAVING COUNT(DISTINCT destination.id) = 1
-    ),
+    )`;
+
+function rentalChainCte(rentalId: number) {
+  return Prisma.sql`
+    WITH RECURSIVE ${RENTAL_TRANSFER_EDGES_CTE},
     ancestors AS (
       SELECT rental.id AS rental_id
       FROM room_rentals rental WHERE rental.id = ${rentalId}
@@ -80,13 +83,33 @@ export async function lockRentalRow(
   rentalId: number,
 ): Promise<RentalContext | null> {
   const rows = await tx.$queryRaw<
-    { id: number }[]
+    { id: number | bigint }[]
   >`SELECT id FROM room_rentals WHERE id = ${rentalId} FOR UPDATE`;
   if (rows.length === 0) return null;
   return tx.roomRental.findUnique({
     where: { id: rentalId },
     select: rentalContextFields,
   });
+}
+
+/**
+ * Batch-lock a deduplicated set of rental rows in ascending ID order so callers
+ * that lock both an earlier rental and the current stay never deadlock.
+ */
+export async function lockRentalRowsOrdered(
+  tx: Transaction,
+  rentalIds: readonly number[],
+): Promise<Map<number, RentalContext>> {
+  const ordered = [...new Set(rentalIds)].sort((a, b) => a - b);
+  if (ordered.length === 0) return new Map();
+  await tx.$queryRaw<
+    { id: number | bigint }[]
+  >`SELECT id FROM room_rentals WHERE id IN (${Prisma.join(ordered)}) ORDER BY id ASC FOR UPDATE`;
+  const rows = await tx.roomRental.findMany({
+    where: { id: { in: ordered } },
+    select: rentalContextFields,
+  });
+  return new Map(rows.map((row) => [row.id, row]));
 }
 
 /** Attach the order that owns one rental's room charge. Callers hold the rental lock. */

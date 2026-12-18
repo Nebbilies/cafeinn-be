@@ -68,6 +68,10 @@ const invalidAddItemsBodies = [
   { lines: [{ menuItemId: 2, quantity: 1 }] },
   { lines: [{ menuItemId: 2, quantity: 1 }], requestId: "" },
   { lines: [{ menuItemId: 2, quantity: 1 }], requestId: "a".repeat(129) },
+  {
+    lines: Array.from({ length: 101 }, () => ({ menuItemId: 2, quantity: 1 })),
+    requestId: "add-too-many-lines",
+  },
   { lines: [{ menuItemId: 2, quantity: 1 }], requestId: "add-0001", unexpected: true },
   "not-an-object",
 ];
@@ -109,6 +113,11 @@ const invalidEntryBodies = [
   { serviceType: "DINE_IN", diningTableId: 1, lines: [{ menuItemId: 2, quantity: 1, unexpected: true }] },
   { serviceType: "DINE_IN", diningTableId: 1, requestId: "" },
   { serviceType: "DINE_IN", diningTableId: 1, requestId: "a".repeat(129) },
+  {
+    serviceType: "DINE_IN",
+    diningTableId: 1,
+    lines: Array.from({ length: 101 }, () => ({ menuItemId: 2, quantity: 1 })),
+  },
   // STUDY_ROOM needs a positive rental and no table.
   { serviceType: "STUDY_ROOM" },
   { serviceType: "STUDY_ROOM", roomRentalId: 0 },

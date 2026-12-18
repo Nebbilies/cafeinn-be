@@ -184,6 +184,18 @@ export function deleteOrderItemRow(tx: Transaction, orderItemId: number) {
   return tx.orderItem.delete({ where: { id: orderItemId }, select: { id: true } });
 }
 
+/** True when any cancellation request references this order line (FK ON DELETE RESTRICT). */
+export async function hasOrderItemCancellationRequest(
+  tx: Transaction,
+  orderItemId: number,
+): Promise<boolean> {
+  const row = await tx.itemCancellationRequest.findFirst({
+    where: { orderItemId },
+    select: { id: true },
+  });
+  return row !== null;
+}
+
 export function updateOrderTotal(
   tx: Transaction,
   orderId: number,
@@ -192,7 +204,7 @@ export function updateOrderTotal(
   return tx.order.update({
     where: { id: orderId },
     data: { totalAmount },
-    select: { id: true },
+    select: { id: true, updatedAt: true },
   });
 }
 

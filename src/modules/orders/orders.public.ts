@@ -1,11 +1,11 @@
 import { ApiError } from "../../common/api-error.ts";
 import { audit } from "../../common/audit/audit.ts";
+import { MAX_UNSIGNED_INT } from "../../common/constants/database-limits.constants.ts";
 import type { Transaction } from "../../database/transaction.ts";
 import type { OrderStatus } from "../../generated/prisma/enums.ts";
 import {
   attachRoomChargeOrder,
-  lockRental,
-  readRentalChainIds,
+  lockRentalWithChain,
 } from "../rentals/rentals.public.ts";
 import { ORDER_ENTITY_TYPE } from "./orders.constants.ts";
 import {
@@ -33,6 +33,17 @@ export type RecalculatedOrder = OrderAmountSummary & {
   status: OrderStatus;
 };
 
+/** Reject totals that exceed MySQL's `UNSIGNED INT` `orders.total_amount` ceiling. */
+export function assertOrderTotalWithinLimit(totalAmount: number): void {
+  if (totalAmount > MAX_UNSIGNED_INT) {
+    throw new ApiError(
+      400,
+      "INVALID_INPUT",
+      "Order total exceeds the maximum supported amount.",
+    );
+  }
+}
+
 /** Breakdown of an order the caller already locked; writes the new total. */
 async function recalculateLockedOrder(
   tx: Transaction,
@@ -42,6 +53,7 @@ async function recalculateLockedOrder(
   const sources = await readOrderAmountSources(tx, orderId);
   if (sources === null) throw new ApiError(404, "ORDER_NOT_FOUND");
   const summary = summarizeOrderAmounts(sources);
+  assertOrderTotalWithinLimit(summary.totalAmount);
   await updateOrderTotal(tx, orderId, summary.totalAmount);
   return { orderId, status, ...summary };
 }
@@ -118,22 +130,23 @@ export async function openOrReuseRoomChargeOrder(
   tx: Transaction,
   input: OpenRoomChargeOrderInput,
 ): Promise<RecalculatedOrder> {
-  const rental = await lockRental(tx, input.rentalId);
+  const { rental, chainIds, currentId } = await lockRentalWithChain(
+    tx,
+    input.rentalId,
+  );
   if (rental.roomChargeOrderId !== null) {
     return reuseRentalChargeOrder(tx, rental.roomChargeOrderId);
   }
 
-  const chainIds = await readRentalChainIds(tx, rental.id);
   const openOrder = await findOpenOrderForRentalChain(tx, chainIds);
   if (openOrder !== null) {
     const reused = await attachOpenChainOrder(tx, rental.id, openOrder.id);
     if (reused !== null) return reused;
   }
 
-  const roomRentalId = chainIds.at(-1) ?? rental.id;
   const created = await createRoomChargeOrder(tx, {
     createdInShiftId: input.createdInShiftId,
-    roomRentalId,
+    roomRentalId: currentId,
   });
   await attachRoomChargeOrder(tx, rental.id, created.id);
   await audit(tx, {
@@ -144,7 +157,7 @@ export async function openOrReuseRoomChargeOrder(
     details: {
       orderId: created.id,
       serviceType: "STUDY_ROOM",
-      roomRentalId,
+      roomRentalId: currentId,
       createdInShiftId: input.createdInShiftId,
     },
   });
