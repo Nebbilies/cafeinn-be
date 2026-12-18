@@ -46,6 +46,8 @@ import {
   seedOrderLine,
   seedRental,
   seedRoom,
+  seedTransferChain,
+  withClosedShift,
 } from "./support/orders-fixture.ts";
 import { ordersTestDatabaseUrl } from "./support/orders-test-database.ts";
 
@@ -115,12 +117,12 @@ type GatedRace<T> = {
 /**
  * Starts the first worker, waits until it holds the real database gate, starts
  * the contender, and proves the contender stays blocked while the gate is held.
- * The gate is released in `finally`, so both workers are always settled even
- * when the blocked assertion fails.
+ * The gate is released and every started worker is settled in `finally`.
  */
 async function raceGatedWorkers<T>(race: GatedRace<T>): Promise<[T, T]> {
   let first: Promise<T> | undefined;
   let second: Promise<T> | undefined;
+  let failed = false;
   try {
     await withArmedTransactions(race.arm, async () => {
       first = race.startFirst();
@@ -128,6 +130,7 @@ async function raceGatedWorkers<T>(race: GatedRace<T>): Promise<[T, T]> {
       second = race.startSecond();
       const contender = await Promise.race([
         race.contenderReached.then(() => "executed" as const),
+        second.then(() => "settled" as const, () => "settled" as const),
         delay(750, "blocked" as const, { ref: false }),
       ]);
       assert.equal(
@@ -136,11 +139,53 @@ async function raceGatedWorkers<T>(race: GatedRace<T>): Promise<[T, T]> {
         `${race.label}: the contender must block on the database gate`,
       );
     });
+  } catch (error) {
+    failed = true;
+    throw error;
   } finally {
     race.release();
+    if (failed) {
+      await Promise.allSettled([first, second].filter((p): p is Promise<T> => p !== undefined));
+    }
   }
   if (!first || !second) throw new Error(`${race.label} workers were not started`);
   return Promise.all([first, second]);
+}
+
+type RowLockState = {
+  table: string;
+  rowId: number;
+  firstArrived: boolean;
+  matchedLocks: number;
+  signalFirstLocked: () => void;
+  firstGate: Promise<void>;
+  signalSecondProbed: () => void;
+};
+
+function armRowLock(state: RowLockState, tx: Transaction): Transaction {
+  return new Proxy(tx, {
+    get(target, prop, receiver) {
+      if (prop !== "$queryRaw") return Reflect.get(target, prop, receiver);
+      return async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        if (!isRowLockOn(strings, values, state.table, state.rowId)) {
+          return target.$queryRaw(strings, ...values);
+        }
+        state.matchedLocks += 1;
+        if (!state.firstArrived) {
+          state.firstArrived = true;
+          const rows = await target.$queryRaw(strings, ...values);
+          state.signalFirstLocked();
+          await state.firstGate;
+          return rows;
+        }
+        try {
+          return await target.$queryRaw(strings, ...values);
+        } finally {
+          state.signalSecondProbed();
+        }
+      };
+    },
+  });
 }
 
 /**
@@ -169,45 +214,26 @@ function raceRowLock<T>(
   const secondProbed = new Promise<void>((resolve) => {
     signalSecondProbed = resolve;
   });
-  let firstArrived = false;
-  let matchedLocks = 0;
-
-  function armRowLock(tx: Transaction): Transaction {
-    return new Proxy(tx, {
-      get(target, prop, receiver) {
-        if (prop !== "$queryRaw") return Reflect.get(target, prop, receiver);
-        return async (strings: TemplateStringsArray, ...values: unknown[]) => {
-          if (!isRowLockOn(strings, values, table, rowId)) {
-            return target.$queryRaw(strings, ...values);
-          }
-          matchedLocks += 1;
-          if (!firstArrived) {
-            firstArrived = true;
-            const rows = await target.$queryRaw(strings, ...values);
-            signalFirstLocked();
-            await firstGate;
-            return rows;
-          }
-          try {
-            return await target.$queryRaw(strings, ...values);
-          } finally {
-            signalSecondProbed();
-          }
-        };
-      },
-    });
-  }
+  const state: RowLockState = {
+    table,
+    rowId,
+    firstArrived: false,
+    matchedLocks: 0,
+    signalFirstLocked,
+    firstGate,
+    signalSecondProbed,
+  };
 
   return raceGatedWorkers({
     label,
-    arm: armRowLock,
+    arm: (tx) => armRowLock(state, tx),
     firstReached: firstLocked,
     contenderReached: secondProbed,
     release: releaseFirst,
     startFirst,
     startSecond,
   }).then(([first, second]) => {
-    assert.ok(matchedLocks >= 2, "both workers must pass the real row lock");
+    assert.ok(state.matchedLocks >= 2, "both workers must pass the real row lock");
     return [first, second];
   });
 }
@@ -261,6 +287,48 @@ async function expectLineEditError(
 
 type KeyInsertGate = ReturnType<typeof createKeyInsertGate>;
 
+type KeyInsertState = {
+  matched: number;
+  signalFirst: () => void;
+  gate: Promise<void>;
+  signalContender: () => void;
+};
+
+function runGatedKeyCreate(
+  state: KeyInsertState,
+  run: () => Promise<unknown>,
+): Promise<unknown> {
+  state.matched += 1;
+  if (state.matched > 1) return run().finally(() => state.signalContender());
+  return run().then(async (row) => {
+    state.signalFirst();
+    await state.gate;
+    return row;
+  });
+}
+
+function armKeyInsertGate(state: KeyInsertState, tx: Transaction): Transaction {
+  return new Proxy(tx, {
+    get(target, prop, receiver) {
+      const value: unknown = Reflect.get(target, prop, receiver);
+      if (prop !== "orderIdempotencyKey") return value;
+      const delegate = value as Transaction["orderIdempotencyKey"];
+      const create = delegate.create as unknown as (
+        ...args: unknown[]
+      ) => Promise<unknown>;
+      return new Proxy(delegate, {
+        get(model, modelProp, modelReceiver) {
+          if (modelProp !== "create") {
+            return Reflect.get(model, modelProp, modelReceiver);
+          }
+          return (args: unknown) =>
+            runGatedKeyCreate(state, () => Reflect.apply(create, model, [args]));
+        },
+      });
+    },
+  });
+}
+
 /**
  * Gates the first `order_idempotency_keys` insert so a takeaway race can prove
  * that the second submission blocks on the unique request key itself: the first
@@ -268,7 +336,6 @@ type KeyInsertGate = ReturnType<typeof createKeyInsertGate>;
  * the database rejects its duplicate insert.
  */
 function createKeyInsertGate() {
-  let matched = 0;
   let signalFirst!: () => void;
   const firstReached = new Promise<void>((resolve) => {
     signalFirst = resolve;
@@ -281,45 +348,19 @@ function createKeyInsertGate() {
   const contenderReached = new Promise<void>((resolve) => {
     signalContender = resolve;
   });
-
-  function gatedCreate(run: () => Promise<unknown>): Promise<unknown> {
-    matched += 1;
-    if (matched > 1) return run().finally(() => signalContender());
-    return run().then(async (row) => {
-      signalFirst();
-      await gate;
-      return row;
-    });
-  }
-
-  function arm(tx: Transaction): Transaction {
-    return new Proxy(tx, {
-      get(target, prop, receiver) {
-        const value: unknown = Reflect.get(target, prop, receiver);
-        if (prop !== "orderIdempotencyKey") return value;
-        const delegate = value as Transaction["orderIdempotencyKey"];
-        const create = delegate.create as unknown as (
-          ...args: unknown[]
-        ) => Promise<unknown>;
-        return new Proxy(delegate, {
-          get(model, modelProp, modelReceiver) {
-            if (modelProp !== "create") {
-              return Reflect.get(model, modelProp, modelReceiver);
-            }
-            return (args: unknown) =>
-              gatedCreate(() => Reflect.apply(create, model, [args]));
-          },
-        });
-      },
-    });
-  }
+  const state: KeyInsertState = {
+    matched: 0,
+    signalFirst,
+    gate,
+    signalContender,
+  };
 
   return {
-    arm,
+    arm: (tx: Transaction) => armKeyInsertGate(state, tx),
     firstReached,
     contenderReached,
     release: () => releaseGate(),
-    matched: () => matched,
+    matched: () => state.matched,
   };
 }
 
@@ -409,23 +450,11 @@ test("POS order foundation on isolated MySQL", async (context) => {
   });
 
   await context.test("a room transfer resolves both directions to the active rental", async () => {
-    const transferredFrom = await seedRental(db, {
-      roomId: base.room.id,
+    const { from: transferredFrom, to: transferredTo } = await seedTransferChain(db, {
+      fromRoomId: base.room.id,
+      toRoomId: secondRoom.id,
       checkedInAt: POS_NOON,
-      checkedOutAt: addHours(POS_NOON, 1),
-      amount: 50_000,
-    });
-    const transferredTo = await seedRental(db, {
-      roomId: secondRoom.id,
-      checkedInAt: addHours(POS_NOON, 1),
-    });
-    await db.auditLog.create({
-      data: {
-        action: "ROOM_MOVED",
-        entityType: "RoomRental",
-        entityKey: { id: transferredTo.id },
-        details: { oldRentalId: transferredFrom.id, newRentalId: transferredTo.id },
-      },
+      transferredAt: addHours(POS_NOON, 1),
     });
     const chain = [transferredFrom.id, transferredTo.id];
     await transaction(async (tx) => {
@@ -857,23 +886,11 @@ test("POS order foundation on isolated MySQL", async (context) => {
   await context.test("open lookup follows a transferred rental chain", async () => {
     const chainFromRoom = await seedRoom(db, "P8", "POS chain one");
     const chainToRoom = await seedRoom(db, "P9", "POS chain two");
-    const chainFrom = await seedRental(db, {
-      roomId: chainFromRoom.id,
+    const { from: chainFrom, to: chainTo } = await seedTransferChain(db, {
+      fromRoomId: chainFromRoom.id,
+      toRoomId: chainToRoom.id,
       checkedInAt: addHours(POS_NOON, 60),
-      checkedOutAt: addHours(POS_NOON, 61),
-      amount: 50_000,
-    });
-    const chainTo = await seedRental(db, {
-      roomId: chainToRoom.id,
-      checkedInAt: addHours(POS_NOON, 61),
-    });
-    await db.auditLog.create({
-      data: {
-        action: "ROOM_MOVED",
-        entityType: "RoomRental",
-        entityKey: { id: chainTo.id },
-        details: { oldRentalId: chainFrom.id, newRentalId: chainTo.id },
-      },
+      transferredAt: addHours(POS_NOON, 61),
     });
     const order = await seedOrder(db, {
       shiftId: base.shift.id,
@@ -950,11 +967,7 @@ test("POS order foundation on isolated MySQL", async (context) => {
     assert.equal(forbidden.status, 403);
     assert.equal(forbidden.body.error.code, "FORBIDDEN");
 
-    await db.cashierShift.update({
-      where: { id: base.shift.id },
-      data: { closedAt: new Date() },
-    });
-    try {
+    await withClosedShift(db, base.shift.id, async () => {
       const ordersBefore = await db.order.count();
       const closed = await requestJson(
         http,
@@ -971,12 +984,7 @@ test("POS order foundation on isolated MySQL", async (context) => {
           .occupancy,
         "VACANT",
       );
-    } finally {
-      await db.cashierShift.update({
-        where: { id: base.shift.id },
-        data: { closedAt: null },
-      });
-    }
+    });
   });
 
   await context.test("dine-in entry occupies the table, audits, and feeds the preparation queue", async () => {
@@ -1410,13 +1418,13 @@ test("POS order foundation on isolated MySQL", async (context) => {
     assert.equal(deletedAreaResponse.body.error.code, "AREA_UNAVAILABLE");
 
     assert.equal(await db.order.count(), ordersBefore);
-    // NOSONAR -- each occupancy read must observe the same committed test state.
-    for (const tableId of [inactive.id, inactiveAreaTable.id, deletedAreaTable.id]) {
-      assert.equal(
-        (await db.diningTable.findUniqueOrThrow({ where: { id: tableId } }))
-          .occupancy,
-        "VACANT",
-      );
+    const tables = await Promise.all(
+      [inactive.id, inactiveAreaTable.id, deletedAreaTable.id].map((tableId) =>
+        db.diningTable.findUniqueOrThrow({ where: { id: tableId } }),
+      ),
+    );
+    for (const row of tables) {
+      assert.equal(row.occupancy, "VACANT");
     }
   });
 
@@ -1525,23 +1533,11 @@ test("POS order foundation on isolated MySQL", async (context) => {
   await context.test("study-room entry resolves a transfer chain to one open order", async () => {
     const fromRoom = await seedRoom(db, "S03", "POS transfer from");
     const toRoom = await seedRoom(db, "S04", "POS transfer to");
-    const chainFrom = await seedRental(db, {
-      roomId: fromRoom.id,
+    const { from: chainFrom, to: chainTo } = await seedTransferChain(db, {
+      fromRoomId: fromRoom.id,
+      toRoomId: toRoom.id,
       checkedInAt: addHours(POS_NOON, 60),
-      checkedOutAt: addHours(POS_NOON, 61),
-      amount: 50_000,
-    });
-    const chainTo = await seedRental(db, {
-      roomId: toRoom.id,
-      checkedInAt: addHours(POS_NOON, 61),
-    });
-    await db.auditLog.create({
-      data: {
-        action: "ROOM_MOVED",
-        entityType: "RoomRental",
-        entityKey: { id: chainTo.id },
-        details: { oldRentalId: chainFrom.id, newRentalId: chainTo.id },
-      },
+      transferredAt: addHours(POS_NOON, 61),
     });
 
     const first = await requestJson(http, "POST", "/api/v1/orders", viewer.cookie, {
@@ -2037,11 +2033,7 @@ test("POS order foundation on isolated MySQL", async (context) => {
       quantity: 1,
       unitPrice: 25_000,
     });
-    await db.cashierShift.update({
-      where: { id: base.shift.id },
-      data: { closedAt: new Date() },
-    });
-    try {
+    await withClosedShift(db, base.shift.id, async () => {
       const closed = await requestJson(
         http,
         "POST",
@@ -2058,12 +2050,7 @@ test("POS order foundation on isolated MySQL", async (context) => {
         }),
         0,
       );
-    } finally {
-      await db.cashierShift.update({
-        where: { id: base.shift.id },
-        data: { closedAt: null },
-      });
-    }
+    });
   });
 
   await context.test("add-on rounds enforce session, grant, and shift order", async () => {
@@ -2635,11 +2622,7 @@ test("POS order foundation on isolated MySQL", async (context) => {
     assert.equal(forbidden.status, 403);
     assert.equal(forbidden.body.error.code, "FORBIDDEN");
 
-    await db.cashierShift.update({
-      where: { id: base.shift.id },
-      data: { closedAt: new Date() },
-    });
-    try {
+    await withClosedShift(db, base.shift.id, async () => {
       await expectLineEditError(
         http,
         viewer.cookie,
@@ -2648,12 +2631,7 @@ test("POS order foundation on isolated MySQL", async (context) => {
         409,
         "SHIFT_NOT_OPEN",
       );
-    } finally {
-      await db.cashierShift.update({
-        where: { id: base.shift.id },
-        data: { closedAt: null },
-      });
-    }
+    });
     assert.equal(
       (await db.orderItem.findUniqueOrThrow({ where: { id: localLine.id } }))
         .quantity,

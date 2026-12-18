@@ -1,4 +1,3 @@
-import { z } from "zod";
 import { MAX_SIGNED_INT } from "../common/constants/database-limits.constants.ts";
 import { ORDERS_MANAGE_PERMISSION } from "../modules/orders/orders.constants.ts";
 import {
@@ -10,32 +9,13 @@ import {
   orderItemsInput,
   orderItemsOutput,
 } from "../modules/orders/orders.schema.ts";
+import { errorResponse, jsonContent } from "./openapi-helpers.ts";
 
-const error = z.strictObject({
-  error: z.strictObject({ code: z.string(), message: z.string() }),
-});
-
-const errorContent = {
-  "application/json": {
-    schema: z.toJSONSchema(error, { target: "openapi-3.0", io: "output" }),
-  },
-} as const;
-
-function jsonContent(schema: z.ZodType) {
-  return {
-    "application/json": {
-      schema: z.toJSONSchema(schema, { target: "openapi-3.0", io: "output" }),
-    },
-  };
-}
+const errorContent = jsonContent(errorResponse);
 
 /** Request bodies describe what a caller may send, so omit output defaults from `required`. */
-function jsonInputContent(schema: z.ZodType) {
-  return {
-    "application/json": {
-      schema: z.toJSONSchema(schema, { target: "openapi-3.0", io: "input" }),
-    },
-  };
+function jsonInputContent(schema: Parameters<typeof jsonContent>[0]) {
+  return jsonContent(schema, "input");
 }
 
 const unauthorized = {

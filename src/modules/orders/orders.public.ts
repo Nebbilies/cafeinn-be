@@ -141,7 +141,12 @@ export async function openOrReuseRoomChargeOrder(
     entityType: ORDER_ENTITY_TYPE,
     entityKey: { id: created.id },
     employeeId: input.createdByEmployeeId,
-    details: { serviceType: "STUDY_ROOM", roomRentalId },
+    details: {
+      orderId: created.id,
+      serviceType: "STUDY_ROOM",
+      roomRentalId,
+      createdInShiftId: input.createdInShiftId,
+    },
   });
   return recalculateLockedOrder(tx, created.id, "OPEN");
 }

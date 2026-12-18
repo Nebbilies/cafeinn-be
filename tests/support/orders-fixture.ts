@@ -317,3 +317,55 @@ export function seedCollection(
     include: { paymentAllocations: true },
   });
 }
+
+/** Seed a two-room rental transfer chain linked by a `ROOM_MOVED` audit entry. */
+export async function seedTransferChain(
+  db: PrismaClient,
+  input: {
+    fromRoomId: number;
+    toRoomId: number;
+    checkedInAt: Date;
+    transferredAt: Date;
+    fromAmount?: number;
+  },
+) {
+  const from = await seedRental(db, {
+    roomId: input.fromRoomId,
+    checkedInAt: input.checkedInAt,
+    checkedOutAt: input.transferredAt,
+    amount: input.fromAmount ?? 50_000,
+  });
+  const to = await seedRental(db, {
+    roomId: input.toRoomId,
+    checkedInAt: input.transferredAt,
+  });
+  await db.auditLog.create({
+    data: {
+      action: "ROOM_MOVED",
+      entityType: "RoomRental",
+      entityKey: { id: to.id },
+      details: { oldRentalId: from.id, newRentalId: to.id },
+    },
+  });
+  return { from, to };
+}
+
+/** Temporarily close one shift for the duration of `run`, then reopen it in `finally`. */
+export async function withClosedShift(
+  db: PrismaClient,
+  shiftId: number,
+  run: () => Promise<void>,
+) {
+  await db.cashierShift.update({
+    where: { id: shiftId },
+    data: { closedAt: new Date() },
+  });
+  try {
+    await run();
+  } finally {
+    await db.cashierShift.update({
+      where: { id: shiftId },
+      data: { closedAt: null },
+    });
+  }
+}

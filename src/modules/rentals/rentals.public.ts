@@ -47,10 +47,14 @@ async function lockActiveRentalAttempt(
   tx: Transaction,
   rentalId: number,
   attempt: number,
+  previousCheckedOutId?: number,
 ): Promise<LockedActiveRental> {
   const chainIds = await readRentalChain(tx, rentalId);
   const currentId = chainIds.at(-1);
   if (currentId === undefined) throw new ApiError(404, "RENTAL_NOT_FOUND");
+  if (currentId === previousCheckedOutId) {
+    throw new ApiError(409, "RENTAL_NOT_IN_USE");
+  }
   const rental = await lockRental(tx, currentId);
   if (rental.checkedOutAt === null) return { ...rental, chainIds };
   // A transfer that committed between the chain read and this lock leaves the
@@ -58,7 +62,7 @@ async function lockActiveRentalAttempt(
   if (attempt >= MAX_ACTIVE_RENTAL_LOCK_ATTEMPTS) {
     throw new ApiError(409, "RENTAL_NOT_IN_USE");
   }
-  return lockActiveRentalAttempt(tx, rentalId, attempt + 1);
+  return lockActiveRentalAttempt(tx, rentalId, attempt + 1, currentId);
 }
 
 /**

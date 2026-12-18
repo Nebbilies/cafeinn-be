@@ -120,9 +120,10 @@ export async function lockOrderRow(
   orderId: number,
 ): Promise<{ id: number; status: OrderStatus } | null> {
   const [row] = await tx.$queryRaw<
-    { id: number; status: OrderStatus }[]
+    { id: number | bigint; status: OrderStatus }[]
   >`SELECT id, status FROM orders WHERE id = ${orderId} FOR UPDATE`;
-  return row ?? null;
+  if (row === undefined) return null;
+  return { id: Number(row.id), status: row.status };
 }
 
 type OrderItemLockRow = {

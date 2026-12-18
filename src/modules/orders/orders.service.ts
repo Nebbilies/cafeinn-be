@@ -350,10 +350,31 @@ async function addOrderLines(
 }
 
 /**
- * Enter one dine-in round. The table lock is taken before any order write, so
- * concurrent submissions for the same table serialize and the second request
- * observes the first request's committed OPEN order instead of creating a
- * second one. A prior PAID order stays untouched and a new OPEN order starts.
+ * Lock an existing candidate open order and confirm it is still OPEN before
+ * reusing it; otherwise create a new OPEN order for the service context.
+ */
+async function reuseOrCreateContextOrder(
+  tx: Transaction,
+  employeeId: number,
+  openOrder: { id: number } | null,
+  createOrderRow: () => Promise<{ id: number }>,
+  context: OrderCreationContext,
+) {
+  if (openOrder !== null) {
+    const locked = await lockOrderRow(tx, openOrder.id);
+    if (locked?.status === "OPEN") {
+      return { orderId: locked.id, created: false };
+    }
+  }
+  const order = await createOrderRow();
+  await recordOrderCreated(tx, employeeId, order.id, context);
+  return { orderId: order.id, created: true };
+}
+
+/**
+ * Enter one dine-in round. Lock order is always context -> orders ->
+ * order_idempotency_keys -> menu_items, matching add-on writes so concurrent
+ * order entry and add-ons never deadlock on menu_items vs. orders.
  */
 async function createDineInEntry(
   tx: Transaction,
@@ -362,39 +383,36 @@ async function createDineInEntry(
   shiftId: number,
   fingerprint: string,
 ) {
-  const priceByItemId = await resolveEntryPrices(tx, input.lines);
-  const entryKey = await claimEntryKey(tx, input.requestId, fingerprint);
-
   const table = await lockTableContext(tx, input.diningTableId);
   assertTableServiceable(table);
   await occupyTable(tx, input.diningTableId);
 
   const openOrder = await findOpenOrderForDiningTable(tx, input.diningTableId);
-  let orderId = openOrder?.id;
-  let created = false;
-  if (orderId === undefined) {
-    const order = await createDiningTableOrder(tx, {
-      createdInShiftId: shiftId,
-      diningTableId: input.diningTableId,
-    });
-    orderId = order.id;
-    created = true;
-    await recordOrderCreated(tx, employeeId, orderId, {
+  const { orderId, created } = await reuseOrCreateContextOrder(
+    tx,
+    employeeId,
+    openOrder,
+    () =>
+      createDiningTableOrder(tx, {
+        createdInShiftId: shiftId,
+        diningTableId: input.diningTableId,
+      }),
+    {
       serviceType: input.serviceType,
       diningTableId: input.diningTableId,
       createdInShiftId: shiftId,
-    });
-  }
+    },
+  );
+  const entryKey = await claimEntryKey(tx, input.requestId, fingerprint);
+  const priceByItemId = await resolveEntryPrices(tx, input.lines);
   await applyEntryLines(tx, employeeId, orderId, input.lines, priceByItemId);
   return completeEntry(tx, orderId, created, entryKey);
 }
 
 /**
- * Enter one study-room round. The active rental row is locked first, so
- * concurrent submissions for the same stay serialize and reuse one OPEN order
- * across the rental transfer chain. The rental is never checked out here, and a
- * prior PAID order stays untouched while a new OPEN order starts for the
- * current stay.
+ * Enter one study-room round. The active rental row is locked first, then the
+ * reused or created order, then the request key and menu items, matching the
+ * global lock order across all order mutations.
  */
 async function createStudyRoomEntry(
   tx: Transaction,
@@ -403,35 +421,33 @@ async function createStudyRoomEntry(
   shiftId: number,
   fingerprint: string,
 ) {
-  const priceByItemId = await resolveEntryPrices(tx, input.lines);
-  const entryKey = await claimEntryKey(tx, input.requestId, fingerprint);
-
   const rental = await lockActiveRental(tx, input.roomRentalId);
   const openOrder = await findOpenOrderForRentalChain(tx, rental.chainIds);
-  let orderId = openOrder?.id;
-  let created = false;
-  if (orderId === undefined) {
-    const order = await createRoomChargeOrder(tx, {
-      createdInShiftId: shiftId,
-      roomRentalId: rental.id,
-    });
-    orderId = order.id;
-    created = true;
-    await recordOrderCreated(tx, employeeId, orderId, {
+  const { orderId, created } = await reuseOrCreateContextOrder(
+    tx,
+    employeeId,
+    openOrder,
+    () =>
+      createRoomChargeOrder(tx, {
+        createdInShiftId: shiftId,
+        roomRentalId: rental.id,
+      }),
+    {
       serviceType: input.serviceType,
       roomRentalId: rental.id,
       createdInShiftId: shiftId,
-    });
-  }
+    },
+  );
+  const entryKey = await claimEntryKey(tx, input.requestId, fingerprint);
+  const priceByItemId = await resolveEntryPrices(tx, input.lines);
   await applyEntryLines(tx, employeeId, orderId, input.lines, priceByItemId);
   return completeEntry(tx, orderId, created, entryKey);
 }
 
 /**
- * Enter one takeaway order. There is no table or rental context to lock, so the
- * claimed request key is the only serialization point: a concurrent identical
- * submit blocks on its unique row, loses the insert, and replays the committed
- * order from a fresh transaction.
+ * Enter one takeaway order. The request key is claimed before menu-item locks,
+ * so a concurrent identical submit blocks on the unique key row, loses the
+ * insert, and replays the committed order from a fresh transaction.
  */
 async function createTakeawayEntry(
   tx: Transaction,
@@ -440,14 +456,13 @@ async function createTakeawayEntry(
   shiftId: number,
   fingerprint: string,
 ) {
-  const priceByItemId = await resolveEntryPrices(tx, input.lines);
   const entryKey = await claimEntryKey(tx, input.requestId, fingerprint);
-
   const order = await createTakeawayOrder(tx, { createdInShiftId: shiftId });
   await recordOrderCreated(tx, employeeId, order.id, {
     serviceType: input.serviceType,
     createdInShiftId: shiftId,
   });
+  const priceByItemId = await resolveEntryPrices(tx, input.lines);
   await applyEntryLines(tx, employeeId, order.id, input.lines, priceByItemId);
   return completeEntry(tx, order.id, true, entryKey);
 }
@@ -510,7 +525,7 @@ async function withRequestKeyReplay<T>(
  */
 export function createOrder(token: string, input: OrderEntryInput) {
   const fingerprint = orderEntryFingerprint(input);
-  const requestId = "requestId" in input ? input.requestId : undefined;
+  const { requestId } = input;
   return withRequestKeyReplay(
     () => transaction((tx) => createOrderEntry(tx, token, input, fingerprint)),
     () =>
