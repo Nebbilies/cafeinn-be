@@ -88,6 +88,8 @@ For `test:event-bookings:db`, run the Prisma generation step above, then apply t
 
 For `test:shifts:db`, run the Prisma generation step above, apply migrations to a fresh, unseeded loopback MySQL schema named `cafeinn_shifts_test_*`, export `SHIFTS_TEST_DATABASE_URL` pointing to that schema, and run `npm run test:shifts:db`. The rollback test requires permission to create and drop a trigger on `audit_logs`. Use a fresh schema for every run.
 
+Existing shift databases can apply the additive drawer request-ID migration with Prisma Migrate. New drawer movements use a UUID request ID and require a reason. The opening and closing previews supply the revision consumed by the corresponding writes. See the Shifts section of the OpenAPI document for request and conflict shapes.
+
 ## Environment
 
 | Variable | Default or requirement |

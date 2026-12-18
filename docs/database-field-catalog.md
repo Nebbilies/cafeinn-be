@@ -617,6 +617,7 @@ Added by migration `202612170001_cashier_shift_open`. Valid non-sales drawer cas
 | (added) | id | id | INT | No | PK | autoincrement() |
 | (added) | shift_id | shiftId | INT | No | FK -> cashier_shifts | Explicit input |
 | (added) | kind | kind | ENUM(CASH_IN,CASH_OUT) | No | - | Explicit input |
+| (added) | request_id | requestId | VARCHAR(36) | Yes | UNIQUE | UUID for new API requests |
 | (added) | amount | amount | INT UNSIGNED | No | - | Explicit input |
 | (added) | reason | reason | VARCHAR(255) | No | - | Explicit input |
 | (added) | employee_id | employeeId | INT | No | FK -> employees | Explicit input |

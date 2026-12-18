@@ -49,7 +49,7 @@ export function findOpenShift(tx: Transaction) {
 export function findLatestClosedShift(tx: Transaction) {
   return tx.cashierShift.findFirst({
     where: { closedAt: { not: null } },
-    select: shiftFields,
+    select: shiftReportFields,
     orderBy: [{ closedAt: "desc" }, { id: "desc" }],
   });
 }
@@ -94,6 +94,10 @@ export function createCashierShift(
   data: Prisma.CashierShiftUncheckedCreateInput,
 ) {
   return tx.cashierShift.create({ data, select: shiftFields });
+}
+
+export function findShiftCashMovementByRequestId(tx: Transaction, requestId: string) {
+  return tx.shiftCashMovement.findUnique({ where: { requestId }, select: shiftCashMovementFields });
 }
 
 export function createShiftCashMovement(

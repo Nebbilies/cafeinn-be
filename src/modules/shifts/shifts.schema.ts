@@ -11,17 +11,21 @@ import {
   DEFAULT_SHIFT_HISTORY_SORT_ORDER,
   MAX_SHIFT_EXPLANATION_LENGTH,
   MAX_SHIFT_REASON_LENGTH,
+  PENDING_HANDOVER_REFUND_STATUSES,
   SHIFT_CASH_MOVEMENT_KINDS,
   SHIFT_HISTORY_SORT_FIELDS,
   SHIFT_HISTORY_SORT_ORDERS,
   SHIFT_HISTORY_STATUSES,
 } from "./constants/shifts.constants.ts";
 
+const shiftPreviewRevision = z.string().regex(/^[a-f0-9]{64}$/);
+
 /**
  * Opening cash adjustment: a non-negative whole amount inside signed 32-bit
- * bounds. Omitting it defaults to zero, so an empty body is a valid open.
+ * bounds. Omitting the adjustment defaults to zero.
  */
 export const openShiftSchema = z.strictObject({
+  revision: shiftPreviewRevision,
   openingCashAdjustment: z.int().min(0).max(MAX_SIGNED_INT).default(0),
 });
 
@@ -32,6 +36,8 @@ export const shiftCashMovementKind = z.enum(SHIFT_CASH_MOVEMENT_KINDS);
  * unsigned 32-bit bounds and a mandatory trimmed reason.
  */
 export const shiftCashMovementInput = z.strictObject({
+  shiftId: z.int().min(1).max(MAX_SIGNED_INT),
+  requestId: z.uuid().transform((value) => value.toLowerCase()),
   kind: shiftCashMovementKind,
   amount: z.int().min(1).max(MAX_UNSIGNED_INT),
   reason: z.string().trim().min(1).max(MAX_SHIFT_REASON_LENGTH),
@@ -44,6 +50,7 @@ export const shiftCashMovementInput = z.strictObject({
  * difference requires the explanation at the service seam.
  */
 export const closeShiftSchema = z.strictObject({
+  revision: shiftPreviewRevision,
   countedCash: z.int().min(0).max(MAX_UNSIGNED_INT),
   explanation: z.string().trim().max(MAX_SHIFT_EXPLANATION_LENGTH).optional(),
 });
@@ -119,15 +126,23 @@ const shiftCashTotalFields = {
   cashOut: cashTotals,
 };
 
+export const recordedCashBreakdown = z.object({
+  ...shiftCashTotalFields,
+  cashReconciliationRequired: cashTotals,
+}).partial();
+
 export const shiftCashBreakdown = z.strictObject({
   ...shiftCashTotalFields,
+  cashReconciliationRequired: cashTotals,
   movements: z.array(shiftCashMovementOutput),
 });
 
 const pendingOrder = z.strictObject({
   id: z.int(),
+  sourceShiftId: z.int().nullable().optional(),
   serviceType: z.enum(["DINE_IN", "STUDY_ROOM", "TAKEAWAY"]),
-  status: z.literal("OPEN"),
+  status: z.enum(["OPEN", "PAID"]),
+  remainingPrepUnits: z.int().nonnegative().nullable().default(null),
   totalAmount: z.int().nonnegative(),
   collectedAmount: z.int().nonnegative(),
   remainingAmount: z.int().nonnegative(),
@@ -136,6 +151,7 @@ const pendingOrder = z.strictObject({
 
 const pendingRoomRental = z.strictObject({
   id: z.int(),
+  sourceShiftId: z.int().nullable().optional(),
   roomId: z.int(),
   roomBookingId: z.int().nullable(),
   contactName: z.string().nullable(),
@@ -148,8 +164,9 @@ const pendingRoomRental = z.strictObject({
 
 const pendingRefundRequest = z.strictObject({
   id: z.int(),
+  sourceShiftId: z.int().nullable().optional(),
   allocationId: z.int(),
-  status: z.enum(["PENDING_APPROVAL", "APPROVED", "FAILED"]),
+  status: z.enum(PENDING_HANDOVER_REFUND_STATUSES),
   amount: z.int().nonnegative(),
   reason: z.string(),
   createdAt: z.iso.datetime(),
@@ -157,6 +174,7 @@ const pendingRefundRequest = z.strictObject({
 
 const pendingReconciliationTransaction = z.strictObject({
   id: z.int(),
+  sourceShiftId: z.int().nullable().optional(),
   receivedInShiftId: z.int(),
   kind: z.enum(["COLLECTION", "REFUND"]),
   method: z.enum(["CASH", "BANK_TRANSFER"]),
@@ -174,6 +192,17 @@ export const pendingHandover = z.strictObject({
   roomRentals: z.array(pendingRoomRental),
   refundRequests: z.array(pendingRefundRequest),
   reconciliationTransactions: z.array(pendingReconciliationTransaction),
+  pendingQrTransactions: z.array(pendingReconciliationTransaction.extend({
+    status: z.literal("PENDING"),
+    kind: z.literal("COLLECTION"),
+    method: z.literal("BANK_TRANSFER"),
+  })).default([]),
+});
+
+export const acceptedHandover = z.strictObject({
+  sourceShiftId: z.int().nullable(),
+  receivingShiftId: z.int(),
+  work: pendingHandover,
 });
 
 /**
@@ -196,15 +225,18 @@ export const shiftHistoryOutput = paginatedResponse(shiftHistoryRow);
 export const shiftDetailOutput = z.strictObject({
   shift: shiftOutput,
   employee: employeeSummary,
+  closedByEmployeeId: z.int().nullable(),
+  closedByEmployee: employeeSummary.nullable(),
   expectedCash: z.int(),
   countedCash: z.int().nonnegative().nullable(),
   difference: z.int().nullable(),
   explanation: z.string().nullable(),
-  cash: shiftCashBreakdown,
+  cash: shiftCashBreakdown.extend({ cashReconciliationRequired: cashTotals.nullable() }),
   handover: pendingHandover.nullable(),
 });
 
 export const currentShiftOutput = z.strictObject({
+  revision: shiftPreviewRevision,
   shift: shiftOutput,
   expectedCash: z.int(),
   cash: shiftCashBreakdown,
@@ -214,10 +246,13 @@ export const currentShiftOutput = z.strictObject({
 export const closedShiftSummary = z.strictObject(shiftCustodyFields);
 
 export const handoverPreviewOutput = z.strictObject({
+  revision: shiftPreviewRevision.nullable(),
   shiftOpen: z.boolean(),
   currentShift: shiftOutput.nullable(),
   previousClosedShift: closedShiftSummary.nullable(),
   previousCountedCash: z.int().nonnegative(),
+  previousReconciliation: shiftDetailOutput.nullable(),
+  acceptedHandover: acceptedHandover.nullable(),
   preservedHandover: pendingHandover.nullable(),
   pendingHandover,
 });
@@ -236,6 +271,7 @@ export const shiftClosedDetails = z.strictObject({
   openingBalance: z.int(),
   openingCashAdjustment: z.int(),
   ...shiftCashTotalFields,
+  cashReconciliationRequired: cashTotals.optional(),
   ownerEmployeeId: z.int(),
   closedByEmployeeId: z.int(),
   explanation: z.string().nullable(),

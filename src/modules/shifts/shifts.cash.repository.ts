@@ -1,5 +1,5 @@
 import type { Transaction } from "../../database/transaction.ts";
-import type { PaymentMethod, TransactionKind } from "../../generated/prisma/enums.ts";
+import type { PaymentMethod, TransactionKind, TransactionStatus } from "../../generated/prisma/enums.ts";
 import {
   shiftCashMovementFields,
   type ShiftCashMovementRecord,
@@ -8,24 +8,32 @@ import {
 export type ShiftPaymentTotal = {
   kind: TransactionKind;
   method: PaymentMethod;
+  status: TransactionStatus;
   count: number;
   total: number;
 };
 
-/** Succeeded collections and refunds grouped by kind and payment method. */
-export async function findSucceededPaymentTotals(
+/** Confirmed payments plus cash already received and awaiting reconciliation. */
+export async function findShiftPaymentTotals(
   tx: Transaction,
   shiftId: number,
 ): Promise<ShiftPaymentTotal[]> {
   const rows = await tx.paymentTransaction.groupBy({
-    by: ["kind", "method"],
-    where: { receivedInShiftId: shiftId, status: "SUCCEEDED" },
+    by: ["kind", "method", "status"],
+    where: {
+      receivedInShiftId: shiftId,
+      OR: [
+        { status: "SUCCEEDED" },
+        { kind: "COLLECTION", method: "CASH", status: "RECONCILIATION_REQUIRED" },
+      ],
+    },
     _sum: { amount: true },
     _count: true,
   });
   return rows.map((row) => ({
     kind: row.kind,
     method: row.method,
+    status: row.status,
     count: row._count,
     total: Number(row._sum.amount ?? 0),
   }));

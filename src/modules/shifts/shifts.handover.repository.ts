@@ -1,4 +1,5 @@
 import type { Prisma } from "../../generated/prisma/client.ts";
+import type { OrderServiceType } from "../../generated/prisma/enums.ts";
 import type { Transaction } from "../../database/transaction.ts";
 import { CASHIER_SHIFT_ENTITY_TYPE, PENDING_HANDOVER_REFUND_STATUSES } from "./constants/shifts.constants.ts";
 
@@ -13,14 +14,6 @@ const collectedAllocations = {
   },
   where: { transaction: { kind: "COLLECTION", status: "SUCCEEDED" } },
 } as const;
-
-const openOrderSelect = {
-  id: true,
-  serviceType: true,
-  totalAmount: true,
-  createdAt: true,
-  paymentAllocations: collectedAllocations,
-} satisfies Prisma.OrderSelect;
 
 const activeRentalSelect = {
   id: true,
@@ -52,9 +45,16 @@ const reconciliationTransactionSelect = {
   createdAt: true,
 } satisfies Prisma.PaymentTransactionSelect;
 
-export type PendingOrderRow = Prisma.OrderGetPayload<{
-  select: typeof openOrderSelect;
-}>;
+type RawPendingOrderRow = {
+  id: number;
+  serviceType: OrderServiceType;
+  status: "OPEN" | "PAID";
+  totalAmount: bigint | number;
+  createdAt: Date;
+  remainingPrepUnits: Prisma.Decimal | bigint | number;
+  collectedAmount: Prisma.Decimal | bigint | number;
+};
+
 export type PendingRoomRentalRow = Prisma.RoomRentalGetPayload<{
   select: typeof activeRentalSelect;
 }>;
@@ -66,19 +66,54 @@ export type ReconciliationTransactionRow = Prisma.PaymentTransactionGetPayload<{
 }>;
 
 export type PendingHandoverRows = {
-  orders: PendingOrderRow[];
+  orders: Awaited<ReturnType<typeof findOrdersForHandover>>;
   roomRentals: PendingRoomRentalRow[];
   refundRequests: PendingRefundRequestRow[];
   reconciliationTransactions: ReconciliationTransactionRow[];
+  pendingQrTransactions: ReconciliationTransactionRow[];
 };
 
-/** Every open order, with the succeeded collections already allocated to it. */
-export function findOpenOrdersForHandover(tx: Transaction) {
-  return tx.order.findMany({
-    where: { status: "OPEN" },
-    select: openOrderSelect,
-    orderBy: { id: "asc" },
-  });
+/** Open orders and paid orders that still have items to prepare. */
+async function findOrdersForHandover(tx: Transaction) {
+  const rows = await tx.$queryRaw<RawPendingOrderRow[]>`
+    WITH prep AS (
+      SELECT i.order_id, SUM(
+        CAST(i.quantity AS SIGNED) - i.prepared_quantity - i.cancelled_quantity
+      ) AS units
+      FROM order_items i
+      JOIN orders o ON o.id = i.order_id AND o.status IN ('OPEN', 'PAID')
+      WHERE i.quantity > i.prepared_quantity + i.cancelled_quantity
+      GROUP BY i.order_id
+    ), pending_orders AS (
+      SELECT o.id, o.service_type, o.status, o.total_amount, o.created_at,
+             COALESCE(p.units, 0) AS remaining_prep_units
+      FROM orders o
+      LEFT JOIN prep p ON p.order_id = o.id
+      WHERE o.status = 'OPEN' OR (o.status = 'PAID' AND p.units > 0)
+    ), completed_refunds AS (
+      SELECT allocation_id, SUM(amount) AS amount
+      FROM refund_requests WHERE status = 'COMPLETED'
+      GROUP BY allocation_id
+    ), collected AS (
+      SELECT a.original_order_id, SUM(CAST(a.amount AS SIGNED) - COALESCE(r.amount, 0)) AS amount
+      FROM pending_orders o
+      JOIN v_payment_allocation_orders a ON a.original_order_id = o.id
+      LEFT JOIN completed_refunds r ON r.allocation_id = a.allocation_id
+      WHERE a.transaction_kind = 'COLLECTION' AND a.transaction_status = 'SUCCEEDED'
+      GROUP BY a.original_order_id
+    )
+    SELECT o.id, o.service_type AS serviceType, o.status, o.total_amount AS totalAmount,
+           o.created_at AS createdAt, o.remaining_prep_units AS remainingPrepUnits,
+           GREATEST(0, COALESCE(c.amount, 0)) AS collectedAmount
+    FROM pending_orders o LEFT JOIN collected c ON c.original_order_id = o.id
+    ORDER BY o.id
+  `;
+  return rows.map((row) => ({
+    ...row,
+    totalAmount: Number(row.totalAmount),
+    remainingPrepUnits: Number(row.remainingPrepUnits),
+    collectedAmount: Number(row.collectedAmount),
+  }));
 }
 
 /** Active room rentals have not checked out yet, whether or not the charge is final. */
@@ -99,9 +134,12 @@ export function findUnresolvedRefundRequests(tx: Transaction) {
   });
 }
 
-export function findReconciliationTransactions(tx: Transaction) {
+function findPendingTransactions(tx: Transaction) {
   return tx.paymentTransaction.findMany({
-    where: { status: "RECONCILIATION_REQUIRED" },
+    where: { OR: [
+      { status: "RECONCILIATION_REQUIRED" },
+      { status: "PENDING", method: "BANK_TRANSFER", kind: "COLLECTION" },
+    ] },
     select: reconciliationTransactionSelect,
     orderBy: { id: "asc" },
   });
@@ -115,22 +153,27 @@ export function findReconciliationTransactions(tx: Transaction) {
 export async function findPendingHandover(
   tx: Transaction,
 ): Promise<PendingHandoverRows> {
-  const orders = await findOpenOrdersForHandover(tx);
+  const orders = await findOrdersForHandover(tx);
   const roomRentals = await findActiveRentalsForHandover(tx);
   const refundRequests = await findUnresolvedRefundRequests(tx);
-  const reconciliationTransactions = await findReconciliationTransactions(tx);
-  return { orders, roomRentals, refundRequests, reconciliationTransactions };
+  const transactions = await findPendingTransactions(tx);
+  return {
+    orders,
+    roomRentals,
+    refundRequests,
+    reconciliationTransactions: transactions.filter((row) => row.status === "RECONCILIATION_REQUIRED"),
+    pendingQrTransactions: transactions.filter((row) => row.status === "PENDING"),
+  };
 }
 
-/** The `details` payload of the latest close audit row for a shift, if any. */
-export function findShiftClosedAuditDetails(tx: Transaction, shiftId: number) {
+export function findShiftAudit(tx: Transaction, shiftId: number, action: "SHIFT_OPENED" | "SHIFT_CLOSED") {
   return tx.auditLog.findFirst({
     where: {
-      action: "SHIFT_CLOSED",
+      action,
       entityType: CASHIER_SHIFT_ENTITY_TYPE,
       entityKey: { path: "$.id", equals: shiftId },
     },
     orderBy: { id: "desc" },
-    select: { details: true },
+    select: { details: true, employee: { select: { id: true, fullName: true } } },
   });
 }

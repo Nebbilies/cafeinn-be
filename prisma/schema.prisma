@@ -1023,6 +1023,7 @@ model ShiftCashMovement {
   id         Int                   @id @default(autoincrement()) @db.Int
   shiftId    Int                   @map("shift_id") @db.Int
   kind       ShiftCashMovementKind
+  requestId  String?               @unique @map("request_id") @db.VarChar(36)
   amount     Int                   @db.UnsignedInt
   reason     String                @db.VarChar(255)
   employeeId Int                   @map("employee_id") @db.Int

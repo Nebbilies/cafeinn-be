@@ -41,6 +41,8 @@ const closePath = "/api/v1/shifts/7/close";
 const sessionCookie = "cafeinn_session=" + "a".repeat(64);
 
 const validMovementBody = {
+  shiftId: 7,
+  requestId: "ab26c409-1e4f-4c35-846b-6ed46a05ab26",
   kind: "CASH_IN",
   amount: 50_000,
   reason: "Change top-up",
@@ -61,6 +63,9 @@ async function expectInvalidPaths(
 }
 
 const invalidMovementBodies: readonly unknown[] = [
+  { ...validMovementBody, shiftId: 0 },
+  { ...validMovementBody, requestId: "no-key" },
+  { ...validMovementBody, requestId: undefined },
   { ...validMovementBody, amount: 0 },
   { ...validMovementBody, amount: -1 },
   { ...validMovementBody, amount: 1.5 },
@@ -144,11 +149,15 @@ const pendingHandover = {
   ],
 };
 
+const revision = "a".repeat(64);
+
 const validCurrentShift = {
+  revision,
   shift: validShift,
   expectedCash: 60_000,
   cash: {
     cashCollections: { count: 1, total: 30_000 },
+    cashReconciliationRequired: { count: 0, total: 0 },
     cashRefunds: { count: 0, total: 0 },
     bankTransferCollections: { count: 1, total: 15_000 },
     bankTransferRefunds: { count: 0, total: 0 },
@@ -160,6 +169,9 @@ const validCurrentShift = {
 };
 
 const validPreview = {
+  revision,
+  previousReconciliation: null,
+  acceptedHandover: null,
   shiftOpen: false,
   currentShift: null,
   previousClosedShift: {
@@ -220,6 +232,8 @@ const validHistoryPage = {
 };
 
 const validDetail = {
+  closedByEmployeeId: null,
+  closedByEmployee: null,
   shift: validClose.shift,
   employee: { id: validShift.employeeId, fullName: "Floor Staff" },
   expectedCash: 60_000,
@@ -278,15 +292,15 @@ test("shift opens reject negative, fractional, non-numeric, unknown, and overflo
 });
 
 test("the opening cash adjustment defaults to zero and spans the signed 32-bit range", () => {
-  assert.deepEqual(openShiftSchema.parse({}), { openingCashAdjustment: 0 });
-  assert.equal(openShiftSchema.parse({ openingCashAdjustment: 0 }).openingCashAdjustment, 0);
+  assert.deepEqual(openShiftSchema.parse({ revision }), { revision, openingCashAdjustment: 0 });
+  assert.equal(openShiftSchema.parse({ revision, openingCashAdjustment: 0 }).openingCashAdjustment, 0);
   assert.equal(
-    openShiftSchema.parse({ openingCashAdjustment: 2_147_483_647 }).openingCashAdjustment,
+    openShiftSchema.parse({ revision, openingCashAdjustment: 2_147_483_647 }).openingCashAdjustment,
     2_147_483_647,
   );
   for (const invalid of [-1, 1.5, 2_147_483_648, "0"]) {
     assert.equal(
-      openShiftSchema.safeParse({ openingCashAdjustment: invalid }).success,
+      openShiftSchema.safeParse({ revision, openingCashAdjustment: invalid }).success,
       false,
       String(invalid),
     );
@@ -349,7 +363,7 @@ test("the movement, current-shift, and handover-preview responses expose their f
     { ...validCurrentShift, cash: { ...validCurrentShift.cash, cashIn: { count: 0 } } },
     {
       ...validCurrentShift,
-      pendingHandover: { ...pendingHandover, orders: [{ ...pendingHandover.orders[0], status: "PAID" }] },
+      pendingHandover: { ...pendingHandover, orders: [{ ...pendingHandover.orders[0], status: "CANCELLED" }] },
     },
     { ...validCurrentShift, extra: true },
   ]) {
@@ -400,9 +414,10 @@ test("OpenAPI documents the shift open path, schemas, security, and error codes"
   const operation = detail.post;
 
   assert.match(operation.description, /sales\.manage/);
-  assert.equal(operation.requestBody.required, false);
+  assert.equal(operation.requestBody.required, true);
   const request = operation.requestBody.content["application/json"].schema;
   assert.equal(request.additionalProperties, false);
+  assert.deepEqual(request.required, ["revision"]);
   assert.equal(request.properties.openingCashAdjustment.default, 0);
   assert.equal(request.properties.openingCashAdjustment.minimum, 0);
   assert.equal(request.properties.openingCashAdjustment.maximum, 2_147_483_647);
@@ -416,6 +431,7 @@ test("OpenAPI documents the shift open path, schemas, security, and error codes"
     assert.ok(operation.responses[status], String(status));
   }
   assert.match(operation.responses["409"].description, /SHIFT_ALREADY_OPEN/);
+  assert.match(operation.responses["409"].description, /SHIFT_PREVIEW_CHANGED/);
   assert.match(operation.responses["409"].description, /SHIFT_WRITE_CONFLICT/);
 
   assert.equal(document.paths["/api/v1/shifts/close"], undefined);
@@ -435,6 +451,8 @@ test("OpenAPI documents drawer movements, the current shift, and the handover pr
     "amount",
     "kind",
     "reason",
+    "requestId",
+    "shiftId",
   ]);
   assert.equal(body.properties.kind.type, "string");
   assert.deepEqual(body.properties.kind.enum, ["CASH_IN", "CASH_OUT"]);
@@ -447,6 +465,8 @@ test("OpenAPI documents drawer movements, the current shift, and the handover pr
   }
   assert.match(movement.responses["409"].description, /SHIFT_NOT_OPEN/);
   assert.match(movement.responses["409"].description, /SHIFT_WRITE_CONFLICT/);
+  assert.match(movement.responses["409"].description, /SHIFT_REQUEST_CONFLICT/);
+  assert.match(movement.responses["409"].description, /SHIFT_TARGET_CHANGED/);
   const recorded = movement.responses["201"].content["application/json"].schema;
   assert.equal(recorded.additionalProperties, false);
   assert.ok(recorded.required.includes("shiftId"));
@@ -509,17 +529,17 @@ test("shift closes reject invalid counted cash, explanations, identifiers, and b
 });
 
 test("the close payload spans the unsigned 32-bit range and trims the explanation", () => {
-  assert.deepEqual(closeShiftSchema.parse({ countedCash: 0 }), { countedCash: 0 });
+  assert.deepEqual(closeShiftSchema.parse({ revision, countedCash: 0 }), { revision, countedCash: 0 });
   assert.equal(
-    closeShiftSchema.parse({ countedCash: 4_294_967_295 }).countedCash,
+    closeShiftSchema.parse({ revision, countedCash: 4_294_967_295 }).countedCash,
     4_294_967_295,
   );
   assert.deepEqual(
-    closeShiftSchema.parse({ countedCash: 1_000, explanation: "  Short by 1,000  " }),
-    { countedCash: 1_000, explanation: "Short by 1,000" },
+    closeShiftSchema.parse({ revision, countedCash: 1_000, explanation: "  Short by 1,000  " }),
+    { revision, countedCash: 1_000, explanation: "Short by 1,000" },
   );
   assert.equal(
-    closeShiftSchema.parse({ countedCash: 1_000, explanation: "   " }).explanation,
+    closeShiftSchema.parse({ revision, countedCash: 1_000, explanation: "   " }).explanation,
     "",
   );
   for (const invalid of [
@@ -529,7 +549,7 @@ test("the close payload spans the unsigned 32-bit range and trims the explanatio
     { countedCash: 1_000, explanation: "x".repeat(256) },
     { countedCash: 1_000, explanation: null },
   ]) {
-    assert.equal(closeShiftSchema.safeParse(invalid).success, false, JSON.stringify(invalid));
+    assert.equal(closeShiftSchema.safeParse({ revision, ...invalid }).success, false, JSON.stringify(invalid));
   }
 });
 
@@ -575,7 +595,7 @@ test("OpenAPI documents the shift close path, schemas, security, and error codes
   assert.equal(operation.requestBody.required, true);
   const request = operation.requestBody.content["application/json"].schema;
   assert.equal(request.additionalProperties, false);
-  assert.deepEqual(request.required, ["countedCash"]);
+  assert.deepEqual(request.required, ["revision", "countedCash"]);
   assert.equal(request.properties.countedCash.type, "integer");
   assert.equal(request.properties.countedCash.minimum, 0);
   assert.equal(request.properties.countedCash.maximum, 4_294_967_295);
@@ -600,6 +620,7 @@ test("OpenAPI documents the shift close path, schemas, security, and error codes
   }
   assert.match(operation.responses["404"].description, /SHIFT_NOT_FOUND/);
   assert.match(operation.responses["409"].description, /SHIFT_ALREADY_CLOSED/);
+  assert.match(operation.responses["409"].description, /SHIFT_PREVIEW_CHANGED/);
   assert.match(operation.responses["409"].description, /SHIFT_WRITE_CONFLICT/);
   assert.equal((await fetch(base + "/api-docs/")).status, 200);
 });

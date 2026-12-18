@@ -1,7 +1,8 @@
 import type { Prisma } from "../../generated/prisma/client.ts";
 import type { RefundStatus } from "../../generated/prisma/enums.ts";
-import type { PendingHandoverRows } from "./shifts.handover.repository.ts";
-import { pendingHandover, type PendingHandoverDto } from "./shifts.schema.ts";
+import { PENDING_HANDOVER_REFUND_STATUSES } from "./constants/shifts.constants.ts";
+import type { PendingHandoverRows, ReconciliationTransactionRow } from "./shifts.handover.repository.ts";
+import { acceptedHandover, pendingHandover, type PendingHandoverDto } from "./shifts.schema.ts";
 
 function sumNetCollected(
   allocations: readonly {
@@ -19,13 +20,19 @@ function sumNetCollected(
   return Math.max(0, net);
 }
 
-function unresolvedRefundStatus(
-  status: RefundStatus,
-): "PENDING_APPROVAL" | "APPROVED" | "FAILED" {
-  if (status === "PENDING_APPROVAL" || status === "APPROVED" || status === "FAILED") {
-    return status;
-  }
-  throw new Error(`Unexpected unresolved refund status: ${status}`);
+function unresolvedRefundStatus(status: RefundStatus) {
+  const pending = PENDING_HANDOVER_REFUND_STATUSES.find((candidate) => candidate === status);
+  if (pending === undefined) throw new Error("Unexpected unresolved refund status");
+  return pending;
+}
+
+function transactionFields(row: ReconciliationTransactionRow) {
+  return {
+    id: row.id,
+    receivedInShiftId: row.receivedInShiftId,
+    amount: row.amount,
+    createdAt: row.createdAt.toISOString(),
+  };
 }
 
 /**
@@ -36,11 +43,12 @@ function unresolvedRefundStatus(
 export function pendingHandoverDto(rows: PendingHandoverRows): PendingHandoverDto {
   return {
     orders: rows.orders.map((order) => {
-      const collectedAmount = sumNetCollected(order.paymentAllocations);
+      const collectedAmount = order.collectedAmount;
       return {
         id: order.id,
         serviceType: order.serviceType,
-        status: "OPEN",
+        status: order.status,
+        remainingPrepUnits: order.remainingPrepUnits,
         totalAmount: order.totalAmount,
         collectedAmount,
         remainingAmount: Math.max(0, order.totalAmount - collectedAmount),
@@ -71,15 +79,56 @@ export function pendingHandoverDto(rows: PendingHandoverRows): PendingHandoverDt
       createdAt: request.createdAt.toISOString(),
     })),
     reconciliationTransactions: rows.reconciliationTransactions.map((transaction) => ({
-      id: transaction.id,
-      receivedInShiftId: transaction.receivedInShiftId,
+      ...transactionFields(transaction),
       kind: transaction.kind,
       method: transaction.method,
-      amount: transaction.amount,
       status: "RECONCILIATION_REQUIRED",
-      createdAt: transaction.createdAt.toISOString(),
+    })),
+    pendingQrTransactions: rows.pendingQrTransactions.map((transaction) => ({
+      ...transactionFields(transaction),
+      kind: "COLLECTION",
+      method: "BANK_TRANSFER",
+      status: "PENDING",
     })),
   };
+}
+
+function withSource<T extends { id: number }>(
+  live: readonly T[],
+  preserved: readonly { id: number }[],
+  sourceShiftId: number | null,
+) {
+  const priorIds = new Set(preserved.map((row) => row.id));
+  return live.map((row) => ({ ...row, sourceShiftId: priorIds.has(row.id) ? sourceShiftId : null }));
+}
+
+export function acceptedHandoverDto(
+  live: PendingHandoverDto,
+  preserved: PendingHandoverDto | null,
+  sourceShiftId: number | null,
+  receivingShiftId: number,
+) {
+  const priorPayments = [
+    ...(preserved?.reconciliationTransactions ?? []),
+    ...(preserved?.pendingQrTransactions ?? []),
+  ];
+  return {
+    sourceShiftId,
+    receivingShiftId,
+    work: {
+      orders: withSource(live.orders, preserved?.orders ?? [], sourceShiftId),
+      roomRentals: withSource(live.roomRentals, preserved?.roomRentals ?? [], sourceShiftId),
+      refundRequests: withSource(live.refundRequests, preserved?.refundRequests ?? [], sourceShiftId),
+      reconciliationTransactions: withSource(live.reconciliationTransactions, priorPayments, sourceShiftId),
+      pendingQrTransactions: withSource(live.pendingQrTransactions, priorPayments, sourceShiftId),
+    },
+  };
+}
+
+export function preservedAcceptance(details: Prisma.JsonValue | null | undefined) {
+  if (typeof details !== "object" || details === null || Array.isArray(details)) return null;
+  const parsed = acceptedHandover.safeParse(details.acceptedHandover);
+  return parsed.success ? parsed.data : null;
 }
 
 /** Safely read the handover snapshot preserved inside a close audit row. */

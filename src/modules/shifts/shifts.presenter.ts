@@ -10,6 +10,7 @@ import type {
   ShiftDto,
   ShiftHistoryRowDto,
 } from "./shifts.schema.ts";
+import { shiftRevision } from "./shifts.preview.ts";
 import type { ShiftCash } from "./shifts.expected-cash.ts";
 import type {
   ShiftCashMovementRecord,
@@ -59,6 +60,7 @@ export function drawerMovementDto(
 export function shiftCashBreakdownDto(cash: ShiftCash): ShiftCashBreakdownDto {
   return {
     cashCollections: cash.cashCollections,
+    cashReconciliationRequired: cash.cashReconciliationRequired,
     cashRefunds: cash.cashRefunds,
     bankTransferCollections: cash.bankTransferCollections,
     bankTransferRefunds: cash.bankTransferRefunds,
@@ -75,6 +77,11 @@ export function currentShiftDto(
   pendingHandover: PendingHandoverDto,
 ): CurrentShiftDto {
   return {
+    revision: shiftRevision("CLOSE", {
+      shiftId: shift.id,
+      expectedCash: cash.expectedCash,
+      pendingHandover,
+    }),
     shift: shiftDto(shift, cash.openingBalance),
     expectedCash: cash.expectedCash,
     cash: shiftCashBreakdownDto(cash),
@@ -97,28 +104,24 @@ export function shiftHistoryRowDto(row: ShiftReportRecord): ShiftHistoryRowDto {
   };
 }
 
-/**
- * One shift's full reconciliation. Live ledger totals and drawer movements stay
- * as recorded; a closed shift reports the expected cash and the handover its
- * `SHIFT_CLOSED` snapshot preserved, while an open shift reports null close
- * fields and the running expected cash.
- */
+/** A closed shift uses recorded reconciliation fields and retains the legacy fallback. */
 export function shiftDetailDto(
   row: ShiftReportRecord,
   cash: ShiftCash,
-  preservedExpectedCash: number | null,
-  handover: PendingHandoverDto | null,
+  evidence: Pick<ShiftDetailDto, "expectedCash" | "handover" | "closedByEmployee" | "closedByEmployeeId">
+    & { cashReconciliationRequired: ShiftDetailDto["cash"]["cashReconciliationRequired"] },
 ): ShiftDetailDto {
-  const expectedCash = preservedExpectedCash ?? cash.expectedCash;
   return {
     shift: shiftDto(row, cash.openingBalance),
     employee: { id: row.employee.id, fullName: row.employee.fullName },
-    expectedCash,
+    closedByEmployeeId: evidence.closedByEmployeeId,
+    closedByEmployee: evidence.closedByEmployee,
+    expectedCash: evidence.expectedCash,
     countedCash: row.countedCash,
-    difference: row.countedCash === null ? null : row.countedCash - expectedCash,
+    difference: row.countedCash === null ? null : row.countedCash - evidence.expectedCash,
     explanation: row.explanation,
-    cash: shiftCashBreakdownDto(cash),
-    handover,
+    cash: { ...shiftCashBreakdownDto(cash), cashReconciliationRequired: evidence.cashReconciliationRequired },
+    handover: evidence.handover,
   };
 }
 

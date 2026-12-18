@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import test from "node:test";
 import mariadb from "mariadb";
@@ -180,35 +181,55 @@ async function login(base: string, identifier: string, password: string) {
   return response.headers.get("set-cookie")!.split(";")[0];
 }
 
-function openShiftRequest(base: string, cookie: string, body?: unknown) {
+const placeholderRevision = "0".repeat(64);
+
+async function reviewedRevision(base: string, cookie: string, path: string) {
+  const preview = await getWithCookie(base, path, cookie);
+  if (!preview.ok) {
+    await preview.body?.cancel();
+    return placeholderRevision;
+  }
+  return (await preview.json()).revision ?? placeholderRevision;
+}
+
+async function openShiftRequest(base: string, cookie: string, body: Record<string, unknown> = {}) {
+  const revision = body.revision ?? await reviewedRevision(base, cookie, "/api/v1/shifts/handover-preview");
   return fetch(base + "/api/v1/shifts/open", {
     method: "POST",
-    headers: {
-      cookie,
-      ...(body === undefined ? {} : { "content-type": "application/json" }),
-    },
-    body: body === undefined ? undefined : JSON.stringify(body),
+    headers: { cookie, "content-type": "application/json" },
+    body: JSON.stringify({ ...body, revision }),
   });
 }
 
-function movementRequest(base: string, cookie: string, body: unknown) {
+async function movementRequest(base: string, cookie: string, body: Record<string, unknown>) {
+  let shiftId = body.shiftId;
+  if (shiftId === undefined) {
+    const current = await getWithCookie(base, "/api/v1/shifts/current", cookie);
+    if (current.ok) {
+      shiftId = (await current.json()).shift.id;
+    } else {
+      await current.body?.cancel();
+      shiftId = 1;
+    }
+  }
   return fetch(base + "/api/v1/shifts/current/cash-movements", {
     method: "POST",
     headers: { cookie, "content-type": "application/json" },
-    body: JSON.stringify(body),
+    body: JSON.stringify({ requestId: randomUUID(), ...body, shiftId }),
   });
 }
 
-function closeShiftRequest(
+async function closeShiftRequest(
   base: string,
   cookie: string,
   shiftId: number,
-  body: unknown,
+  body: Record<string, unknown>,
 ) {
-  return fetch(`${base}/api/v1/shifts/${shiftId}/close`, {
+  const revision = body.revision ?? await reviewedRevision(base, cookie, "/api/v1/shifts/current");
+  return fetch(base + "/api/v1/shifts/" + shiftId + "/close", {
     method: "POST",
     headers: { cookie, "content-type": "application/json" },
-    body: JSON.stringify(body),
+    body: JSON.stringify({ ...body, revision }),
   });
 }
 
@@ -248,7 +269,7 @@ async function readCurrentShiftOrFail(base: string, cookie: string) {
 }
 
 /** Open the drawer and parse the 201 body, or fail with the server response. */
-async function openShiftOrFail(base: string, cookie: string, body?: unknown) {
+async function openShiftOrFail(base: string, cookie: string, body?: Record<string, unknown>) {
   return shiftOutput.parse(await readJson(await openShiftRequest(base, cookie, body), 201));
 }
 
@@ -257,7 +278,7 @@ async function closeShiftOrFail(
   base: string,
   cookie: string,
   shiftId: number,
-  body: unknown,
+  body: Record<string, unknown>,
 ) {
   return shiftCloseOutput.parse(
     await readJson(await closeShiftRequest(base, cookie, shiftId, body), 200),
@@ -500,6 +521,7 @@ test("cashier shift open chains the drawer handover without moving prior money",
       roomRentals: [],
       refundRequests: [],
       reconciliationTransactions: [],
+      pendingQrTransactions: [],
     });
   });
 
@@ -553,11 +575,13 @@ test("cashier shift open chains the drawer handover without moving prior money",
       });
       assert.equal(openedAudit.length, 1);
       assert.equal(openedAudit[0].employeeId, firstCashier.id);
-      assert.deepEqual(openedAudit[0].details, {
-        openingBalance: 50_000,
-        openingCashAdjustment: 50_000,
-      });
-      assert.deepEqual(auditDetail(openedAudit[0]).details, openedAudit[0].details);
+      const audited = { openingBalance: 50_000, openingCashAdjustment: 50_000 };
+      assert.deepEqual(auditDetail(openedAudit[0]).details, audited);
+      const accepted = handoverPreviewOutput.parse(await readJson(
+        await getWithCookie(base, "/api/v1/shifts/handover-preview", firstCookie), 200,
+      )).acceptedHandover;
+      assert.equal(accepted?.sourceShiftId, null);
+      assert.equal(accepted?.receivingShiftId, created.id);
     },
   );
 
@@ -838,8 +862,9 @@ test("cashier shift open chains the drawer handover without moving prior money",
 
       assert.equal(current.shift.id, drawerShift.id);
       assert.equal(current.shift.openingBalance, 200_000);
-      assert.equal(current.expectedCash, 285_000);
-      assert.deepEqual(current.cash.cashCollections, { count: 2, total: 70_000 });
+      assert.equal(current.expectedCash, 355_000);
+      assert.deepEqual(current.cash.cashCollections, { count: 3, total: 140_000 });
+      assert.deepEqual(current.cash.cashReconciliationRequired, { count: 1, total: 70_000 });
       assert.deepEqual(current.cash.cashRefunds, { count: 1, total: 5_000 });
       assert.deepEqual(current.cash.bankTransferCollections, { count: 1, total: 15_000 });
       assert.deepEqual(current.cash.bankTransferRefunds, { count: 1, total: 2_000 });
@@ -855,6 +880,7 @@ test("cashier shift open chains the drawer handover without moving prior money",
           id: openOrder.id,
           serviceType: "TAKEAWAY",
           status: "OPEN",
+          remainingPrepUnits: 0,
           totalAmount: 100_000,
           collectedAmount: 72_500,
           remainingAmount: 27_500,
@@ -951,6 +977,7 @@ test("cashier shift open chains the drawer handover without moving prior money",
           entityKey: { id: drawerShift.previousShiftId },
           details: {
             expectedCash: 200_000,
+            cashCollections: { count: 2, total: 35_000 },
             countedCash: 200_000,
             difference: 0,
             handover: live.pendingHandover,
@@ -1023,6 +1050,52 @@ test("cashier shift open chains the drawer handover without moving prior money",
       assert.equal(preview.pendingHandover.reconciliationTransactions.length, 1);
     },
   );
+
+  await context.test("handover includes paid work and pending QR collections until resolved", async () => {
+    const category = await db.menuCategory.create({ data: { name: "Handover menu" } });
+    const menuItem = await db.menuItem.create({
+      data: { categoryId: category.id, name: "Handover drink", unitPrice: 25_000, status: "AVAILABLE" },
+    });
+    const paid = await db.order.create({
+      data: {
+        createdInShiftId: drawerShift.id,
+        serviceType: "TAKEAWAY",
+        status: "PAID",
+        totalAmount: 50_000,
+      },
+    });
+    const item = await db.orderItem.create({
+      data: { orderId: paid.id, menuItemId: menuItem.id, quantity: 2, preparedQuantity: 1, unitPrice: 25_000 },
+    });
+    const qr = await db.paymentTransaction.create({
+      data: {
+        receivedInShiftId: drawerShift.id,
+        kind: "COLLECTION",
+        method: "BANK_TRANSFER",
+        status: "PENDING",
+        amount: 50_000,
+      },
+    });
+    const preview = async () => handoverPreviewOutput.parse(
+      await readJson(await getWithCookie(base, "/api/v1/shifts/handover-preview", firstCookie), 200),
+    );
+    try {
+      const before = (await preview()).pendingHandover;
+      const pendingOrder = before.orders.find((order) => order.id === paid.id);
+      assert.equal(pendingOrder?.status, "PAID");
+      assert.equal(pendingOrder?.remainingPrepUnits, 1);
+      assert.equal(before.pendingQrTransactions.find((payment) => payment.id === qr.id)?.status, "PENDING");
+      await db.orderItem.update({ where: { id: item.id }, data: { preparedQuantity: 2 } });
+      await db.paymentTransaction.update({ where: { id: qr.id }, data: { status: "SUCCEEDED" } });
+      const after = (await preview()).pendingHandover;
+      assert.ok(after.orders.every((order) => order.id !== paid.id));
+      assert.ok(after.pendingQrTransactions.every((payment) => payment.id !== qr.id));
+    } finally {
+      await db.paymentTransaction.delete({ where: { id: qr.id } });
+      await db.orderItem.delete({ where: { id: item.id } });
+      await db.order.delete({ where: { id: paid.id } });
+    }
+  });
 
   // --- 5. Close, cash reconciliation, handover persistence, and isolation ---
 
@@ -1187,6 +1260,7 @@ test("cashier shift open chains the drawer handover without moving prior money",
         openingBalance: 290_000,
         openingCashAdjustment: 5_000,
         cashCollections: { count: 1, total: 50_000 },
+        cashReconciliationRequired: { count: 0, total: 0 },
         cashRefunds: { count: 1, total: 9_000 },
         bankTransferCollections: { count: 1, total: 25_000 },
         bankTransferRefunds: { count: 0, total: 0 },
@@ -1464,7 +1538,12 @@ test("cashier shift open chains the drawer handover without moving prior money",
         );
         assert.equal(await paymentWorker, seamShift.id);
 
-        const closed = shiftCloseOutput.parse(await readJson(activeClose, 200));
+        const stale = await readJson(activeClose, 409);
+        assert.equal(stale.error.code, "SHIFT_PREVIEW_CHANGED");
+        assert.equal(stale.error.details.preview.expectedCash, 387_000);
+        const closed = await closeShiftOrFail(base, firstCookie, seamShift.id, {
+          countedCash: 387_000, revision: stale.error.details.preview.revision,
+        });
         assert.equal(closed.expectedCash, 387_000);
         assert.equal(closed.difference, 0);
       } finally {
@@ -1828,7 +1907,8 @@ test("cashier shift open chains the drawer handover without moving prior money",
       assert.deepEqual(detail.cash.cashIn, { count: 1, total: 20_000 });
       assert.deepEqual(detail.cash.cashOut, { count: 1, total: 7_000 });
       assert.deepEqual(
-        detail.cash.movements.map(({ kind, amount, reason }) => ({ kind, amount, reason })),
+        detail.cash.movements.map(({ kind, amount, reason }) => ({ kind, amount, reason }))
+          .sort((left, right) => left.kind.localeCompare(right.kind)),
         [
           { kind: "CASH_IN", amount: 20_000, reason: "Float top-up" },
           { kind: "CASH_OUT", amount: 7_000, reason: "Ice purchase" },
@@ -1860,6 +1940,7 @@ test("cashier shift open chains the drawer handover without moving prior money",
       );
       assert.equal(preservedOnly.countedCash, 200_000);
       assert.equal(preservedOnly.expectedCash, 200_000);
+      assert.deepEqual(preservedOnly.cash.cashCollections, { count: 2, total: 35_000 });
       assert.equal(preservedOnly.difference, 0);
       assert.equal(preservedOnly.handover?.orders.length, 1);
       assert.equal(preservedOnly.handover?.roomRentals.length, 1);
@@ -1871,4 +1952,145 @@ test("cashier shift open chains the drawer handover without moving prior money",
       assert.equal((await legacyReplay.json()).error.code, "SHIFT_ALREADY_CLOSED");
     },
   );
+  await context.test("a changed close preview keeps the shift open for a new review", async () => {
+    const current = async () => readJson(
+      await getWithCookie(base, "/api/v1/shifts/current", firstCookie), 200,
+    );
+    const before = await current();
+    const unrelated = await db.order.create({
+      data: {
+        createdInShiftId: reportShift.id,
+        serviceType: "TAKEAWAY",
+        status: "OPEN",
+        totalAmount: 48_000,
+      },
+    });
+    const changedWork = await readJson(await closeShiftRequest(base, firstCookie, reportShift.id, {
+      countedCash: before.expectedCash,
+      revision: before.revision,
+    }), 409);
+    assert.equal(changedWork.error.code, "SHIFT_PREVIEW_CHANGED");
+    assert.equal(changedWork.error.details.operation, "CLOSE");
+    const fresh = currentShiftOutput.parse(changedWork.error.details.preview);
+    assert.ok(fresh.pendingHandover.orders.some((order) => order.id === unrelated.id));
+    assert.equal((await current()).shift.id, reportShift.id);
+
+    const movement = await movementRequest(base, secondCookie, {
+      kind: "CASH_IN", amount: 15_000, reason: "Drawer float after preview",
+    });
+    assert.equal(movement.status, 201);
+    const changedCash = await readJson(await closeShiftRequest(base, firstCookie, reportShift.id, {
+      countedCash: fresh.expectedCash,
+      explanation: "Counted before float was added",
+      revision: fresh.revision,
+    }), 409);
+    assert.equal(changedCash.error.code, "SHIFT_PREVIEW_CHANGED");
+    const latest = currentShiftOutput.parse(changedCash.error.details.preview);
+    assert.equal(latest.expectedCash, 439_000);
+    assert.equal(await db.auditLog.count({
+      where: { action: "SHIFT_CLOSED", entityKey: { path: "$.id", equals: reportShift.id } },
+    }), 0);
+    const retry = await closeShiftOrFail(base, firstCookie, reportShift.id, {
+      countedCash: latest.expectedCash, revision: latest.revision,
+    });
+    assert.equal(retry.difference, 0);
+  });
+
+  await context.test("opening requires the latest handover and sales staff can reload the closed result", async () => {
+    const getPreview = async () => handoverPreviewOutput.parse(await readJson(
+      await getWithCookie(base, "/api/v1/shifts/handover-preview", firstCookie), 200,
+    ));
+    const previous = await getPreview();
+    assert.equal(previous.previousReconciliation?.shift.id, reportShift.id);
+    assert.equal(previous.previousReconciliation?.closedByEmployee?.id, firstCashier.id);
+    assert.equal(previous.previousReconciliation?.difference, 0);
+    assert.equal((await getWithCookie(base, "/api/v1/shifts/" + reportShift.id, firstCookie)).status, 403);
+
+    const interim = await openShiftOrFail(base, secondCookie, { revision: previous.revision });
+    await closeShiftOrFail(base, secondCookie, interim.id, { countedCash: interim.openingBalance });
+    const stale = await readJson(await openShiftRequest(base, firstCookie, { revision: previous.revision }), 409);
+    assert.equal(stale.error.code, "SHIFT_PREVIEW_CHANGED");
+    assert.equal(stale.error.details.operation, "OPEN");
+    const fresh = handoverPreviewOutput.parse(stale.error.details.preview);
+    assert.equal(fresh.previousClosedShift?.id, interim.id);
+    const accepted = await openShiftOrFail(base, firstCookie, { revision: fresh.revision });
+    const next = await getPreview();
+    assert.equal(next.acceptedHandover?.sourceShiftId, interim.id);
+    assert.equal(next.acceptedHandover?.receivingShiftId, accepted.id);
+    assert.equal(
+      next.acceptedHandover?.work.orders.find((order) => order.id === openOrder.id)?.sourceShiftId,
+      interim.id,
+    );
+  });
+
+  await context.test("a cash movement retry replays the same record, even after the shift closes", async () => {
+    const active = await readCurrentShiftOrFail(base, firstCookie);
+    const payload = {
+      shiftId: active.shift.id,
+      requestId: "ab26c409-1e4f-4c35-846b-6ed46a05ab26",
+      kind: "CASH_IN",
+      amount: 20_000,
+      reason: "Float correction",
+    };
+    const same = await Promise.all([
+      movementRequest(base, firstCookie, payload),
+      movementRequest(base, firstCookie, payload),
+    ]);
+    const saved = await readJson(same[0], 201);
+    assert.deepEqual(await readJson(same[1], 201), saved);
+    for (const [cookie, fields] of [
+      [firstCookie, { amount: 21_000 }],
+      [firstCookie, { reason: "Different adjustment" }],
+      [firstCookie, { shiftId: active.shift.id + 1 }],
+      [secondCookie, {}],
+    ] as const) {
+      const conflict = await readJson(await movementRequest(base, cookie, { ...payload, ...fields }), 409); // NOSONAR: compare each request against the same stored movement in order.
+      assert.equal(conflict.error.code, "SHIFT_REQUEST_CONFLICT");
+    }
+
+    const withMovement = await readCurrentShiftOrFail(base, firstCookie);
+    assert.deepEqual(withMovement.cash.cashIn, { count: 1, total: 20_000 });
+    assert.equal(await db.auditLog.count({
+      where: { action: "SHIFT_CASH_MOVEMENT_RECORDED", entityKey: { path: "$.id", equals: active.shift.id } },
+    }), 1);
+    await closeShiftOrFail(base, firstCookie, active.shift.id, {
+      countedCash: withMovement.expectedCash, revision: withMovement.revision,
+    });
+    const next = await openShiftOrFail(base, firstCookie);
+    assert.deepEqual(await readJson(await movementRequest(base, firstCookie, payload), 201), saved);
+    assert.equal((await readCurrentShiftOrFail(base, firstCookie)).cash.cashIn.total, 0);
+    const stale = await readJson(await movementRequest(base, firstCookie, {
+      ...payload, requestId: "ec26c409-1e4f-4c35-846b-6ed46a05ab26",
+    }), 409);
+    assert.equal(stale.error.code, "SHIFT_TARGET_CHANGED");
+    assert.equal((await readCurrentShiftOrFail(base, firstCookie)).shift.id, next.id);
+  });
+
+  await context.test("reconciling cash moves the live breakdown and preserves the closed figures", async () => {
+    const shift = await readCurrentShiftOrFail(base, firstCookie);
+    const resolvedBeforeClose = await cashCollection(db, shift.shift.id, 40_000, "RECONCILIATION_REQUIRED");
+    const pending = await readCurrentShiftOrFail(base, firstCookie);
+    assert.equal(pending.expectedCash - shift.expectedCash, 40_000);
+    assert.deepEqual(pending.cash.cashReconciliationRequired, { count: 1, total: 40_000 });
+    await db.paymentTransaction.update({
+      where: { id: resolvedBeforeClose.id }, data: { status: "SUCCEEDED" },
+    });
+    const settled = await readCurrentShiftOrFail(base, firstCookie);
+    assert.equal(settled.expectedCash, pending.expectedCash);
+    assert.deepEqual(settled.cash.cashReconciliationRequired, { count: 0, total: 0 });
+    const resolvedAfterClose = await cashCollection(db, shift.shift.id, 30_000, "RECONCILIATION_REQUIRED");
+    const latest = await readCurrentShiftOrFail(base, firstCookie);
+    assert.equal(latest.expectedCash - shift.expectedCash, 70_000);
+    await closeShiftOrFail(base, firstCookie, shift.shift.id, {
+      countedCash: latest.expectedCash, revision: latest.revision,
+    });
+    const saved = await readShiftDetailOrFail(base, reportCookie, shift.shift.id);
+    assert.deepEqual(saved.cash.cashReconciliationRequired, { count: 1, total: 30_000 });
+    await db.paymentTransaction.update({
+      where: { id: resolvedAfterClose.id }, data: { status: "SUCCEEDED" },
+    });
+    const reconciled = await readShiftDetailOrFail(base, reportCookie, shift.shift.id);
+    assert.deepEqual(reconciled.cash, saved.cash);
+    assert.equal(reconciled.expectedCash, saved.expectedCash);
+  });
 });

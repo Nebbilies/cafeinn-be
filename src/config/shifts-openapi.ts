@@ -29,6 +29,17 @@ const errorContent = {
   },
 } as const;
 
+function previewConflictContent(operation: "OPEN" | "CLOSE", preview: z.ZodType) {
+  const stale = z.strictObject({
+    error: z.strictObject({
+      code: z.literal("SHIFT_PREVIEW_CHANGED"),
+      message: z.string(),
+      details: z.strictObject({ operation: z.literal(operation), preview }),
+    }),
+  });
+  return jsonContent(z.union([error, stale]));
+}
+
 function jsonContent(schema: z.ZodType) {
   return {
     "application/json": {
@@ -117,20 +128,20 @@ export const shiftPaths = {
       tags: ["Shifts"],
       summary: "Open a cashier shift",
       description:
-        `Opens the single cashier shift with the acting employee as the responsible cashier. ` +
-        `The drawer starts from the latest closed shift's counted cash plus the non-negative opening cash adjustment, ` +
-        `or from zero plus the adjustment on the first shift ever. Opening links the predecessor through previousShiftId, ` +
-        `records the adjustment as a non-revenue drawer movement, and copies no orders or prior collections. ` +
+        `Opens one shift and accepts the current handover in the same transaction. ` +
+        `Use the revision from the opening preview. On a change, review the replacement preview before trying again. ` +
+        `Opening cash equals the previous counted cash plus the non-negative adjustment. The first shift carries zero. ` +
         `Requires ${SHIFTS_MANAGE_PERMISSION}.`,
       security: [{ staffCookie: [] }],
       requestBody: {
-        required: false,
+        required: true,
         content: {
           "application/json": {
             schema: z.toJSONSchema(openShiftSchema, {
               target: "openapi-3.0",
               io: "input",
             }),
+            example: { revision: "a".repeat(64), openingCashAdjustment: 25_000 },
           },
         },
       },
@@ -141,15 +152,15 @@ export const shiftPaths = {
         },
         "400": {
           description:
-            "INVALID_INPUT. The opening cash adjustment is negative, not a whole number, or outside 0..2147483647.",
+            "INVALID_INPUT. Send a valid revision and an optional whole opening cash adjustment in 0..2147483647.",
           content: errorContent,
         },
         "401": unauthorized,
         "403": forbidden,
         "409": {
           description:
-            "SHIFT_ALREADY_OPEN when a shift is already open or a racing open commits first. SHIFT_WRITE_CONFLICT when the drawer write lock cannot be acquired in time.",
-          content: errorContent,
+            "SHIFT_PREVIEW_CHANGED provides the current opening preview. SHIFT_ALREADY_OPEN means the drawer is already open. SHIFT_WRITE_CONFLICT means the write lock timed out.",
+          content: previewConflictContent("OPEN", handoverPreviewOutput),
         },
         "500": internalError,
       },
@@ -160,10 +171,9 @@ export const shiftPaths = {
       tags: ["Shifts"],
       summary: "Record a drawer cash movement",
       description:
-        `Records a valid non-sales drawer cash movement (thu chi hợp lệ) as CASH_IN or CASH_OUT against the open shift. ` +
-        `The amount is a positive whole number inside unsigned 32-bit bounds, and the trimmed reason is mandatory. ` +
-        `The movement changes expected cash only: it creates no sales order or payment transaction. ` +
-        `The drawer lock serializes the write with close, so a movement cannot land on a closed shift. ` +
+        `Records non-sales CASH_IN or CASH_OUT against the supplied shiftId. Supply a UUID requestId for each movement and a reason. ` +
+        `Retry with the same shiftId, requestId and values to receive the original response, including after the shift closes. ` +
+        `A new movement requires the targeted shift to be open. ` +
         `Requires ${SHIFTS_MANAGE_PERMISSION}.`,
       security: [{ staffCookie: [] }],
       requestBody: {
@@ -174,24 +184,25 @@ export const shiftPaths = {
               target: "openapi-3.0",
               io: "input",
             }),
+            example: { shiftId: 7, requestId: "ab26c409-1e4f-4c35-846b-6ed46a05ab26", kind: "CASH_IN", amount: 15_000, reason: "Change for the drawer" },
           },
         },
       },
       responses: {
         "201": {
-          description: "The drawer cash movement is recorded on the open shift.",
+          description: "The newly recorded cash movement or the original movement on an exact retry.",
           content: jsonContent(shiftCashMovementOutput),
         },
         "400": {
           description:
-            "INVALID_INPUT. kind must be CASH_IN or CASH_OUT, amount must be 1..4294967295, and reason must be non-blank and at most 255 characters.",
+            "INVALID_INPUT. Send a shift ID, UUID requestId, CASH_IN or CASH_OUT, whole amount in 1..4294967295 and a non-blank reason of at most 255 characters.",
           content: errorContent,
         },
         "401": unauthorized,
         "403": forbidden,
         "409": {
           description:
-            "SHIFT_NOT_OPEN when no shift is open. SHIFT_WRITE_CONFLICT when the drawer write lock cannot be acquired in time.",
+            "SHIFT_NOT_OPEN when no shift is open. SHIFT_TARGET_CHANGED when another shift is open. SHIFT_REQUEST_CONFLICT when a request ID belongs to different values or an actor. SHIFT_WRITE_CONFLICT when the write lock times out.",
           content: errorContent,
         },
         "500": internalError,
@@ -203,11 +214,9 @@ export const shiftPaths = {
       tags: ["Shifts"],
       summary: "Read the current open shift",
       description:
-        `Returns the open shift with its opening balance, live expected cash, cash and bank-transfer movement breakdowns, ` +
-        `drawer cash movements, and the pending handover list. ` +
-        `expectedCash is openingBalance + succeeded CASH collections - succeeded CASH refunds + CASH_IN - CASH_OUT. ` +
-        `Bank transfers are reported separately and excluded from expectedCash; PENDING and RECONCILIATION_REQUIRED ` +
-        `transactions never enter it. Reads use one consistent snapshot and write nothing. ` +
+        `Returns the open shift, expected drawer cash, movement breakdown, pending handover and closing revision. ` +
+        `Cash collected and awaiting reconciliation is included in drawer cash and displayed separately. ` +
+        `Pending payments and bank transfers are excluded from expected drawer cash. ` +
         `Requires ${SHIFTS_MANAGE_PERMISSION}.`,
       security: [{ staffCookie: [] }],
       responses: {
@@ -230,9 +239,9 @@ export const shiftPaths = {
       tags: ["Shifts"],
       summary: "Preview the next shift handover",
       description:
-        `Returns the latest closed shift's counted cash and the handover summary preserved on its SHIFT_CLOSED audit row, ` +
-        `next to the live pending handover list. previousCountedCash is zero when no shift has ever closed. ` +
-        `Works whether or not a shift is currently open and mutates no order, room rental, refund request, or payment transaction. ` +
+        `Returns the latest close reconciliation, the live and preserved handover lists, and the active shift’s accepted handover when available. ` +
+        `Use the opening revision before opening a shift. It is null while a shift is open. ` +
+        `The first shift has zero carryover and no previous reconciliation. ` +
         `Requires ${SHIFTS_MANAGE_PERMISSION}.`,
       security: [{ staffCookie: [] }],
       responses: {
@@ -251,16 +260,10 @@ export const shiftPaths = {
       tags: ["Shifts"],
       summary: "Close a cashier shift and record its cash reconciliation",
       description:
-        `Closes the addressed open shift by recording the physical counted cash and, for any non-zero difference, a required explanation. ` +
-        `expectedCash is recomputed inside the close transaction from the live ledger and drawer movements as openingBalance + succeeded CASH ` +
-        `collections - succeeded CASH refunds + CASH_IN - CASH_OUT; bank transfers never enter it, and the signed difference is countedCash - expectedCash. ` +
-        `The pending handover list (open orders, active room rentals with collected and remaining amounts, unresolved refund requests, and ` +
-        `RECONCILIATION_REQUIRED transactions) is captured into the SHIFT_CLOSED audit details without changing any order, room rental, refund request, ` +
-        `or payment transaction, and the next shift does not have to be open first. countedCash becomes the next shift's opening handover figure. ` +
-        `Repeating the same payload on a closed shift returns the stored close result without a second SHIFT_CLOSED audit row when a complete stored snapshot exists; different values or a missing/invalid stored snapshot return 409 SHIFT_ALREADY_CLOSED. ` +
-        `The drawer lock serializes concurrent closes, and any failure rolls back to an open shift. ` +
-        `This endpoint addresses a shift by ID, so SHIFT_NOT_OPEN is not raised here: it stays enforced by the open-shift seam and by drawer ` +
-        `movements for collections, refunds, and cash movements attempted after a close. ` +
+        `Closes the shift after comparing the supplied closing revision with the current drawer cash and pending handover. ` +
+        `A stale preview returns the replacement preview with 409 and leaves the shift open. A non-zero difference requires an explanation. ` +
+        `The close audit preserves the cash breakdown and handover in one transaction. Counted cash carries into the next shift. ` +
+        `Matching counted cash and normalized explanation replay a complete saved close. Missing evidence or different values return SHIFT_ALREADY_CLOSED. ` +
         `Requires ${SHIFTS_MANAGE_PERMISSION}.`,
       security: [{ staffCookie: [] }],
       parameters: [shiftPathId],
@@ -272,6 +275,7 @@ export const shiftPaths = {
               target: "openapi-3.0",
               io: "input",
             }),
+            example: { revision: "b".repeat(64), countedCash: 240_000, explanation: "Counted twice" },
           },
         },
       },
@@ -283,7 +287,7 @@ export const shiftPaths = {
         },
         "400": {
           description:
-            "INVALID_INPUT. countedCash must be 0..4294967295, explanation must be at most 255 characters, and a non-zero difference requires a non-blank explanation.",
+            "INVALID_INPUT. Send a valid revision and whole countedCash in 0..4294967295. A non-zero difference requires an explanation of at most 255 characters.",
           content: errorContent,
         },
         "401": unauthorized,
@@ -294,8 +298,8 @@ export const shiftPaths = {
         },
         "409": {
           description:
-            "SHIFT_ALREADY_CLOSED when the addressed shift is closed with different values or lacks a valid stored SHIFT_CLOSED snapshot to replay. SHIFT_WRITE_CONFLICT when the drawer write lock cannot be acquired in time.",
-          content: errorContent,
+            "SHIFT_PREVIEW_CHANGED provides the current closing preview. SHIFT_ALREADY_CLOSED means different values or missing close evidence. SHIFT_WRITE_CONFLICT means the write lock timed out.",
+          content: previewConflictContent("CLOSE", currentShiftOutput),
         },
         "500": internalError,
       },
@@ -306,12 +310,9 @@ export const shiftPaths = {
       tags: ["Shifts"],
       summary: "Read one shift's reconciliation detail",
       description:
-        `Returns the addressed shift with its responsible employee, predecessor, open and close instants, opening balance, and opening cash adjustment, ` +
-        `plus the succeeded cash collections and refunds, bank-transfer collections and refunds, valid drawer CASH_IN and CASH_OUT totals with their movement rows, ` +
-        `and expectedCash. A closed shift reports countedCash, the signed difference countedCash - expectedCash, its explanation, and the handover summary preserved ` +
-        `on its SHIFT_CLOSED audit row; an open shift reports the live running totals with countedCash, difference, closedAt, and handover as null. ` +
-        `Reads use one consistent snapshot and write nothing. ` +
-        `Requires ${SHIFTS_REPORT_PERMISSION}; it grants no drawer control.`,
+        `Returns the shift and reconciliation, including the recorded closer and handover for a closed shift. ` +
+        `Closed breakdowns use the saved figures where available. Historical snapshots may omit the separate cash reconciliation line. ` +
+        `Requires ${SHIFTS_REPORT_PERMISSION}.`,
       security: [{ staffCookie: [] }],
       parameters: [shiftPathId],
       responses: {

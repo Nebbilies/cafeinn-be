@@ -2,7 +2,7 @@ import type { Transaction } from "../../database/transaction.ts";
 import {
   findDrawerMovements,
   findPreviousShiftCountedCash,
-  findSucceededPaymentTotals,
+  findShiftPaymentTotals,
   type ShiftPaymentTotal,
 } from "./shifts.cash.repository.ts";
 import type { ShiftCashMovementRecord, ShiftRecord } from "./shifts.repository.ts";
@@ -16,6 +16,7 @@ export type ShiftCash = {
   openingBalance: number;
   expectedCash: number;
   cashCollections: CashTotals;
+  cashReconciliationRequired: CashTotals;
   cashRefunds: CashTotals;
   bankTransferCollections: CashTotals;
   bankTransferRefunds: CashTotals;
@@ -32,9 +33,10 @@ function paymentTotals(
   rows: readonly ShiftPaymentTotal[],
   kind: ShiftPaymentTotal["kind"],
   method: ShiftPaymentTotal["method"],
+  status: ShiftPaymentTotal["status"] = "SUCCEEDED",
 ): CashTotals {
   const row = rows.find(
-    (candidate) => candidate.kind === kind && candidate.method === method,
+    (candidate) => candidate.kind === kind && candidate.method === method && candidate.status === status,
   );
   return { count: row?.count ?? 0, total: row?.total ?? 0 };
 }
@@ -64,11 +66,9 @@ export async function openingBalanceFor(tx: Transaction, shift: ShiftRecord) {
 }
 
 /**
- * Live drawer arithmetic. `expectedCash` is opening balance plus succeeded cash
- * collections minus succeeded cash refunds plus valid cash additions minus valid
- * drawer cash withdrawals. Bank transfers are reported separately and never enter
- * expected cash; pending and reconciliation-required transactions are excluded
- * because only `SUCCEEDED` rows are read. Close reuses this exact read.
+ * The drawer includes cash already collected when the order update needs
+ * reconciliation. A later status change moves it between breakdowns only.
+ * Bank transfers and pending payments never contribute to expected cash.
  */
 export async function readShiftCash(
   tx: Transaction,
@@ -79,9 +79,17 @@ export async function readShiftCash(
     previousCountedCash === undefined
       ? await openingBalanceFor(tx, shift)
       : previousCountedCash + shift.openingCashAdjustment;
-  const payments = await findSucceededPaymentTotals(tx, shift.id);
+  const payments = await findShiftPaymentTotals(tx, shift.id);
   const movements = await findDrawerMovements(tx, shift.id);
-  const cashCollections = paymentTotals(payments, "COLLECTION", "CASH");
+  const succeededCash = paymentTotals(payments, "COLLECTION", "CASH");
+  // Closed rows without a snapshot keep the legacy SUCCEEDED-only fallback.
+  const cashReconciliationRequired = shift.closedAt === null
+    ? paymentTotals(payments, "COLLECTION", "CASH", "RECONCILIATION_REQUIRED")
+    : emptyTotals();
+  const cashCollections = {
+    count: succeededCash.count + cashReconciliationRequired.count,
+    total: succeededCash.total + cashReconciliationRequired.total,
+  };
   const cashRefunds = paymentTotals(payments, "REFUND", "CASH");
   const bankTransferCollections = paymentTotals(payments, "COLLECTION", "BANK_TRANSFER");
   const bankTransferRefunds = paymentTotals(payments, "REFUND", "BANK_TRANSFER");
@@ -96,6 +104,7 @@ export async function readShiftCash(
     openingBalance,
     expectedCash,
     cashCollections,
+    cashReconciliationRequired,
     cashRefunds,
     bankTransferCollections,
     bankTransferRefunds,

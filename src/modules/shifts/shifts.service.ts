@@ -9,14 +9,17 @@ import {
   SHIFTS_MANAGE_PERMISSION,
   SHIFTS_REPORT_PERMISSION,
 } from "./constants/shifts.constants.ts";
+import { findDrawerMovements } from "./shifts.cash.repository.ts";
 import { openingBalanceFor, readShiftCash, type ShiftCash } from "./shifts.expected-cash.ts";
 import {
+  acceptedHandoverDto,
   pendingHandoverDto,
+  preservedAcceptance,
   preservedHandoverDto,
 } from "./shifts.handover.presenter.ts";
 import {
   findPendingHandover,
-  findShiftClosedAuditDetails,
+  findShiftAudit,
 } from "./shifts.handover.repository.ts";
 import {
   closedShiftSummaryDto,
@@ -33,21 +36,26 @@ import {
   findLatestClosedShift,
   findOpenShift,
   findShiftById,
+  findShiftCashMovementByRequestId,
   findShiftPage,
   findShiftReport,
   lockShiftRow,
   markShiftClosed,
   type ShiftRecord,
+  type ShiftReportRecord,
 } from "./shifts.repository.ts";
 import {
+  recordedCashBreakdown,
   shiftClosedDetails,
   type CloseShiftInput,
+  type HandoverPreviewDto,
   type OpenShiftInput,
   type PendingHandoverDto,
   type ShiftCashMovementInput,
   type ShiftClosedDetailsDto,
   type ShiftHistoryQuery,
 } from "./shifts.schema.ts";
+import { ShiftPreviewChanged, shiftRevision } from "./shifts.preview.ts";
 import { acquireShiftWriteLock } from "./shifts.write-lock.ts";
 
 /**
@@ -63,14 +71,18 @@ export function openShift(token: string, input: OpenShiftInput) {
     if (await findOpenShift(tx)) {
       throw new ApiError(409, "SHIFT_ALREADY_OPEN");
     }
-    const previous = await findLatestClosedShift(tx);
+    const preview = await openingPreview(tx, null);
+    if (input.revision !== preview.revision) {
+      throw new ShiftPreviewChanged({ operation: "OPEN", preview });
+    }
+    const previousShiftId = preview.previousClosedShift?.id ?? null;
     const row = await createCashierShift(tx, {
       employeeId: actor.id,
-      previousShiftId: previous?.id ?? null,
+      previousShiftId,
       openedAt: new Date(),
       openingCashAdjustment: input.openingCashAdjustment,
     });
-    const openingBalance = (previous?.countedCash ?? 0) + input.openingCashAdjustment;
+    const openingBalance = preview.previousCountedCash + input.openingCashAdjustment;
     await audit(tx, {
       employeeId: actor.id,
       action: "SHIFT_OPENED",
@@ -79,6 +91,9 @@ export function openShift(token: string, input: OpenShiftInput) {
       details: {
         openingBalance,
         openingCashAdjustment: input.openingCashAdjustment,
+        acceptedHandover: acceptedHandoverDto(
+          preview.pendingHandover, preview.preservedHandover, previousShiftId, row.id,
+        ),
       },
     });
     return shiftDto(row, openingBalance);
@@ -87,9 +102,8 @@ export function openShift(token: string, input: OpenShiftInput) {
 
 /**
  * Record a valid non-sales drawer movement (`thu chi hợp lệ`) against the open
- * shift. The sentinel and the shift row are locked first, so a movement can
- * never land on a shift that closes concurrently. The movement creates no sales
- * order or payment transaction; it only changes expected cash.
+ * shift. The sentinel serializes movements and closes. The original movement
+ * remains replayable after close so a lost response cannot affect the next shift.
  */
 export function recordShiftCashMovement(
   token: string,
@@ -98,10 +112,23 @@ export function recordShiftCashMovement(
   return transaction(async (tx) => {
     const actor = await authorize(tx, token, SHIFTS_MANAGE_PERMISSION);
     await acquireShiftWriteLock(tx);
+    const existing = await findShiftCashMovementByRequestId(tx, input.requestId);
+    if (existing) {
+      if (
+        existing.shiftId !== input.shiftId
+        || existing.employeeId !== actor.id
+        || existing.kind !== input.kind
+        || existing.amount !== input.amount
+        || existing.reason !== input.reason
+      ) throw new ApiError(409, "SHIFT_REQUEST_CONFLICT");
+      return drawerMovementDto(existing);
+    }
     const shift = await findOpenShift(tx);
     if (!shift) throw new ApiError(409, "SHIFT_NOT_OPEN");
+    if (shift.id !== input.shiftId) throw new ApiError(409, "SHIFT_TARGET_CHANGED");
     const movement = await createShiftCashMovement(tx, {
       shiftId: shift.id,
+      requestId: input.requestId,
       kind: input.kind,
       amount: input.amount,
       reason: input.reason,
@@ -128,40 +155,45 @@ export function readCurrentShift(token: string) {
     await authorize(tx, token, SHIFTS_MANAGE_PERMISSION);
     const shift = await findOpenShift(tx);
     if (!shift) throw new ApiError(409, "SHIFT_NOT_OPEN");
-    const cash = await readShiftCash(tx, shift);
-    const pending = await findPendingHandover(tx);
-    return currentShiftDto(shift, cash, pendingHandoverDto(pending));
+    return (await closingPreview(tx, shift)).preview;
   }, "RepeatableRead");
 }
 
-/**
- * Read-only pre-open handover preview. Shows the latest closed shift's counted
- * cash and preserved handover summary next to the live pending work, whether or
- * not a shift is currently open. Nothing is written.
- */
+async function closingPreview(tx: Transaction, shift: ShiftRecord) {
+  const cash = await readShiftCash(tx, shift);
+  const pending = pendingHandoverDto(await findPendingHandover(tx));
+  return { cash, preview: currentShiftDto(shift, cash, pending) };
+}
+
+async function openingPreview(
+  tx: Transaction,
+  open: ShiftRecord | null,
+): Promise<HandoverPreviewDto> {
+  const previous = await findLatestClosedShift(tx);
+  const previousReconciliation = previous === null ? null : await readReconciliation(tx, previous);
+  const pending = pendingHandoverDto(await findPendingHandover(tx));
+  const openingAudit = open === null ? null : await findShiftAudit(tx, open.id, "SHIFT_OPENED");
+  const previousCountedCash = previous?.countedCash ?? 0;
+  return {
+    revision: open === null ? shiftRevision("OPEN", {
+      previousShiftId: previous?.id ?? null, previousCountedCash, pending,
+    }) : null,
+    shiftOpen: open !== null,
+    currentShift: open === null ? null : shiftDto(open, await openingBalanceFor(tx, open)),
+    previousClosedShift: previous === null ? null : closedShiftSummaryDto(previous),
+    previousCountedCash,
+    previousReconciliation,
+    acceptedHandover: preservedAcceptance(openingAudit?.details),
+    preservedHandover: previousReconciliation?.handover ?? null,
+    pendingHandover: pending,
+  };
+}
+
+/** Sales staff can recover the last close and the current handover from one snapshot. */
 export function readHandoverPreview(token: string) {
   return transaction(async (tx) => {
     await authorize(tx, token, SHIFTS_MANAGE_PERMISSION);
-    const openShift = await findOpenShift(tx);
-    const closedShift = await findLatestClosedShift(tx);
-    const pending = await findPendingHandover(tx);
-    const closeAudit =
-      closedShift === null
-        ? null
-        : await findShiftClosedAuditDetails(tx, closedShift.id);
-    const currentShift =
-      openShift === null
-        ? null
-        : shiftDto(openShift, await openingBalanceFor(tx, openShift));
-    return {
-      shiftOpen: openShift !== null,
-      currentShift,
-      previousClosedShift:
-        closedShift === null ? null : closedShiftSummaryDto(closedShift),
-      previousCountedCash: closedShift?.countedCash ?? 0,
-      preservedHandover: preservedHandoverDto(closeAudit?.details),
-      pendingHandover: pendingHandoverDto(pending),
-    };
+    return openingPreview(tx, await findOpenShift(tx));
   }, "RepeatableRead");
 }
 
@@ -185,14 +217,18 @@ function recordedExpectedCash(details: unknown): number | null {
  * `expectedCash` independently and fall back to the frozen ledger otherwise.
  */
 async function findShiftCloseEvidence(tx: Transaction, shiftId: number) {
-  const details = (await findShiftClosedAuditDetails(tx, shiftId))?.details;
+  const auditRow = await findShiftAudit(tx, shiftId, "SHIFT_CLOSED");
+  const details = auditRow?.details;
   const stored = shiftClosedDetails.safeParse(details);
+  const breakdown = recordedCashBreakdown.safeParse(details);
   return {
+    breakdown: breakdown.success ? breakdown.data : null,
     reconciliation: stored.success ? stored.data : null,
     expectedCash: stored.success
       ? stored.data.expectedCash
       : recordedExpectedCash(details),
     handover: preservedHandoverDto(details),
+    closedByEmployee: auditRow?.employee ?? null,
   };
 }
 
@@ -211,6 +247,7 @@ function shiftClosedDetailsPayload(
     openingBalance: cash.openingBalance,
     openingCashAdjustment: shift.openingCashAdjustment,
     cashCollections: cash.cashCollections,
+    cashReconciliationRequired: cash.cashReconciliationRequired,
     cashRefunds: cash.cashRefunds,
     bankTransferCollections: cash.bankTransferCollections,
     bankTransferRefunds: cash.bankTransferRefunds,
@@ -255,10 +292,14 @@ async function writeShiftClose(
   tx: Transaction,
   shift: ShiftRecord,
   actorEmployeeId: number,
-  countedCash: number,
+  input: CloseShiftInput,
   explanation: string | null,
 ) {
-  const cash = await readShiftCash(tx, shift);
+  const { countedCash } = input;
+  const { cash, preview } = await closingPreview(tx, shift);
+  if (input.revision !== preview.revision) {
+    throw new ShiftPreviewChanged({ operation: "CLOSE", preview });
+  }
   if (countedCash !== cash.expectedCash && explanation === null) {
     throw new ApiError(
       400,
@@ -266,11 +307,10 @@ async function writeShiftClose(
       "Explain the counted cash difference before closing.",
     );
   }
-  const handover = pendingHandoverDto(await findPendingHandover(tx));
   const details = shiftClosedDetailsPayload(
     shift,
     cash,
-    handover,
+    preview.pendingHandover,
     countedCash,
     explanation,
     actorEmployeeId,
@@ -311,7 +351,7 @@ export function closeShift(token: string, shiftId: number, input: CloseShiftInpu
     if (shift.closedAt !== null) {
       return replayShiftClose(tx, shift, input.countedCash, explanation);
     }
-    return writeShiftClose(tx, shift, actor.id, input.countedCash, explanation);
+    return writeShiftClose(tx, shift, actor.id, input, explanation);
   });
 }
 
@@ -331,20 +371,32 @@ export async function listShiftHistory(token: string, query: ShiftHistoryQuery) 
   return pageResult(rows.map(shiftHistoryRowDto), query, count);
 }
 
-/**
- * One shift's reconciliation detail. A closed shift reports the expected cash
- * and the handover preserved by its close snapshot; an open shift reports the
- * live running totals with null close fields and no handover. Reads use one
- * consistent snapshot and write nothing.
- */
+async function readReconciliation(tx: Transaction, row: ShiftReportRecord) {
+  const evidence = row.closedAt === null ? null : await findShiftCloseEvidence(tx, row.id);
+  const snapshot = evidence?.reconciliation;
+  const cash = snapshot
+    ? {
+        ...snapshot,
+        cashReconciliationRequired: snapshot.cashReconciliationRequired ?? { count: 0, total: 0 },
+        movements: await findDrawerMovements(tx, row.id),
+      }
+    : await readShiftCash(tx, row, row.previousShift?.countedCash ?? 0);
+  return shiftDetailDto(row, { ...cash, ...evidence?.breakdown }, {
+    expectedCash: evidence?.expectedCash ?? cash.expectedCash,
+    handover: evidence?.handover ?? null,
+    closedByEmployee: evidence?.closedByEmployee ?? null,
+    closedByEmployeeId: snapshot?.closedByEmployeeId ?? evidence?.closedByEmployee?.id ?? null,
+    cashReconciliationRequired: row.closedAt === null
+      ? cash.cashReconciliationRequired
+      : evidence?.breakdown?.cashReconciliationRequired ?? null,
+  });
+}
+
 export async function readShiftReportDetail(token: string, shiftId: number) {
   await transaction((tx) => authorize(tx, token, SHIFTS_REPORT_PERMISSION));
   return transaction(async (tx) => {
     const row = await findShiftReport(tx, shiftId);
     if (row === null) throw new ApiError(404, "SHIFT_NOT_FOUND");
-    const cash = await readShiftCash(tx, row, row.previousShift?.countedCash ?? 0);
-    if (row.closedAt === null) return shiftDetailDto(row, cash, null, null);
-    const evidence = await findShiftCloseEvidence(tx, row.id);
-    return shiftDetailDto(row, cash, evidence.expectedCash, evidence.handover);
+    return readReconciliation(tx, row);
   }, "RepeatableRead");
 }
