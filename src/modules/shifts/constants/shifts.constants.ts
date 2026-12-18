@@ -36,8 +36,8 @@ export const PENDING_HANDOVER_REFUND_STATUSES = [
  * write retries past a brief concurrent commit without ever blocking past the
  * 15-second Prisma transaction deadline. Exhaustion maps to `409 SHIFT_WRITE_CONFLICT`.
  */
-export const SHIFT_LOCK_ATTEMPTS = 6;
+export const SHIFT_LOCK_ATTEMPTS = 12;
 
-export const SHIFT_LOCK_RETRY_DELAY_MS = 25;
+export const SHIFT_LOCK_RETRY_DELAY_MS = 60;
 
 export const SHIFT_WRITE_LOCK_ID = 1;
