@@ -14,6 +14,12 @@ export const ORDER_ENTRY_SCOPE = "ORDER_ENTRY" as const;
  */
 export const ORDER_ITEM_ADD_SCOPE = "ORDER_ITEM_ADD" as const;
 
+/**
+ * One edit namespace per order line, appended as `<scope>:<orderId>:<orderItemId>`,
+ * so the same request key on another line or order stays independent.
+ */
+export const ORDER_ITEM_EDIT_SCOPE = "ORDER_ITEM_EDIT" as const;
+
 /** `order_items.notes` and the client request key column are both VARCHAR(255)/VARCHAR(128). */
 export const MAX_ORDER_NOTE_LENGTH = 255;
 export const MAX_ORDER_REQUEST_KEY_LENGTH = 128;

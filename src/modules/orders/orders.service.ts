@@ -20,6 +20,7 @@ import {
   ORDER_ENTITY_TYPE,
   ORDER_ENTRY_SCOPE,
   ORDER_ITEM_ADD_SCOPE,
+  ORDER_ITEM_EDIT_SCOPE,
   ORDERS_MANAGE_PERMISSION,
 } from "./orders.constants.ts";
 import { presentOrder } from "./orders.presenter.ts";
@@ -31,18 +32,23 @@ import {
   createOrderItems,
   createRoomChargeOrder,
   createTakeawayOrder,
+  deleteOrderItemRow,
   findOpenOrderForDiningTable,
   findOpenOrderForRentalChain,
   findOrderDetail,
   findOrderEntryKey,
   findOrderItemSnapshots,
+  lockOrderItemRow,
   lockOrderRow,
+  updateOrderItemLine,
+  type LockedOrderItem,
   type OrderItemSnapshot,
 } from "./orders.repository.ts";
 import type {
   DineInOrderEntry,
   OpenOrderQuery,
   OrderEntryInput,
+  OrderItemEditInput,
   OrderItemsInput,
   OrderLineInput,
   StudyRoomOrderEntry,
@@ -570,7 +576,8 @@ async function addItemsToOrder(
   return { order: await presentOrderById(tx, orderId), replayed: false };
 }
 
-async function replayCommittedAddItems(
+/** The committed order of one request key, or null when none exists. */
+async function replayCommittedOrder(
   tx: Transaction,
   token: string,
   scope: string,
@@ -585,7 +592,7 @@ async function replayCommittedAddItems(
     fingerprint,
   );
   if (orderId === null) return null;
-  return { order: await presentOrderById(tx, orderId), replayed: true };
+  return { order: await presentOrderById(tx, orderId) };
 }
 
 /**
@@ -609,9 +616,219 @@ export function appendOrderItems(
         addItemsToOrder(tx, token, orderId, input, scope, fingerprint),
       ),
     () =>
+      transaction(async (tx) => {
+        const committed = await replayCommittedOrder(
+          tx,
+          token,
+          scope,
+          input.requestId,
+          fingerprint,
+        );
+        return committed === null ? null : { ...committed, replayed: true };
+      }, "RepeatableRead"),
+  );
+}
+
+/** Only an OPEN order accepts a direct line edit; closed orders are history. */
+function assertOrderOpenForEdit(status: OrderStatus) {
+  if (status !== "OPEN") {
+    throw new ApiError(
+      409,
+      "ORDER_CHANGE_NOT_ALLOWED",
+      "Only an OPEN order accepts line edits.",
+    );
+  }
+}
+
+/** The fields one edit replaces, after every rule has been evaluated. */
+type OrderLineEditPlan = {
+  quantity?: number;
+  notes?: string | null;
+  remove: boolean;
+};
+
+/**
+ * Decide what one edit changes. Notes belong to units that have not reached the
+ * kitchen, and a quantity may fall only to the prepared and cancelled floor, so
+ * an edit never hides work already done or money already adjusted. An increase
+ * is refused because it needs the add-on round's fresh price snapshot and wait
+ * clock.
+ */
+function planOrderLineEdit(
+  item: LockedOrderItem,
+  input: OrderItemEditInput,
+): OrderLineEditPlan {
+  const committed = item.preparedQuantity + item.cancelledQuantity;
+  if (input.notes !== undefined && committed > 0) {
+    throw new ApiError(
+      409,
+      "ORDER_CHANGE_NOT_ALLOWED",
+      "Notes can change only while the line has no prepared or cancelled units.",
+    );
+  }
+  if (input.quantity === undefined) {
+    return { notes: input.notes, remove: false };
+  }
+  if (input.quantity > item.quantity) {
+    throw new ApiError(
+      409,
+      "ORDER_CHANGE_NOT_ALLOWED",
+      "Add units through POST /api/v1/orders/:id/items so the new round gets its own price snapshot and wait clock.",
+    );
+  }
+  if (input.quantity < committed) {
+    throw new ApiError(
+      409,
+      "ORDER_CHANGE_NOT_ALLOWED",
+      "A line cannot fall below its prepared and cancelled quantities.",
+    );
+  }
+  return {
+    quantity: input.quantity,
+    notes: input.notes,
+    remove: input.quantity === 0,
+  };
+}
+
+type AuditedOrderLine = { quantity: number; notes: string | null };
+
+/**
+ * Apply one planned edit and audit that single line before and after it. A
+ * removed line still reports its pre-edit values, and `deleted` separates a
+ * removal from a reduction that keeps the line.
+ */
+async function applyOrderLineEdit(
+  tx: Transaction,
+  employeeId: number,
+  orderId: number,
+  item: LockedOrderItem,
+  plan: OrderLineEditPlan,
+) {
+  const before: AuditedOrderLine = { quantity: item.quantity, notes: item.notes };
+  let after: AuditedOrderLine | null = {
+    quantity: plan.quantity ?? item.quantity,
+    notes: plan.notes === undefined ? item.notes : plan.notes,
+  };
+  if (plan.remove) {
+    await deleteOrderItemRow(tx, item.id);
+    after = null;
+  } else if (plan.quantity !== undefined || plan.notes !== undefined) {
+    await updateOrderItemLine(tx, item.id, {
+      ...(plan.quantity === undefined ? {} : { quantity: plan.quantity }),
+      ...(plan.notes === undefined ? {} : { notes: plan.notes }),
+    });
+  }
+  await audit(tx, {
+    action: "ORDER_ITEMS_CHANGED",
+    entityType: ORDER_ENTITY_TYPE,
+    entityKey: { id: orderId },
+    employeeId,
+    details: {
+      orderId,
+      orderItemId: item.id,
+      beforeLine: before,
+      afterLine: after,
+      deleted: plan.remove,
+    },
+  });
+}
+
+/**
+ * Edit one line under the order row lock, then the line row lock, matching the
+ * preparation queue's lock order. The request key is claimed under those locks,
+ * so a concurrent identical submit loses the unique-key insert, rolls back its
+ * copy of the edit, and replays the committed order.
+ */
+async function editOrderLine(
+  tx: Transaction,
+  token: string,
+  orderId: number,
+  orderItemId: number,
+  input: OrderItemEditInput,
+  scope: string,
+  fingerprint: string,
+) {
+  const actor = await authorize(tx, token, ORDERS_MANAGE_PERMISSION);
+  const replayOrderId = await findCommittedKeyOrderId(
+    tx,
+    scope,
+    input.requestId,
+    fingerprint,
+  );
+  if (replayOrderId !== null) {
+    return { order: await presentOrderById(tx, replayOrderId) };
+  }
+  await requireOpenShift(tx);
+  const order = await lockOrderRow(tx, orderId);
+  if (order === null) throw new ApiError(404, "ORDER_NOT_FOUND");
+  assertOrderOpenForEdit(order.status);
+  const item = await lockOrderItemRow(tx, orderId, orderItemId);
+  if (item === null) throw new ApiError(404, "ORDER_ITEM_NOT_FOUND");
+  const plan = planOrderLineEdit(item, input);
+  await createOrderEntryKey(tx, {
+    scope,
+    requestKey: input.requestId,
+    requestFingerprint: fingerprint,
+    orderId,
+  });
+  await applyOrderLineEdit(tx, actor.id, orderId, item, plan);
+  await recalculateOrderTotal(tx, orderId);
+  return { order: await presentOrderById(tx, orderId) };
+}
+
+/**
+ * A line edit belongs to exactly one line of one order, and an absent field is a
+ * different request from an explicit null note, so both distinctions enter the
+ * fingerprint.
+ */
+function orderItemEditFingerprint(
+  orderId: number,
+  orderItemId: number,
+  input: OrderItemEditInput,
+): string {
+  return requestFingerprint({
+    orderId,
+    orderItemId,
+    quantity: input.quantity ?? null,
+    hasNotes: input.notes !== undefined,
+    notes: input.notes ?? null,
+  });
+}
+
+/**
+ * Reduce an open order line's unprepared quantity or edit its note. Setting the
+ * quantity to zero removes an entirely unprepared line while the order stays
+ * OPEN, even when it was the last line. Units already prepared or cancelled are
+ * never removed, `cancelledQuantity` is never modified, and a PAID or CANCELLED
+ * order is never edited. Every accepted edit recomputes the three-source total
+ * and is audited as ORDER_ITEMS_CHANGED with before/after values and the acting
+ * employee.
+ */
+export function editOrderItem(
+  token: string,
+  orderId: number,
+  orderItemId: number,
+  input: OrderItemEditInput,
+) {
+  const scope = `${ORDER_ITEM_EDIT_SCOPE}:${orderId}:${orderItemId}`;
+  const fingerprint = orderItemEditFingerprint(orderId, orderItemId, input);
+  return withRequestKeyReplay(
+    () =>
+      transaction((tx) =>
+        editOrderLine(
+          tx,
+          token,
+          orderId,
+          orderItemId,
+          input,
+          scope,
+          fingerprint,
+        ),
+      ),
+    () =>
       transaction(
         (tx) =>
-          replayCommittedAddItems(tx, token, scope, input.requestId, fingerprint),
+          replayCommittedOrder(tx, token, scope, input.requestId, fingerprint),
         "RepeatableRead",
       ),
   );

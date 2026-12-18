@@ -215,6 +215,39 @@ export function seedOrderItem(
   });
 }
 
+/**
+ * An OPEN order with one menu line, the shared arrangement of line-edit tests.
+ * The order total follows the line's face value, so a fixture never starts in a
+ * state the recalculation would contradict.
+ */
+export async function seedOrderLine(
+  db: PrismaClient,
+  input: {
+    shiftId: number;
+    menuItemId: number;
+    quantity: number;
+    unitPrice: number;
+    preparedQuantity?: number;
+    cancelledQuantity?: number;
+    notes?: string;
+  },
+) {
+  const order = await seedOrder(db, {
+    shiftId: input.shiftId,
+    totalAmount: input.quantity * input.unitPrice,
+  });
+  const line = await seedOrderItem(db, {
+    orderId: order.id,
+    menuItemId: input.menuItemId,
+    quantity: input.quantity,
+    unitPrice: input.unitPrice,
+    preparedQuantity: input.preparedQuantity,
+    cancelledQuantity: input.cancelledQuantity,
+    notes: input.notes,
+  });
+  return { order, line };
+}
+
 export function linkRentalToOrder(db: PrismaClient, rentalId: number, orderId: number) {
   return db.roomRental.update({
     where: { id: rentalId },

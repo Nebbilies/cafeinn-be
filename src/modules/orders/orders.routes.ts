@@ -4,11 +4,14 @@ import {
   openOrderQuery,
   orderEntryInput,
   orderId,
+  orderItemEditInput,
+  orderItemId,
   orderItemsInput,
 } from "./orders.schema.ts";
 import {
   appendOrderItems,
   createOrder,
+  editOrderItem,
   readOpenOrder,
   readOrderDetail,
 } from "./orders.service.ts";
@@ -35,6 +38,17 @@ orderRoutes.post("/:id/items", async (req, res) => {
     orderItemsInput.parse(req.body ?? {}),
   );
   res.status(result.replayed ? 200 : 201).json({ order: result.order });
+});
+
+orderRoutes.patch("/:id/items/:itemId", async (req, res) => {
+  res.json(
+    await editOrderItem(
+      requireToken(req),
+      orderId.parse(req.params.id),
+      orderItemId.parse(req.params.itemId),
+      orderItemEditInput.parse(req.body ?? {}),
+    ),
+  );
 });
 
 orderRoutes.get("/:id", async (req, res) => {

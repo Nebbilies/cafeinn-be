@@ -161,8 +161,22 @@ const orderEntryFields = {
   afterLines: z.array(auditOrderLine).optional(),
   addedLines: z.array(auditOrderLine).optional(),
 };
+/** One line's editable state, audited before and after an unpaid line edit. */
+const auditOrderLineChange = z.object({
+  quantity: z.int().nonnegative(),
+  notes: z.string().max(255).nullable(),
+});
+const orderLineEditFields = {
+  orderItemId: relatedId.optional(),
+  beforeLine: auditOrderLineChange.optional(),
+  afterLine: auditOrderLineChange.nullable().optional(),
+  deleted: z.boolean().optional(),
+};
 export const auditOrderCreatedDetails = auditSafeDetails.extend(orderEntryFields);
-export const auditOrderItemsChangedDetails = auditSafeDetails.extend(orderEntryFields);
+export const auditOrderItemsChangedDetails = auditSafeDetails.extend({
+  ...orderEntryFields,
+  ...orderLineEditFields,
+});
 
 export const auditRelatedRecords = z.strictObject({
   orderIds: z.array(relatedId), transactionIds: z.array(relatedId), shiftIds: z.array(relatedId),
@@ -190,6 +204,7 @@ export const auditDetailOutput = auditOutput.extend({
     ...shiftCashMovementFields,
     ...tableReleasedFields,
     ...orderEntryFields,
+    ...orderLineEditFields,
     before: detailState.optional(), after: detailState.optional(),
   }).nullable(),
   related: auditRelatedRecords,

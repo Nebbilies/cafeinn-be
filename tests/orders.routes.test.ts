@@ -45,7 +45,11 @@ const validAddItemsBody = {
   requestId: "request-add-0001",
 };
 
+const validEditBody = { quantity: 1, requestId: "request-edit-0001" };
+
 const itemsPath = (id: string | number) => `${ordersPath}/${id}/items`;
+const itemPath = (id: string | number, itemId: string | number) =>
+  `${itemsPath(id)}/${itemId}`;
 
 const invalidAddItemsBodies = [
   {},
@@ -65,6 +69,23 @@ const invalidAddItemsBodies = [
   { lines: [{ menuItemId: 2, quantity: 1 }], requestId: "" },
   { lines: [{ menuItemId: 2, quantity: 1 }], requestId: "a".repeat(129) },
   { lines: [{ menuItemId: 2, quantity: 1 }], requestId: "add-0001", unexpected: true },
+  "not-an-object",
+];
+
+const invalidEditBodies = [
+  {},
+  { requestId: "edit-0001" },
+  { quantity: -1, requestId: "edit-0001" },
+  { quantity: 1.5, requestId: "edit-0001" },
+  { quantity: 65_536, requestId: "edit-0001" },
+  { quantity: "1", requestId: "edit-0001" },
+  { notes: "a".repeat(256), requestId: "edit-0001" },
+  { notes: 5, requestId: "edit-0001" },
+  { quantity: 1 },
+  { quantity: 1, requestId: "" },
+  { quantity: 1, requestId: "a".repeat(129) },
+  { quantity: 1, requestId: "edit-0001", unexpected: true },
+  { notes: null, requestId: "edit-0001", unexpected: true },
   "not-an-object",
 ];
 
@@ -169,6 +190,7 @@ test("order reads require a staff session and are never cached", async (context)
     ["POST", ordersPath, validStudyRoomBody],
     ["POST", ordersPath, validTakeawayBody],
     ["POST", itemsPath(42), validAddItemsBody],
+    ["PATCH", itemPath(42, 7), validEditBody],
   ]);
 });
 
@@ -177,6 +199,7 @@ test("order entry rejects foreign origins before authentication and validation",
   await expectForeignOriginRejected(base, [
     ["POST", ordersPath],
     ["POST", itemsPath(42)],
+    ["PATCH", itemPath(42, 7)],
   ]);
 });
 
@@ -198,6 +221,17 @@ test("add-on rounds require a non-empty lines array and a request key", async (c
     "POST",
     itemsPath(42),
     invalidAddItemsBodies,
+    cookie,
+  );
+});
+
+test("line edits require a request key and at least one editable field", async (context) => {
+  const base = await serve(createApp(), context);
+  await expectInvalidBodies(
+    base,
+    "PATCH",
+    itemPath(42, 7),
+    invalidEditBodies,
     cookie,
   );
 });
@@ -227,6 +261,8 @@ test("order detail refuses malformed identifiers before storage access", async (
     [
       { path: (id: string) => `${ordersPath}/${id}` },
       { path: itemsPath, method: "POST", body: validAddItemsBody },
+      { path: (id: string) => itemPath(id, 7), method: "PATCH", body: validEditBody },
+      { path: (id: string) => itemPath(42, id), method: "PATCH", body: validEditBody },
     ],
     { cookie },
   );
@@ -245,7 +281,7 @@ test("the literal open path is registered before the order identifier route", as
   assert.notEqual(error.code, "INVALID_INPUT");
 });
 
-test("OpenAPI documents both order read endpoints and every order entry variant", async (context) => {
+test("OpenAPI documents order reads, every entry variant, add-ons, and line edits", async (context) => {
   const base = await serve(createApp(), context);
   const document = await (await fetch(`${base}/api-docs.json`)).json();
 
@@ -386,6 +422,56 @@ test("OpenAPI documents both order read endpoints and every order entry variant"
     assert.match(items.responses["409"].description, new RegExp(code), code);
   }
   assert.match(items.responses["409"].description, /POST \/api\/v1\/orders/);
+
+  const edit = openApiStaffOnlyOperations(
+    document,
+    `${ordersPath}/{id}/items/{itemId}`,
+    ["patch"],
+  ).patch;
+  assert.deepEqual(openApiParameters(edit), {
+    id: { type: "integer", minimum: 1, maximum: 2_147_483_647 },
+    itemId: { type: "integer", minimum: 1, maximum: 2_147_483_647 },
+  });
+  assert.equal(edit.requestBody.required, true);
+  const editRequest = edit.requestBody.content["application/json"].schema;
+  assert.deepEqual(sortedKeys(editRequest.properties), [
+    "notes",
+    "quantity",
+    "requestId",
+  ]);
+  assert.deepEqual(editRequest.required, ["requestId"]);
+  assert.equal(editRequest.additionalProperties, false);
+  assert.equal(editRequest.properties.quantity.minimum, 0);
+  assert.equal(editRequest.properties.quantity.maximum, 65_535);
+  assert.equal(editRequest.properties.notes.maxLength, 255);
+  assert.equal(editRequest.properties.notes.nullable, true);
+  assert.equal(editRequest.properties.requestId.minLength, 1);
+  assert.equal(editRequest.properties.requestId.maxLength, 128);
+  for (const status of [200, 400, 401, 403, 404, 409, 500]) {
+    assert.ok(edit.responses[status], String(status));
+  }
+  const editBody = edit.responses["200"].content["application/json"].schema;
+  assert.deepEqual(sortedKeys(editBody.properties), ["order"]);
+  assert.deepEqual(editBody.required, ["order"]);
+  assert.match(edit.responses["400"].description, /INVALID_INPUT/);
+  assert.match(edit.responses["403"].description, /ORIGIN_REJECTED/);
+  assert.match(
+    edit.responses["403"].description,
+    new RegExp(ORDERS_MANAGE_PERMISSION),
+  );
+  assert.match(edit.responses["404"].description, /ORDER_NOT_FOUND/);
+  assert.match(edit.responses["404"].description, /ORDER_ITEM_NOT_FOUND/);
+  for (const code of [
+    "ORDER_CHANGE_NOT_ALLOWED",
+    "SHIFT_NOT_OPEN",
+    "ORDER_REQUEST_CONFLICT",
+  ]) {
+    assert.match(edit.responses["409"].description, new RegExp(code), code);
+  }
+  assert.match(
+    edit.responses["409"].description,
+    /preparedQuantity \+ cancelledQuantity/,
+  );
 
   assert.equal((await fetch(`${base}/api-docs/`)).status, 200);
 });

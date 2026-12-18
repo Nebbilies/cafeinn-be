@@ -97,7 +97,7 @@ export async function expectInvalidBodies(
 export type InvalidIdCase = {
   /** Builds the request path of one malformed identifier. */
   path: (id: string) => string;
-  method?: 'GET' | 'POST';
+  method?: 'GET' | 'POST' | 'PATCH';
   body?: unknown;
 };
 

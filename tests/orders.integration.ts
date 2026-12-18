@@ -43,6 +43,7 @@ import {
   seedOrderItem,
   seedOrdersBase,
   seedOrderStaff,
+  seedOrderLine,
   seedRental,
   seedRoom,
 } from "./support/orders-fixture.ts";
@@ -143,19 +144,19 @@ async function raceGatedWorkers<T>(race: GatedRace<T>): Promise<[T, T]> {
 }
 
 /**
- * Runs two dine-in entries for the same table with the first parked while it
- * holds the real `dining_tables` row lock. The contender signals in the `finally`
- * around its blocking lock query, so it can only fire after the database lets it
- * through; the race below expects it not to fire while the first worker holds
- * the row, which proves server-side serialization rather than a timing gap.
+ * Runs two workers with the first parked while it holds the real row lock on one
+ * table. The contender signals in the `finally` around its blocking lock query,
+ * so it can only fire after the database lets it through; the race below expects
+ * it not to fire while the first worker holds the row, which proves server-side
+ * serialization rather than a timing gap.
  */
-function raceDineInTableLock(
-  base: string,
-  firstCookie: string,
-  secondCookie: string,
-  tableId: number,
-  body: unknown,
-): Promise<{ first: HttpResult; second: HttpResult }> {
+function raceRowLock<T>(
+  label: string,
+  table: string,
+  rowId: number,
+  startFirst: () => Promise<T>,
+  startSecond: () => Promise<T>,
+): Promise<[T, T]> {
   let signalFirstLocked!: () => void;
   const firstLocked = new Promise<void>((resolve) => {
     signalFirstLocked = resolve;
@@ -168,18 +169,20 @@ function raceDineInTableLock(
   const secondProbed = new Promise<void>((resolve) => {
     signalSecondProbed = resolve;
   });
+  let firstArrived = false;
   let matchedLocks = 0;
 
-  function armTableLock(tx: Transaction): Transaction {
+  function armRowLock(tx: Transaction): Transaction {
     return new Proxy(tx, {
       get(target, prop, receiver) {
         if (prop !== "$queryRaw") return Reflect.get(target, prop, receiver);
         return async (strings: TemplateStringsArray, ...values: unknown[]) => {
-          if (!isRowLockOn(strings, values, "dining_tables", tableId)) {
+          if (!isRowLockOn(strings, values, table, rowId)) {
             return target.$queryRaw(strings, ...values);
           }
           matchedLocks += 1;
-          if (matchedLocks === 1) {
+          if (!firstArrived) {
+            firstArrived = true;
             const rows = await target.$queryRaw(strings, ...values);
             signalFirstLocked();
             await firstGate;
@@ -196,19 +199,64 @@ function raceDineInTableLock(
   }
 
   return raceGatedWorkers({
-    label: "dine-in entry",
-    arm: armTableLock,
+    label,
+    arm: armRowLock,
     firstReached: firstLocked,
     contenderReached: secondProbed,
     release: releaseFirst,
-    startFirst: () =>
-      requestJson(base, "POST", "/api/v1/orders", firstCookie, body),
-    startSecond: () =>
-      requestJson(base, "POST", "/api/v1/orders", secondCookie, body),
+    startFirst,
+    startSecond,
   }).then(([first, second]) => {
-    assert.equal(matchedLocks, 2, "both workers must pass the real table lock");
-    return { first, second };
+    assert.ok(matchedLocks >= 2, "both workers must pass the real row lock");
+    return [first, second];
   });
+}
+
+function raceDineInTableLock(
+  base: string,
+  firstCookie: string,
+  secondCookie: string,
+  tableId: number,
+  body: unknown,
+): Promise<{ first: HttpResult; second: HttpResult }> {
+  return raceRowLock(
+    "dine-in entry",
+    "dining_tables",
+    tableId,
+    () => requestJson(base, "POST", "/api/v1/orders", firstCookie, body),
+    () => requestJson(base, "POST", "/api/v1/orders", secondCookie, body),
+  ).then(([first, second]) => ({ first, second }));
+}
+
+/** Sends one line edit through the staff HTTP surface. */
+function editLine(
+  base: string,
+  cookie: string | undefined,
+  target: { orderId: number; itemId: number },
+  body: unknown,
+) {
+  return requestJson(
+    base,
+    "PATCH",
+    `/api/v1/orders/${target.orderId}/items/${target.itemId}`,
+    cookie,
+    body,
+  );
+}
+
+/** Sends one line edit and asserts the status and stable error code it reports. */
+async function expectLineEditError(
+  base: string,
+  cookie: string,
+  target: { orderId: number; itemId: number },
+  body: unknown,
+  status: number,
+  code: string,
+) {
+  const response = await editLine(base, cookie, target, body);
+  assert.equal(response.status, status, JSON.stringify(response.body));
+  assert.equal(response.body.error.code, code);
+  return response;
 }
 
 type KeyInsertGate = ReturnType<typeof createKeyInsertGate>;
@@ -2177,6 +2225,582 @@ test("POS order foundation on isolated MySQL", async (context) => {
         where: { action: "ORDER_ITEMS_CHANGED", entityKey: { path: "$.id", equals: order.id } },
       }),
       1,
+    );
+  });
+
+  await context.test("a line edit reduces unprepared quantity and recomputes the total", async () => {
+    const { order, line } = await seedOrderLine(db, {
+      shiftId: base.shift.id,
+      menuItemId: base.menuItem.id,
+      quantity: 3,
+      unitPrice: 25_000,
+      notes: "less ice",
+    });
+
+    const response = await editLine(
+      http,
+      viewer.cookie,
+      { orderId: order.id, itemId: line.id },
+      { quantity: 2, requestId: "edit-reduce-0001" },
+    );
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    assert.equal(response.headers.get("cache-control"), "private, no-store");
+    const body = orderItemsOutput.parse(response.body);
+    assert.equal(body.order.id, order.id);
+    assert.equal(body.order.status, "OPEN");
+    assert.equal(body.order.itemsAmount, 50_000);
+    assert.equal(body.order.totalAmount, 50_000);
+    const [edited] = body.order.items;
+    assert.equal(edited.id, line.id);
+    assert.equal(edited.quantity, 2);
+    assert.equal(edited.preparedQuantity, 0);
+    assert.equal(edited.cancelledQuantity, 0);
+    assert.equal(edited.remainingQuantity, 2);
+    assert.equal(edited.unitPrice, 25_000);
+    assert.equal(edited.notes, "less ice");
+
+    const persisted = await db.order.findUniqueOrThrow({ where: { id: order.id } });
+    assert.equal(persisted.totalAmount, 50_000);
+    const persistedLine = await db.orderItem.findUniqueOrThrow({
+      where: { id: line.id },
+    });
+    assert.equal(persistedLine.quantity, 2);
+    assert.equal(persistedLine.cancelledQuantity, 0);
+
+    const changed = await db.auditLog.findFirstOrThrow({
+      where: {
+        action: "ORDER_ITEMS_CHANGED",
+        entityKey: { path: "$.id", equals: order.id },
+      },
+      select: { employeeId: true, details: true },
+    });
+    assert.equal(changed.employeeId, staffAccounts.cashier.id);
+    const details = auditOrderItemsChangedDetails.parse(changed.details);
+    assert.equal(details.orderItemId, line.id);
+    assert.deepEqual(details.beforeLine, { quantity: 3, notes: "less ice" });
+    assert.deepEqual(details.afterLine, { quantity: 2, notes: "less ice" });
+    assert.equal(details.deleted, false);
+    assert.equal(
+      await db.orderIdempotencyKey.count({
+        where: {
+          scope: `ORDER_ITEM_EDIT:${order.id}:${line.id}`,
+          requestKey: "edit-reduce-0001",
+        },
+      }),
+      1,
+    );
+    assert.equal(
+      await db.auditLog.count({
+        where: {
+          action: "ITEM_CANCELLED",
+          entityKey: { path: "$.id", equals: line.id },
+        },
+      }),
+      0,
+      "a quantity reduction never writes an item cancellation",
+    );
+  });
+
+  await context.test("a partially prepared line reduces only to its committed units", async () => {
+    const { order, line } = await seedOrderLine(db, {
+      shiftId: base.shift.id,
+      menuItemId: base.menuItem.id,
+      quantity: 5,
+      unitPrice: 10_000,
+      preparedQuantity: 2,
+      cancelledQuantity: 1,
+    });
+
+    const reduced = await editLine(
+      http,
+      viewer.cookie,
+      { orderId: order.id, itemId: line.id },
+      { quantity: 3, requestId: "edit-floor-0001" },
+    );
+    assert.equal(reduced.status, 200, JSON.stringify(reduced.body));
+    const body = orderItemsOutput.parse(reduced.body);
+    const [edited] = body.order.items;
+    assert.equal(edited.quantity, 3);
+    assert.equal(edited.preparedQuantity, 2);
+    assert.equal(edited.cancelledQuantity, 1);
+    assert.equal(edited.remainingQuantity, 0);
+    assert.equal(body.order.totalAmount, 20_000);
+
+    await expectLineEditError(
+      http,
+      viewer.cookie,
+      { orderId: order.id, itemId: line.id },
+      { quantity: 2, requestId: "edit-floor-0002" },
+      409,
+      "ORDER_CHANGE_NOT_ALLOWED",
+    );
+    const persisted = await db.orderItem.findUniqueOrThrow({
+      where: { id: line.id },
+    });
+    assert.equal(persisted.quantity, 3);
+    assert.equal(persisted.preparedQuantity, 2);
+    assert.equal(persisted.cancelledQuantity, 1);
+  });
+
+  await context.test("quantity zero deletes an unprepared line and keeps the order open", async () => {
+    const order = await seedOrder(db, {
+      shiftId: base.shift.id,
+      totalAmount: 30_000,
+    });
+    const removed = await seedOrderItem(db, {
+      orderId: order.id,
+      menuItemId: base.menuItem.id,
+      quantity: 2,
+      unitPrice: 10_000,
+    });
+    const kept = await seedOrderItem(db, {
+      orderId: order.id,
+      menuItemId: base.menuItem.id,
+      quantity: 1,
+      unitPrice: 10_000,
+    });
+
+    const response = await editLine(
+      http,
+      viewer.cookie,
+      { orderId: order.id, itemId: removed.id },
+      { quantity: 0, requestId: "edit-delete-0001" },
+    );
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    const body = orderItemsOutput.parse(response.body);
+    assert.deepEqual(
+      body.order.items.map((item) => item.id),
+      [kept.id],
+    );
+    assert.equal(body.order.status, "OPEN");
+    assert.equal(body.order.totalAmount, 10_000);
+    assert.equal(await db.orderItem.count({ where: { id: removed.id } }), 0);
+
+    const deletedAudit = await db.auditLog.findFirstOrThrow({
+      where: {
+        action: "ORDER_ITEMS_CHANGED",
+        entityKey: { path: "$.id", equals: order.id },
+        details: { path: "$.orderItemId", equals: removed.id },
+      },
+      select: { details: true },
+    });
+    const details = auditOrderItemsChangedDetails.parse(deletedAudit.details);
+    assert.deepEqual(details.beforeLine, { quantity: 2, notes: null });
+    assert.equal(details.afterLine, null);
+    assert.equal(details.deleted, true);
+
+    const lastLine = await editLine(
+      http,
+      viewer.cookie,
+      { orderId: order.id, itemId: kept.id },
+      { quantity: 0, requestId: "edit-delete-last-0001" },
+    );
+    assert.equal(lastLine.status, 200, JSON.stringify(lastLine.body));
+    const empty = orderItemsOutput.parse(lastLine.body);
+    assert.deepEqual(empty.order.items, []);
+    assert.equal(empty.order.status, "OPEN");
+    assert.equal(empty.order.totalAmount, 0);
+    const persisted = await db.order.findUniqueOrThrow({ where: { id: order.id } });
+    assert.equal(persisted.status, "OPEN");
+  });
+
+  await context.test("notes update and clear on an unprepared line", async () => {
+    const { order, line } = await seedOrderLine(db, {
+      shiftId: base.shift.id,
+      menuItemId: base.menuItem.id,
+      quantity: 1,
+      unitPrice: 25_000,
+    });
+
+    const noted = await editLine(
+      http,
+      viewer.cookie,
+      { orderId: order.id, itemId: line.id },
+      { notes: "no sugar", requestId: "edit-notes-0001" },
+    );
+    assert.equal(noted.status, 200, JSON.stringify(noted.body));
+    const notedLine = orderItemsOutput.parse(noted.body).order.items[0];
+    assert.equal(notedLine.notes, "no sugar");
+    assert.equal(notedLine.quantity, 1);
+
+    const cleared = await editLine(
+      http,
+      viewer.cookie,
+      { orderId: order.id, itemId: line.id },
+      { notes: null, requestId: "edit-notes-0002" },
+    );
+    assert.equal(cleared.status, 200, JSON.stringify(cleared.body));
+    assert.equal(orderItemsOutput.parse(cleared.body).order.items[0].notes, null);
+
+    const audits = await db.auditLog.findMany({
+      where: {
+        action: "ORDER_ITEMS_CHANGED",
+        entityKey: { path: "$.id", equals: order.id },
+      },
+      orderBy: { id: "asc" },
+      select: { details: true },
+    });
+    assert.equal(audits.length, 2);
+    const [setAudit, clearAudit] = audits.map((row) =>
+      auditOrderItemsChangedDetails.parse(row.details),
+    );
+    assert.deepEqual(setAudit.beforeLine, { quantity: 1, notes: null });
+    assert.deepEqual(setAudit.afterLine, { quantity: 1, notes: "no sugar" });
+    assert.deepEqual(clearAudit.beforeLine, { quantity: 1, notes: "no sugar" });
+    assert.deepEqual(clearAudit.afterLine, { quantity: 1, notes: null });
+  });
+
+  await context.test("line edits reject increases, prepared notes, and closed orders", async () => {
+    const order = await seedOrder(db, {
+      shiftId: base.shift.id,
+      totalAmount: 50_000,
+    });
+    const line = await seedOrderItem(db, {
+      orderId: order.id,
+      menuItemId: base.menuItem.id,
+      quantity: 3,
+      preparedQuantity: 2,
+      unitPrice: 10_000,
+    });
+    const cancelledLine = await seedOrderItem(db, {
+      orderId: order.id,
+      menuItemId: base.menuItem.id,
+      quantity: 2,
+      cancelledQuantity: 1,
+      unitPrice: 10_000,
+    });
+    const keysBefore = await db.orderIdempotencyKey.count();
+
+    await expectLineEditError(
+      http,
+      viewer.cookie,
+      { orderId: order.id, itemId: line.id },
+      { quantity: 4, requestId: "edit-increase-0001" },
+      409,
+      "ORDER_CHANGE_NOT_ALLOWED",
+    );
+    await expectLineEditError(
+      http,
+      viewer.cookie,
+      { orderId: order.id, itemId: line.id },
+      { quantity: 1, requestId: "edit-below-floor-0001" },
+      409,
+      "ORDER_CHANGE_NOT_ALLOWED",
+    );
+    await expectLineEditError(
+      http,
+      viewer.cookie,
+      { orderId: order.id, itemId: line.id },
+      { notes: "later", requestId: "edit-prepared-note-0001" },
+      409,
+      "ORDER_CHANGE_NOT_ALLOWED",
+    );
+    await expectLineEditError(
+      http,
+      viewer.cookie,
+      { orderId: order.id, itemId: cancelledLine.id },
+      { notes: "later", requestId: "edit-cancelled-note-0001" },
+      409,
+      "ORDER_CHANGE_NOT_ALLOWED",
+    );
+    await expectLineEditError(
+      http,
+      viewer.cookie,
+      { orderId: order.id, itemId: cancelledLine.id },
+      { quantity: 0, requestId: "edit-cancelled-delete-0001" },
+      409,
+      "ORDER_CHANGE_NOT_ALLOWED",
+    );
+
+    const paid = await seedOrder(db, {
+      shiftId: base.shift.id,
+      status: "PAID",
+      totalAmount: 25_000,
+    });
+    const paidLine = await seedOrderItem(db, {
+      orderId: paid.id,
+      menuItemId: base.menuItem.id,
+      quantity: 1,
+      unitPrice: 25_000,
+    });
+    await expectLineEditError(
+      http,
+      viewer.cookie,
+      { orderId: paid.id, itemId: paidLine.id },
+      { quantity: 1, requestId: "edit-paid-0001" },
+      409,
+      "ORDER_CHANGE_NOT_ALLOWED",
+    );
+
+    const cancelledOrder = await seedOrder(db, {
+      shiftId: base.shift.id,
+      status: "CANCELLED",
+    });
+    const cancelledOrderLine = await seedOrderItem(db, {
+      orderId: cancelledOrder.id,
+      menuItemId: base.menuItem.id,
+      quantity: 1,
+      unitPrice: 25_000,
+    });
+    await expectLineEditError(
+      http,
+      viewer.cookie,
+      { orderId: cancelledOrder.id, itemId: cancelledOrderLine.id },
+      { notes: "later", requestId: "edit-cancelled-order-0001" },
+      409,
+      "ORDER_CHANGE_NOT_ALLOWED",
+    );
+
+    const untouched = await db.orderItem.findUniqueOrThrow({
+      where: { id: line.id },
+    });
+    assert.equal(untouched.quantity, 3);
+    assert.equal(untouched.preparedQuantity, 2);
+    assert.equal(
+      (await db.orderItem.findUniqueOrThrow({ where: { id: cancelledLine.id } }))
+        .cancelledQuantity,
+      1,
+    );
+    assert.equal(
+      await db.orderIdempotencyKey.count(),
+      keysBefore,
+      "a refused edit claims no request key",
+    );
+    assert.equal(
+      await db.auditLog.count({
+        where: {
+          action: "ORDER_ITEMS_CHANGED",
+          entityKey: { path: "$.id", equals: order.id },
+        },
+      }),
+      0,
+    );
+  });
+
+  await context.test("line edits report missing targets and require an open shift", async () => {
+    const other = await seedOrder(db, {
+      shiftId: base.shift.id,
+      totalAmount: 25_000,
+    });
+    const foreignLine = await seedOrderItem(db, {
+      orderId: other.id,
+      menuItemId: base.menuItem.id,
+      quantity: 1,
+      unitPrice: 25_000,
+    });
+    const local = await seedOrder(db, { shiftId: base.shift.id });
+    const localLine = await seedOrderItem(db, {
+      orderId: local.id,
+      menuItemId: base.menuItem.id,
+      quantity: 1,
+      unitPrice: 25_000,
+    });
+
+    await expectLineEditError(
+      http,
+      viewer.cookie,
+      { orderId: 9_999_999, itemId: foreignLine.id },
+      { quantity: 1, requestId: "edit-missing-order-0001" },
+      404,
+      "ORDER_NOT_FOUND",
+    );
+    await expectLineEditError(
+      http,
+      viewer.cookie,
+      { orderId: local.id, itemId: foreignLine.id },
+      { quantity: 1, requestId: "edit-foreign-line-0001" },
+      404,
+      "ORDER_ITEM_NOT_FOUND",
+    );
+    assert.equal(
+      (await db.orderItem.findUniqueOrThrow({ where: { id: foreignLine.id } }))
+        .quantity,
+      1,
+    );
+
+    const anonymous = await editLine(
+      http,
+      undefined,
+      { orderId: local.id, itemId: localLine.id },
+      { quantity: 1, requestId: "edit-anonymous-0001" },
+    );
+    assert.equal(anonymous.status, 401);
+    assert.equal(anonymous.body.error.code, "SESSION_REQUIRED");
+    const forbidden = await editLine(
+      http,
+      floorViewer.cookie,
+      { orderId: local.id, itemId: localLine.id },
+      { quantity: 1, requestId: "edit-forbidden-0001" },
+    );
+    assert.equal(forbidden.status, 403);
+    assert.equal(forbidden.body.error.code, "FORBIDDEN");
+
+    await db.cashierShift.update({
+      where: { id: base.shift.id },
+      data: { closedAt: new Date() },
+    });
+    try {
+      await expectLineEditError(
+        http,
+        viewer.cookie,
+        { orderId: local.id, itemId: localLine.id },
+        { quantity: 1, requestId: "edit-shift-0001" },
+        409,
+        "SHIFT_NOT_OPEN",
+      );
+    } finally {
+      await db.cashierShift.update({
+        where: { id: base.shift.id },
+        data: { closedAt: null },
+      });
+    }
+    assert.equal(
+      (await db.orderItem.findUniqueOrThrow({ where: { id: localLine.id } }))
+        .quantity,
+      1,
+    );
+  });
+
+  await context.test("line edits replay a committed result and conflict on a changed payload", async () => {
+    const order = await seedOrder(db, {
+      shiftId: base.shift.id,
+      totalAmount: 75_000,
+    });
+    const line = await seedOrderItem(db, {
+      orderId: order.id,
+      menuItemId: base.menuItem.id,
+      quantity: 3,
+      unitPrice: 25_000,
+    });
+    const otherLine = await seedOrderItem(db, {
+      orderId: order.id,
+      menuItemId: base.menuItem.id,
+      quantity: 2,
+      unitPrice: 25_000,
+    });
+    const body = { quantity: 2, requestId: "edit-replay-0001" };
+    const target = { orderId: order.id, itemId: line.id };
+
+    const first = await editLine(http, viewer.cookie, target, body);
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    const replay = await editLine(http, viewer.cookie, target, body);
+    assert.equal(replay.status, 200, JSON.stringify(replay.body));
+    assert.equal(orderItemsOutput.parse(replay.body).order.totalAmount, 100_000);
+    assert.equal(
+      (await db.orderItem.findUniqueOrThrow({ where: { id: line.id } })).quantity,
+      2,
+    );
+
+    await expectLineEditError(
+      http,
+      viewer.cookie,
+      target,
+      { quantity: 1, requestId: "edit-replay-0001" },
+      409,
+      "ORDER_REQUEST_CONFLICT",
+    );
+    assert.equal(
+      (await db.orderItem.findUniqueOrThrow({ where: { id: line.id } })).quantity,
+      2,
+    );
+    assert.equal(
+      await db.orderIdempotencyKey.count({
+        where: {
+          scope: `ORDER_ITEM_EDIT:${order.id}:${line.id}`,
+          requestKey: "edit-replay-0001",
+        },
+      }),
+      1,
+    );
+    assert.equal(
+      await db.auditLog.count({
+        where: {
+          action: "ORDER_ITEMS_CHANGED",
+          entityKey: { path: "$.id", equals: order.id },
+        },
+      }),
+      1,
+    );
+
+    const independent = await editLine(
+      http,
+      viewer.cookie,
+      { orderId: order.id, itemId: otherLine.id },
+      body,
+    );
+    assert.equal(
+      independent.status,
+      200,
+      "the same request key on another line is an independent request",
+    );
+    assert.equal(
+      await db.orderIdempotencyKey.count({
+        where: {
+          scope: `ORDER_ITEM_EDIT:${order.id}:${otherLine.id}`,
+          requestKey: "edit-replay-0001",
+        },
+      }),
+      1,
+    );
+  });
+
+  await context.test("a concurrent preparation write cannot exceed a reduced quantity", async () => {
+    const { order, line } = await seedOrderLine(db, {
+      shiftId: base.shift.id,
+      menuItemId: base.menuItem.id,
+      quantity: 3,
+      unitPrice: 25_000,
+    });
+
+    const [edit, prepare] = await raceRowLock(
+      "line edit vs preparation",
+      "orders",
+      order.id,
+      () =>
+        editLine(
+          http,
+          viewer.cookie,
+          { orderId: order.id, itemId: line.id },
+          { quantity: 1, requestId: "edit-race-0001" },
+        ),
+      () =>
+        requestJson(
+          http,
+          "POST",
+          `/api/v1/preparation-queue/${order.id}/prepare`,
+          viewer.cookie,
+          {
+            operationId: `${order.id}:3f0c8a1e-9b2d-4c5f-8a1b-2d3e4f5a6b7c`,
+            lines: [{ orderItemId: line.id, quantity: 2 }],
+          },
+        ),
+    );
+    assert.equal(edit.status, 200, JSON.stringify(edit.body));
+    assert.equal(prepare.status, 409, JSON.stringify(prepare.body));
+    assert.equal(prepare.body.error.code, "PREPARE_QUANTITY_INVALID");
+
+    const persisted = await db.orderItem.findUniqueOrThrow({
+      where: { id: line.id },
+    });
+    assert.equal(persisted.quantity, 1);
+    assert.equal(persisted.preparedQuantity, 0);
+    assert.equal(persisted.cancelledQuantity, 0);
+    assert.ok(
+      persisted.preparedQuantity + persisted.cancelledQuantity <=
+        persisted.quantity,
+      "prepared and cancelled units never exceed the line quantity",
+    );
+    const orderRow = await db.order.findUniqueOrThrow({ where: { id: order.id } });
+    assert.equal(orderRow.totalAmount, 25_000);
+    assert.equal(
+      await db.auditLog.count({
+        where: {
+          action: "ITEM_PREPARED",
+          entityKey: { path: "$.id", equals: line.id },
+        },
+      }),
+      0,
+      "the refused preparation wrote nothing",
     );
   });
 });

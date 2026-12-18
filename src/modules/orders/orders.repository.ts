@@ -125,6 +125,64 @@ export async function lockOrderRow(
   return row ?? null;
 }
 
+type OrderItemLockRow = {
+  id: number;
+  quantity: number | bigint;
+  preparedQuantity: number | bigint;
+  cancelledQuantity: number | bigint;
+  notes: string | null;
+};
+
+/** One line of one order as locked for an edit. */
+export type LockedOrderItem = {
+  id: number;
+  quantity: number;
+  preparedQuantity: number;
+  cancelledQuantity: number;
+  notes: string | null;
+};
+
+/**
+ * Lock one line of one order FOR UPDATE after its order row is locked. The order
+ * row is always locked first, matching the preparation queue's lock order, so an
+ * edit and a preparation write serialize instead of deadlocking. A line that
+ * belongs to another order is reported as missing.
+ */
+export async function lockOrderItemRow(
+  tx: Transaction,
+  orderId: number,
+  orderItemId: number,
+): Promise<LockedOrderItem | null> {
+  const [row] = await tx.$queryRaw<OrderItemLockRow[]>`
+    SELECT id, quantity, prepared_quantity AS preparedQuantity,
+           cancelled_quantity AS cancelledQuantity, notes
+    FROM order_items WHERE id = ${orderItemId} AND order_id = ${orderId} FOR UPDATE`;
+  if (row === undefined) return null;
+  return {
+    id: Number(row.id),
+    quantity: Number(row.quantity),
+    preparedQuantity: Number(row.preparedQuantity),
+    cancelledQuantity: Number(row.cancelledQuantity),
+    notes: row.notes,
+  };
+}
+
+export function updateOrderItemLine(
+  tx: Transaction,
+  orderItemId: number,
+  data: { quantity?: number; notes?: string | null },
+) {
+  return tx.orderItem.update({
+    where: { id: orderItemId },
+    data,
+    select: { id: true },
+  });
+}
+
+export function deleteOrderItemRow(tx: Transaction, orderItemId: number) {
+  return tx.orderItem.delete({ where: { id: orderItemId }, select: { id: true } });
+}
+
 export function updateOrderTotal(
   tx: Transaction,
   orderId: number,

@@ -6,6 +6,7 @@ import {
   orderDto,
   orderEntryInput,
   orderEntryOutput,
+  orderItemEditInput,
   orderItemsInput,
   orderItemsOutput,
 } from "../modules/orders/orders.schema.ts";
@@ -70,6 +71,13 @@ function contextParameter(name: "tableId" | "rentalId", description: string) {
 const orderPathId = {
   in: "path",
   name: "id",
+  required: true,
+  schema: { type: "integer", minimum: 1, maximum: MAX_SIGNED_INT },
+} as const;
+
+const orderItemPathId = {
+  in: "path",
+  name: "itemId",
   required: true,
   schema: { type: "integer", minimum: 1, maximum: MAX_SIGNED_INT },
 } as const;
@@ -190,6 +198,58 @@ const orderItemsOperation = {
   },
 };
 
+const orderItemEditOperation = {
+  tags,
+  security,
+  summary: "Reduce quantity or edit notes on an unpaid open order line",
+  description:
+    `Corrects one line of an OPEN order during an open cashier shift. The request locks the order row first and the addressed line second, both FOR UPDATE, ` +
+    `in the same order the preparation queue takes them, so a concurrent preparation write waits instead of deadlocking. A missing order answers ` +
+    `404 ORDER_NOT_FOUND, a line that belongs to another order answers 404 ORDER_ITEM_NOT_FOUND, and any order that is PAID or CANCELLED answers ` +
+    `409 ORDER_CHANGE_NOT_ALLOWED. At least one of quantity or notes is required, and both may be supplied together. ` +
+    `A quantity may only fall: increasing it answers 409 ORDER_CHANGE_NOT_ALLOWED because an increase must go through POST /api/v1/orders/{id}/items ` +
+    `so the new round captures its own price snapshot and wait clock. A quantity may never fall below preparedQuantity + cancelledQuantity, and ` +
+    `quantity 0 removes a line that has no prepared or cancelled units; the order stays OPEN even when that was its last line. The endpoint never ` +
+    `changes cancelledQuantity and never records ITEM_CANCELLED, because cancellation belongs to the cancellation and refund flow. ` +
+    `Notes may be replaced or cleared with null only while the line has no prepared or cancelled units; editing notes on a line that already has ` +
+    `prepared or cancelled units answers 409 ORDER_CHANGE_NOT_ALLOWED. ` +
+    `The order total is recomputed from its items, assigned event surcharges, and room charges, and the edit is audited as ORDER_ITEMS_CHANGED with ` +
+    `the line's before and after quantity and notes, a deleted flag, and the acting employee. ` +
+    `A client requestId makes the write idempotent per order line: replaying the same requestId and payload returns the committed order with 200 and ` +
+    `applies nothing again, while reusing that requestId on the same line with a different payload answers 409 ORDER_REQUEST_CONFLICT. The same ` +
+    `requestId on another line or another order is an independent request. Requires ${ORDERS_MANAGE_PERMISSION}.`,
+  parameters: [orderPathId, orderItemPathId],
+  requestBody: {
+    required: true,
+    content: jsonInputContent(orderItemEditInput),
+  },
+  responses: {
+    "200": {
+      description:
+        "The edit was applied, or an identical requestId replayed the committed result; the order reports its recomputed totals.",
+      content: jsonContent(orderItemsOutput),
+    },
+    "400": {
+      description:
+        "INVALID_INPUT. A path identifier is not a positive 32-bit integer, the body supplies neither quantity nor notes, or a field is invalid: quantity is a non-negative 16-bit integer, notes is at most 255 characters or null, the requestId is 1 to 128 characters, and unknown keys are rejected.",
+      content: errorContent,
+    },
+    "401": unauthorized,
+    "403": forbiddenWrite,
+    "404": {
+      description:
+        "ORDER_NOT_FOUND when no order has the requested identifier, or ORDER_ITEM_NOT_FOUND when the line does not belong to that order.",
+      content: errorContent,
+    },
+    "409": {
+      description:
+        "ORDER_CHANGE_NOT_ALLOWED when the order is PAID or CANCELLED, the quantity increases, the quantity would fall below preparedQuantity + cancelledQuantity, or notes change on a line with prepared or cancelled units; SHIFT_NOT_OPEN when no cashier shift is open; or ORDER_REQUEST_CONFLICT when the requestId already holds a different payload on this line.",
+      content: errorContent,
+    },
+    "500": internalError,
+  },
+};
+
 export const orderPaths = {
   "/api/v1/orders": {
     post: orderEntryOperation,
@@ -229,6 +289,9 @@ export const orderPaths = {
   },
   "/api/v1/orders/{id}/items": {
     post: orderItemsOperation,
+  },
+  "/api/v1/orders/{id}/items/{itemId}": {
+    patch: orderItemEditOperation,
   },
   "/api/v1/orders/{id}": {
     get: {
