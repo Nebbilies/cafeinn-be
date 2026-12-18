@@ -6,7 +6,7 @@ import { publicationStateFor, publishedProgramContent, publicScheduleSlots } fro
 import type { RegistrationClosedReason } from "./constants/public-programs.constants.ts";
 import { findEventSeatUsage } from "./event-seat-availability.repository.ts";
 import { bookingAllowedFor } from "./program-booking-policy.ts";
-import { findPublicProgramDetail, findPublicProgramPage } from "./public-programs.repository.ts";
+import { findPublicProgramArtists, findPublicProgramDetail, findPublicProgramPage, findPublicProgramVenue } from "./public-programs.repository.ts";
 import type { PublicProgramQuery } from "./public-programs.schema.ts";
 
 type PublicProgram = Program & {
@@ -50,8 +50,24 @@ function summary(
 export function listPublicPrograms(query: PublicProgramQuery, now = new Date()) {
   return transaction(async (tx) => {
     const { rows, total } = await findPublicProgramPage(tx, query, now);
-    const usage = await findEventSeatUsage(tx, rows.filter(({ kind }) => kind === "SPECIAL").map(({ id }) => id), now);
-    return pageResult(rows.map((row) => summary(row, now, usage.get(row.id))), query, total);
+    const visibleVersions = rows.flatMap((row) =>
+      publicationStateFor(row) === "PUBLISHED" && row.publishedScheduleVersionId !== null
+        ? [row.publishedScheduleVersionId]
+        : [],
+    );
+    const [usage, artists] = await Promise.all([
+      findEventSeatUsage(tx, rows.filter(({ kind }) => kind === "SPECIAL").map(({ id }) => id), now),
+      findPublicProgramArtists(tx, visibleVersions),
+    ]);
+
+    const items = rows.map((row) => {
+      const result = summary(row, now, usage.get(row.id));
+      const names = result.publicationState === "PUBLISHED" && row.publishedScheduleVersionId !== null
+        ? artists.get(row.publishedScheduleVersionId)
+        : undefined;
+      return { ...result, artistNames: [...(names ?? [])] };
+    });
+    return pageResult(items, query, total);
   }, "RepeatableRead");
 }
 
@@ -62,12 +78,16 @@ export function getPublicProgram(id: number, now = new Date()) {
     if (!program || version?.programId !== id || version.status !== "PUBLISHED") {
       throw new ApiError(404, "PUBLIC_PROGRAM_NOT_FOUND", "The public program was not found.");
     }
-    const usage = await findEventSeatUsage(tx, program.kind === "SPECIAL" ? [id] : [], now);
     const content = publishedProgramContent(program, version.snapshot);
+    const [usage, venue] = await Promise.all([
+      findEventSeatUsage(tx, program.kind === "SPECIAL" ? [id] : [], now),
+      findPublicProgramVenue(tx, content.areaId),
+    ]);
     const result = summary(program, now, usage.get(id), content);
     return {
       ...result,
       description: content.description,
+      venueName: venue?.name ?? null,
       slots: result.publicationState === "PUBLISHED" ? publicScheduleSlots(version.scheduleSlots) : [],
     };
   }, "RepeatableRead");

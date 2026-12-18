@@ -14,6 +14,7 @@ test("public lookup hides drafts and reports real seat usage while old direct li
   context.after(disconnectDatabase);
   assert.equal(await db.program.count(), 0, "Use an empty isolated program test database");
   const area = await db.serviceArea.create({ data: { name: "Lookup venue", kind: "ACOUSTIC", status: "ACTIVE" } });
+  const draftArea = await db.serviceArea.create({ data: { name: "Unpublished venue", kind: "ACOUSTIC", status: "ACTIVE" } });
   const startsAt = new Date("2030-05-08T00:00:00+07:00");
   const endsAt = new Date("2030-05-08T02:00:00+07:00");
   async function fixture(name: string, status: ProgramStatus, published: boolean, kind: ProgramKind = "RECURRING", ended = false) {
@@ -57,6 +58,12 @@ test("public lookup hides drafts and reports real seat usage while old direct li
       artistAssignments: { create: { artistId: artist.id, status: "PARTICIPATING" } },
     } });
   }
+  const publishedArtist = await db.artist.findFirstOrThrow({ where: { stageName: "Visible Artist" } });
+  await db.scheduleSlot.create({ data: {
+    scheduleVersionId: special.publishedScheduleVersionId!, startsAt, endsAt, kind: "PERFORMANCE", stage: "Second stage",
+    artistAssignments: { create: { artistId: publishedArtist.id, status: "PARTICIPATING" } },
+  } });
+  await db.program.update({ where: { id: special.id }, data: { areaId: draftArea.id } });
   const booking = await db.eventBooking.create({ data: {
     specialEventId: special.id, guestCount: 5, channel: "ONLINE", contactName: "Private name",
     status: "PARTIALLY_ARRIVED", holdUntil: startsAt,
@@ -79,6 +86,7 @@ test("public lookup hides drafts and reports real seat usage while old direct li
   }
   const page = await read("?search=Lookup&fromDate=2030-05-08&toDate=2030-05-08");
   assert.deepEqual(page.items.map(({ id }: { id: number }) => id), [special.id, recurring.id, cancelled.id]);
+  assert.deepEqual(page.items.map(({ artistNames }: { artistNames: string[] }) => artistNames), [["Visible Artist"], [], []]);
   assert.equal((await read("?search=Lookup&toDate=2030-05-07")).pagination.totalItems, 0);
   const beyond = await read("?search=Lookup&page=4&pageSize=1");
   assert.deepEqual(beyond, { items: [], pagination: { page: 4, pageSize: 1, totalItems: 3, totalPages: 3 } });
@@ -91,6 +99,7 @@ test("public lookup hides drafts and reports real seat usage while old direct li
   assert.deepEqual(detail.availability, { capacity: 8, arrived: 3, held: 3, remaining: 2 });
   assert.equal(detail.bookingAllowed, true);
   assert.equal(detail.description, "Description at publication");
+  assert.equal(detail.venueName, "Lookup venue");
   assert.equal(detail.slots[0].content, "Visible Artist");
   assert.deepEqual(detail.slots[0].artists, ["Visible Artist"]);
   assert.doesNotMatch(JSON.stringify(detail), /Private name|revision|invitationId/);
@@ -101,6 +110,7 @@ test("public lookup hides drafts and reports real seat usage while old direct li
   const updating = await read(`/${special.id}`);
   assert.equal(updating.registrationClosedReason, "UPDATING");
   assert.deepEqual(updating.slots, []);
+  assert.deepEqual((await read("?search=Lookup%20100")).items[0].artistNames, []);
   assert.equal((await read("?search=Visible%20Artist")).items.length, 0);
 
   for (const id of [draft.id, privateCancellation.id, 99999]) {

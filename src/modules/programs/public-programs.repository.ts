@@ -48,6 +48,33 @@ export async function findPublicProgramPage(tx: Transaction, query: PublicProgra
   return { rows, total: Number(totals.total) };
 }
 
+const publicArtistAssignments = {
+  where: { status: "PARTICIPATING" },
+  orderBy: { artistId: "asc" },
+  select: { status: true, artist: { select: { stageName: true } } },
+} satisfies Prisma.ScheduleSlot$artistAssignmentsArgs;
+
+export async function findPublicProgramArtists(tx: Transaction, versionIds: number[]) {
+  if (!versionIds.length) return new Map<number, Set<string>>();
+
+  const slots = await tx.scheduleSlot.findMany({
+    where: { scheduleVersionId: { in: versionIds }, artistAssignments: { some: publicArtistAssignments.where } },
+    orderBy: [{ startsAt: "asc" }, { id: "asc" }],
+    select: { scheduleVersionId: true, artistAssignments: publicArtistAssignments },
+  });
+  const namesByVersion = new Map<number, Set<string>>();
+  for (const { scheduleVersionId, artistAssignments } of slots) {
+    const names = namesByVersion.get(scheduleVersionId) ?? new Set<string>();
+    for (const { artist } of artistAssignments) names.add(artist.stageName);
+    namesByVersion.set(scheduleVersionId, names);
+  }
+  return namesByVersion;
+}
+
+export function findPublicProgramVenue(tx: Transaction, areaId: number) {
+  return tx.serviceArea.findUnique({ where: { id: areaId }, select: { name: true } });
+}
+
 export function findPublicProgramDetail(tx: Transaction, id: number) {
   return tx.program.findFirst({
     where: { id, status: { in: ["PUBLISHED", "CANCELLED"] }, publishedScheduleVersionId: { not: null } },
@@ -59,11 +86,7 @@ export function findPublicProgramDetail(tx: Transaction, id: number) {
           orderBy: [{ startsAt: "asc" }, { id: "asc" }],
           select: {
             id: true, kind: true, stage: true, content: true, startsAt: true, endsAt: true,
-            artistAssignments: {
-              where: { status: "PARTICIPATING" },
-              orderBy: { artistId: "asc" },
-              select: { status: true, artist: { select: { stageName: true } } },
-            },
+            artistAssignments: publicArtistAssignments,
           },
         },
       } },

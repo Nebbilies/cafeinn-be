@@ -15,7 +15,11 @@ const summary = z.strictObject({
   bookingAllowed: z.boolean(), registrationClosedReason: z.enum(REGISTRATION_CLOSED_REASONS).nullable(),
   availability: z.strictObject({ capacity: count, arrived: count, held: count, remaining: count }).nullable(),
 });
+const listItem = summary.extend({
+  artistNames: z.array(z.string()).describe("Distinct performing stage names from the public schedule, in appearance order. Empty while updating or cancelled."),
+});
 const detail = summary.extend({
+  venueName: z.string().nullable().describe("Venue from the published program."),
   description: z.string(),
   slots: z.array(z.strictObject({
     id: resourceIdValue, kind: z.enum(ScheduleSlotKind), stage: z.string(), content: z.string().nullable(),
@@ -41,7 +45,7 @@ export const publicProgramPaths = {
     parameters: Object.entries({ ...publicProgramFilters, ...paginationParameters }).map(([name, value]) => ({
       name, in: "query", required: false, schema: schema(value, "input"),
     })),
-    responses: { 200: { description: "Filtered public programs", content: json(paginatedResponse(summary)) }, ...errors },
+    responses: { 200: { description: "Filtered public programs", content: json(paginatedResponse(listItem)) }, ...errors },
   } },
   [path + "/{programId}"]: { get: {
     ...publicOperation,

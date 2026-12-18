@@ -19,5 +19,8 @@ test("public program routes validate input and publish anonymous OpenAPI operati
     assert.deepEqual(docs.paths[route].get.security, []);
     assert.ok(docs.paths[route].get.responses["200"].content["application/json"].schema);
   }
+  const responseSchema = (route: string) => docs.paths[route].get.responses["200"].content["application/json"].schema;
+  assert.equal(responseSchema(path).properties.items.items.properties.artistNames.items.type, "string");
+  assert.equal(responseSchema(path + "/{programId}").properties.venueName.nullable, true);
   assert.equal((await fetch(base + "/api-docs/")).status, 200);
 });
