@@ -194,6 +194,22 @@ export function createDiningTableOrder(
   });
 }
 
+/** A takeaway order has neither a table nor a rental and is bound to the open shift. */
+export function createTakeawayOrder(
+  tx: Transaction,
+  input: { createdInShiftId: number },
+): Promise<{ id: number }> {
+  return tx.order.create({
+    data: {
+      createdInShiftId: input.createdInShiftId,
+      serviceType: "TAKEAWAY",
+      status: "OPEN",
+      totalAmount: 0,
+    },
+    select: { id: true },
+  });
+}
+
 export const orderItemSnapshotFields = {
   id: true,
   menuItemId: true,

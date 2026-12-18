@@ -66,6 +66,81 @@ function probeLockConflict(rentalId: number) {
 
 type HttpResult = Awaited<ReturnType<typeof requestJson>>;
 
+/** The ORDER_CREATED audit written for one order, parsed and attributed to its actor. */
+async function readCreatedAudit(orderId: number) {
+  const row = await db.auditLog.findFirstOrThrow({
+    where: {
+      action: "ORDER_CREATED",
+      entityKey: { path: "$.id", equals: orderId },
+    },
+    select: { employeeId: true, details: true },
+  });
+  return {
+    employeeId: row.employeeId,
+    details: auditOrderCreatedDetails.parse(row.details),
+  };
+}
+
+/**
+ * Both workers of one idempotent entry race must settle 201/200 on the same
+ * order: exactly one of them created it and the other replayed or reused it.
+ */
+function expectRacedEntries(left: HttpResult, right: HttpResult) {
+  assert.deepEqual(
+    [left.status, right.status].sort((firstStatus, secondStatus) => firstStatus - secondStatus),
+    [200, 201],
+  );
+  const entries = [left, right].map((response) =>
+    orderEntryOutput.parse(response.body),
+  );
+  assert.equal(entries[0].order.id, entries[1].order.id);
+  assert.equal(entries.filter((entry) => entry.created).length, 1);
+  return entries;
+}
+
+type GatedRace<T> = {
+  label: string;
+  arm: (tx: Transaction) => Transaction;
+  /** Resolves when the first worker holds the real database gate. */
+  firstReached: Promise<void>;
+  /** Resolves when the contender's gated statement really executed. */
+  contenderReached: Promise<void>;
+  release: () => void;
+  startFirst: () => Promise<T>;
+  startSecond: () => Promise<T>;
+};
+
+/**
+ * Starts the first worker, waits until it holds the real database gate, starts
+ * the contender, and proves the contender stays blocked while the gate is held.
+ * The gate is released in `finally`, so both workers are always settled even
+ * when the blocked assertion fails.
+ */
+async function raceGatedWorkers<T>(race: GatedRace<T>): Promise<[T, T]> {
+  let first: Promise<T> | undefined;
+  let second: Promise<T> | undefined;
+  try {
+    await withArmedTransactions(race.arm, async () => {
+      first = race.startFirst();
+      await waitForLockPoint(race.firstReached, first, `${race.label} first worker`);
+      second = race.startSecond();
+      const contender = await Promise.race([
+        race.contenderReached.then(() => "executed" as const),
+        delay(750, "blocked" as const, { ref: false }),
+      ]);
+      assert.equal(
+        contender,
+        "blocked",
+        `${race.label}: the contender must block on the database gate`,
+      );
+    });
+  } finally {
+    race.release();
+  }
+  if (!first || !second) throw new Error(`${race.label} workers were not started`);
+  return Promise.all([first, second]);
+}
+
 /**
  * Runs two dine-in entries for the same table with the first parked while it
  * holds the real `dining_tables` row lock. The contender signals in the `finally`
@@ -73,7 +148,7 @@ type HttpResult = Awaited<ReturnType<typeof requestJson>>;
  * through; the race below expects it not to fire while the first worker holds
  * the row, which proves server-side serialization rather than a timing gap.
  */
-async function raceDineInTableLock(
+function raceDineInTableLock(
   base: string,
   firstCookie: string,
   secondCookie: string,
@@ -119,30 +194,84 @@ async function raceDineInTableLock(
     });
   }
 
-  let first: Promise<HttpResult> | undefined;
-  let second: Promise<HttpResult> | undefined;
-  try {
-    await withArmedTransactions(armTableLock, async () => {
-      first = requestJson(base, "POST", "/api/v1/orders", firstCookie, body);
-      await waitForLockPoint(firstLocked, first, "first dine-in entry");
-      second = requestJson(base, "POST", "/api/v1/orders", secondCookie, body);
-      const contender = await Promise.race([
-        secondProbed.then(() => "executed" as const),
-        delay(750, "blocked" as const, { ref: false }),
-      ]);
-      assert.equal(
-        contender,
-        "blocked",
-        "the second dine-in entry must block on the dining table row lock",
-      );
+  return raceGatedWorkers({
+    label: "dine-in entry",
+    arm: armTableLock,
+    firstReached: firstLocked,
+    contenderReached: secondProbed,
+    release: releaseFirst,
+    startFirst: () =>
+      requestJson(base, "POST", "/api/v1/orders", firstCookie, body),
+    startSecond: () =>
+      requestJson(base, "POST", "/api/v1/orders", secondCookie, body),
+  }).then(([first, second]) => {
+    assert.equal(matchedLocks, 2, "both workers must pass the real table lock");
+    return { first, second };
+  });
+}
+
+type KeyInsertGate = ReturnType<typeof createKeyInsertGate>;
+
+/**
+ * Gates the first `order_idempotency_keys` insert so a takeaway race can prove
+ * that the second submission blocks on the unique request key itself: the first
+ * worker holds its uncommitted key row, and the contender only completes once
+ * the database rejects its duplicate insert.
+ */
+function createKeyInsertGate() {
+  let matched = 0;
+  let signalFirst!: () => void;
+  const firstReached = new Promise<void>((resolve) => {
+    signalFirst = resolve;
+  });
+  let releaseGate!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseGate = resolve;
+  });
+  let signalContender!: () => void;
+  const contenderReached = new Promise<void>((resolve) => {
+    signalContender = resolve;
+  });
+
+  function gatedCreate(run: () => Promise<unknown>): Promise<unknown> {
+    matched += 1;
+    if (matched > 1) return run().finally(() => signalContender());
+    return run().then(async (row) => {
+      signalFirst();
+      await gate;
+      return row;
     });
-  } finally {
-    releaseFirst();
   }
-  if (!first || !second) throw new Error("dine-in workers were not started");
-  assert.equal(matchedLocks, 2, "both workers must pass the real table lock");
-  const [firstResult, secondResult] = await Promise.all([first, second]);
-  return { first: firstResult, second: secondResult };
+
+  function arm(tx: Transaction): Transaction {
+    return new Proxy(tx, {
+      get(target, prop, receiver) {
+        const value: unknown = Reflect.get(target, prop, receiver);
+        if (prop !== "orderIdempotencyKey") return value;
+        const delegate = value as Transaction["orderIdempotencyKey"];
+        const create = delegate.create as unknown as (
+          ...args: unknown[]
+        ) => Promise<unknown>;
+        return new Proxy(delegate, {
+          get(model, modelProp, modelReceiver) {
+            if (modelProp !== "create") {
+              return Reflect.get(model, modelProp, modelReceiver);
+            }
+            return (args: unknown) =>
+              gatedCreate(() => Reflect.apply(create, model, [args]));
+          },
+        });
+      },
+    });
+  }
+
+  return {
+    arm,
+    firstReached,
+    contenderReached,
+    release: () => releaseGate(),
+    matched: () => matched,
+  };
 }
 
 /** A menu item that cannot be sold must roll back the whole entry and write nothing. */
@@ -836,15 +965,9 @@ test("POS order foundation on isolated MySQL", async (context) => {
     });
     assert.equal(occupied.occupancy, "OCCUPIED");
 
-    const createdAudit = await db.auditLog.findFirstOrThrow({
-      where: {
-        action: "ORDER_CREATED",
-        entityKey: { path: "$.id", equals: entry.order.id },
-      },
-      select: { employeeId: true, details: true },
-    });
+    const createdAudit = await readCreatedAudit(entry.order.id);
     assert.equal(createdAudit.employeeId, staffAccounts.cashier.id);
-    const createdDetails = auditOrderCreatedDetails.parse(createdAudit.details);
+    const createdDetails = createdAudit.details;
     assert.equal(createdDetails.serviceType, "DINE_IN");
     assert.equal(createdDetails.diningTableId, table.id);
     assert.equal(createdDetails.createdInShiftId, base.shift.id);
@@ -1081,15 +1204,7 @@ test("POS order foundation on isolated MySQL", async (context) => {
       requestJson(http, "POST", "/api/v1/orders", viewer.cookie, body),
       requestJson(http, "POST", "/api/v1/orders", viewer.cookie, body),
     ]);
-    assert.deepEqual(
-      [left.status, right.status].sort((a, b) => a - b),
-      [200, 201],
-    );
-    const entries = [left, right].map((response) =>
-      orderEntryOutput.parse(response.body),
-    );
-    assert.equal(entries[0].order.id, entries[1].order.id);
-    assert.equal(entries.filter((entry) => entry.created).length, 1);
+    const entries = expectRacedEntries(left, right);
     assert.equal(
       await db.order.count({
         where: { diningTableId: table.id, status: "OPEN" },
@@ -1254,5 +1369,381 @@ test("POS order foundation on isolated MySQL", async (context) => {
         "VACANT",
       );
     }
+  });
+
+  await context.test("study-room entry attaches an order to the active rental and feeds the preparation queue", async () => {
+    const room = await seedRoom(db, "S01", "POS study room");
+    const rental = await seedRental(db, {
+      roomId: room.id,
+      checkedInAt: addHours(POS_NOON, 40),
+    });
+    const response = await requestJson(http, "POST", "/api/v1/orders", viewer.cookie, {
+      serviceType: "STUDY_ROOM",
+      roomRentalId: rental.id,
+      lines: [{ menuItemId: base.menuItem.id, quantity: 2, notes: "no ice" }],
+    });
+    assert.equal(response.status, 201);
+    const entry = orderEntryOutput.parse(response.body);
+    assert.equal(entry.created, true);
+    assert.equal(entry.order.serviceType, "STUDY_ROOM");
+    assert.equal(entry.order.diningTableId, null);
+    assert.equal(entry.order.roomRentalId, rental.id);
+    assert.equal(entry.order.createdInShiftId, base.shift.id);
+    assert.equal(entry.order.itemsAmount, 50_000);
+    assert.equal(entry.order.totalAmount, 50_000);
+    assert.equal(entry.order.items[0].status, "PENDING");
+
+    const stayed = await db.roomRental.findUniqueOrThrow({
+      where: { id: rental.id },
+    });
+    assert.equal(stayed.checkedOutAt, null, "order entry must never check the rental out");
+
+    const createdAudit = await readCreatedAudit(entry.order.id);
+    assert.equal(createdAudit.employeeId, staffAccounts.cashier.id);
+    const createdDetails = createdAudit.details;
+    assert.equal(createdDetails.serviceType, "STUDY_ROOM");
+    assert.equal(createdDetails.roomRentalId, rental.id);
+    assert.equal(createdDetails.createdInShiftId, base.shift.id);
+
+    const preparation = await requestJson(
+      http,
+      "GET",
+      `/api/v1/preparation-queue/${entry.order.id}`,
+      viewer.cookie,
+    );
+    assert.equal(preparation.status, 200);
+    assert.equal(preparation.body.location, `${room.code} · ${room.name}`);
+    assert.equal(preparation.body.pendingUnits, 2);
+    assert.equal(preparation.body.items[0].id, entry.order.items[0].id);
+
+    const added = await requestJson(http, "POST", "/api/v1/orders", viewer.cookie, {
+      serviceType: "STUDY_ROOM",
+      roomRentalId: rental.id,
+      lines: [{ menuItemId: base.menuItem.id, quantity: 1 }],
+    });
+    assert.equal(added.status, 200);
+    const addition = orderEntryOutput.parse(added.body);
+    assert.equal(addition.created, false);
+    assert.equal(addition.order.id, entry.order.id);
+    assert.deepEqual(
+      addition.order.items.map((item) => item.quantity),
+      [2, 1],
+    );
+    assert.equal(addition.order.itemsAmount, 75_000);
+    assert.equal(addition.order.totalAmount, 75_000);
+    assert.equal(
+      await db.order.count({ where: { roomRentalId: rental.id, status: "OPEN" } }),
+      1,
+    );
+    assert.equal(
+      await db.auditLog.count({
+        where: {
+          action: "ORDER_ITEMS_CHANGED",
+          entityKey: { path: "$.id", equals: entry.order.id },
+        },
+      }),
+      2,
+    );
+  });
+
+  await context.test("study-room entry rejects a missing or checked-out rental without writing", async () => {
+    const ordersBefore = await db.order.count();
+
+    const missing = await requestJson(http, "POST", "/api/v1/orders", viewer.cookie, {
+      serviceType: "STUDY_ROOM",
+      roomRentalId: 9_999_999,
+    });
+    assert.equal(missing.status, 404);
+    assert.equal(missing.body.error.code, "RENTAL_NOT_FOUND");
+
+    const room = await seedRoom(db, "S02", "POS closed room");
+    const checkedOut = await seedRental(db, {
+      roomId: room.id,
+      checkedInAt: addHours(POS_NOON, 50),
+      checkedOutAt: addHours(POS_NOON, 51),
+      amount: 50_000,
+    });
+    const closed = await requestJson(http, "POST", "/api/v1/orders", viewer.cookie, {
+      serviceType: "STUDY_ROOM",
+      roomRentalId: checkedOut.id,
+    });
+    assert.equal(closed.status, 409);
+    assert.equal(closed.body.error.code, "RENTAL_NOT_IN_USE");
+
+    assert.equal(await db.order.count(), ordersBefore);
+  });
+
+  await context.test("study-room entry resolves a transfer chain to one open order", async () => {
+    const fromRoom = await seedRoom(db, "S03", "POS transfer from");
+    const toRoom = await seedRoom(db, "S04", "POS transfer to");
+    const chainFrom = await seedRental(db, {
+      roomId: fromRoom.id,
+      checkedInAt: addHours(POS_NOON, 60),
+      checkedOutAt: addHours(POS_NOON, 61),
+      amount: 50_000,
+    });
+    const chainTo = await seedRental(db, {
+      roomId: toRoom.id,
+      checkedInAt: addHours(POS_NOON, 61),
+    });
+    await db.auditLog.create({
+      data: {
+        action: "ROOM_MOVED",
+        entityType: "RoomRental",
+        entityKey: { id: chainTo.id },
+        details: { oldRentalId: chainFrom.id, newRentalId: chainTo.id },
+      },
+    });
+
+    const first = await requestJson(http, "POST", "/api/v1/orders", viewer.cookie, {
+      serviceType: "STUDY_ROOM",
+      roomRentalId: chainFrom.id,
+      lines: [{ menuItemId: base.menuItem.id, quantity: 1 }],
+    });
+    assert.equal(first.status, 201);
+    const firstEntry = orderEntryOutput.parse(first.body);
+    assert.equal(
+      firstEntry.order.roomRentalId,
+      chainTo.id,
+      "a new order binds to the current rental of the chain",
+    );
+
+    const second = await requestJson(http, "POST", "/api/v1/orders", viewer.cookie, {
+      serviceType: "STUDY_ROOM",
+      roomRentalId: chainTo.id,
+      lines: [{ menuItemId: base.menuItem.id, quantity: 1 }],
+    });
+    assert.equal(second.status, 200);
+    const secondEntry = orderEntryOutput.parse(second.body);
+    assert.equal(secondEntry.created, false);
+    assert.equal(secondEntry.order.id, firstEntry.order.id);
+    assert.equal(
+      await db.order.count({
+        where: { roomRentalId: { in: [chainFrom.id, chainTo.id] }, status: "OPEN" },
+      }),
+      1,
+    );
+  });
+
+  await context.test("a paid study-room order is never modified and the next round opens a new order", async () => {
+    const room = await seedRoom(db, "S05", "POS paid room");
+    const rental = await seedRental(db, {
+      roomId: room.id,
+      checkedInAt: addHours(POS_NOON, 70),
+    });
+    const first = await requestJson(http, "POST", "/api/v1/orders", viewer.cookie, {
+      serviceType: "STUDY_ROOM",
+      roomRentalId: rental.id,
+      lines: [{ menuItemId: base.menuItem.id, quantity: 1 }],
+    });
+    assert.equal(first.status, 201);
+    const paidId = orderEntryOutput.parse(first.body).order.id;
+    await db.order.update({ where: { id: paidId }, data: { status: "PAID" } });
+
+    const second = await requestJson(http, "POST", "/api/v1/orders", viewer.cookie, {
+      serviceType: "STUDY_ROOM",
+      roomRentalId: rental.id,
+      lines: [],
+    });
+    assert.equal(second.status, 201);
+    const nextEntry = orderEntryOutput.parse(second.body);
+    assert.equal(nextEntry.created, true);
+    assert.notEqual(nextEntry.order.id, paidId);
+    assert.equal(nextEntry.order.status, "OPEN");
+    assert.equal(nextEntry.order.roomRentalId, rental.id);
+
+    const paid = await db.order.findUniqueOrThrow({ where: { id: paidId } });
+    assert.equal(paid.status, "PAID");
+    assert.equal(paid.totalAmount, 25_000);
+    assert.deepEqual(
+      await db.order.findMany({
+        where: { roomRentalId: rental.id, status: "OPEN" },
+        select: { id: true },
+      }),
+      [{ id: nextEntry.order.id }],
+    );
+  });
+
+  await context.test("a zero-item study-room order is valid", async () => {
+    const room = await seedRoom(db, "S06", "POS empty room");
+    const rental = await seedRental(db, {
+      roomId: room.id,
+      checkedInAt: addHours(POS_NOON, 80),
+    });
+    const response = await requestJson(http, "POST", "/api/v1/orders", viewer.cookie, {
+      serviceType: "STUDY_ROOM",
+      roomRentalId: rental.id,
+      lines: [],
+    });
+    assert.equal(response.status, 201);
+    const entry = orderEntryOutput.parse(response.body);
+    assert.deepEqual(entry.order.items, []);
+    assert.equal(entry.order.itemsAmount, 0);
+    assert.equal(entry.order.roomCharge, 0);
+    assert.equal(entry.order.totalAmount, 0);
+    assert.equal(entry.order.roomRentalId, rental.id);
+  });
+
+  await context.test("study-room entry replays a request key and conflicts on a changed payload", async () => {
+    const room = await seedRoom(db, "S07", "POS replay room");
+    const rental = await seedRental(db, {
+      roomId: room.id,
+      checkedInAt: addHours(POS_NOON, 90),
+    });
+    const body = {
+      serviceType: "STUDY_ROOM",
+      roomRentalId: rental.id,
+      lines: [{ menuItemId: base.menuItem.id, quantity: 1 }],
+      requestId: "study-replay-0001",
+    };
+    const first = await requestJson(http, "POST", "/api/v1/orders", viewer.cookie, body);
+    assert.equal(first.status, 201);
+    const firstEntry = orderEntryOutput.parse(first.body);
+
+    const replay = await requestJson(http, "POST", "/api/v1/orders", viewer.cookie, body);
+    assert.equal(replay.status, 200);
+    const replayEntry = orderEntryOutput.parse(replay.body);
+    assert.equal(replayEntry.created, false);
+    assert.equal(replayEntry.order.id, firstEntry.order.id);
+    assert.equal(replayEntry.order.items.length, 1);
+
+    const conflict = await requestJson(http, "POST", "/api/v1/orders", viewer.cookie, {
+      ...body,
+      lines: [{ menuItemId: base.menuItem.id, quantity: 2 }],
+    });
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.body.error.code, "ORDER_REQUEST_CONFLICT");
+    assert.equal(
+      await db.orderItem.count({ where: { orderId: firstEntry.order.id } }),
+      1,
+    );
+  });
+
+  await context.test("concurrent study-room submissions produce one open order", async () => {
+    const room = await seedRoom(db, "S08", "POS race room");
+    const rental = await seedRental(db, {
+      roomId: room.id,
+      checkedInAt: addHours(POS_NOON, 100),
+    });
+    const body = {
+      serviceType: "STUDY_ROOM",
+      roomRentalId: rental.id,
+      lines: [{ menuItemId: base.menuItem.id, quantity: 1 }],
+    };
+    const [left, right] = await Promise.all([
+      requestJson(http, "POST", "/api/v1/orders", viewer.cookie, body),
+      requestJson(http, "POST", "/api/v1/orders", secondViewer.cookie, body),
+    ]);
+    const entries = expectRacedEntries(left, right);
+    assert.equal(await db.order.count({ where: { roomRentalId: rental.id } }), 1);
+    assert.equal(
+      await db.orderItem.count({ where: { orderId: entries[0].order.id } }),
+      2,
+    );
+  });
+
+  await context.test("takeaway entry creates a standalone order without a table or rental", async () => {
+    const response = await requestJson(http, "POST", "/api/v1/orders", viewer.cookie, {
+      serviceType: "TAKEAWAY",
+      lines: [{ menuItemId: base.menuItem.id, quantity: 3 }],
+      requestId: "takeaway-create-0001",
+    });
+    assert.equal(response.status, 201);
+    const entry = orderEntryOutput.parse(response.body);
+    assert.equal(entry.created, true);
+    assert.equal(entry.order.serviceType, "TAKEAWAY");
+    assert.equal(entry.order.diningTableId, null);
+    assert.equal(entry.order.roomRentalId, null);
+    assert.equal(entry.order.createdInShiftId, base.shift.id);
+    assert.equal(entry.order.itemsAmount, 75_000);
+    assert.equal(entry.order.totalAmount, 75_000);
+
+    const createdAudit = await readCreatedAudit(entry.order.id);
+    const createdDetails = createdAudit.details;
+    assert.equal(createdDetails.serviceType, "TAKEAWAY");
+    assert.equal(createdDetails.createdInShiftId, base.shift.id);
+
+    const next = await requestJson(http, "POST", "/api/v1/orders", viewer.cookie, {
+      serviceType: "TAKEAWAY",
+      lines: [],
+      requestId: "takeaway-create-0002",
+    });
+    assert.equal(next.status, 201);
+    assert.notEqual(
+      orderEntryOutput.parse(next.body).order.id,
+      entry.order.id,
+      "every distinct request key is a new takeaway order",
+    );
+  });
+
+  await context.test("takeaway entry replays a request key and conflicts on a changed payload", async () => {
+    const body = {
+      serviceType: "TAKEAWAY",
+      lines: [{ menuItemId: base.menuItem.id, quantity: 1 }],
+      requestId: "takeaway-replay-0001",
+    };
+    const first = await requestJson(http, "POST", "/api/v1/orders", viewer.cookie, body);
+    assert.equal(first.status, 201);
+    const firstEntry = orderEntryOutput.parse(first.body);
+
+    const replay = await requestJson(http, "POST", "/api/v1/orders", viewer.cookie, body);
+    assert.equal(replay.status, 200);
+    const replayEntry = orderEntryOutput.parse(replay.body);
+    assert.equal(replayEntry.created, false);
+    assert.equal(replayEntry.order.id, firstEntry.order.id);
+    assert.equal(replayEntry.order.items.length, 1);
+    assert.equal(replayEntry.order.totalAmount, 25_000);
+
+    const conflict = await requestJson(http, "POST", "/api/v1/orders", viewer.cookie, {
+      ...body,
+      lines: [{ menuItemId: base.menuItem.id, quantity: 2 }],
+    });
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.body.error.code, "ORDER_REQUEST_CONFLICT");
+    assert.equal(
+      await db.orderItem.count({ where: { orderId: firstEntry.order.id } }),
+      1,
+    );
+    assert.equal(
+      await db.orderIdempotencyKey.count({
+        where: { scope: "ORDER_ENTRY", requestKey: "takeaway-replay-0001" },
+      }),
+      1,
+    );
+  });
+
+  await context.test("concurrent takeaway double submits create exactly one order", async () => {
+    const gate: KeyInsertGate = createKeyInsertGate();
+    const body = {
+      serviceType: "TAKEAWAY",
+      lines: [],
+      requestId: "takeaway-race-0001",
+    };
+    const ordersBefore = await db.order.count();
+    const [first, second] = await raceGatedWorkers({
+      label: "takeaway double submit",
+      arm: gate.arm,
+      firstReached: gate.firstReached,
+      contenderReached: gate.contenderReached,
+      release: gate.release,
+      startFirst: () =>
+        requestJson(http, "POST", "/api/v1/orders", viewer.cookie, body),
+      startSecond: () =>
+        requestJson(http, "POST", "/api/v1/orders", secondViewer.cookie, body),
+    });
+    assert.equal(
+      gate.matched(),
+      2,
+      "both workers must reach the idempotency key insert",
+    );
+    const entries = expectRacedEntries(first, second);
+    assert.equal(entries[0].order.serviceType, "TAKEAWAY");
+    assert.equal(await db.order.count(), ordersBefore + 1);
+    assert.equal(
+      await db.orderIdempotencyKey.count({
+        where: { scope: "ORDER_ENTRY", requestKey: "takeaway-race-0001" },
+      }),
+      1,
+    );
   });
 });

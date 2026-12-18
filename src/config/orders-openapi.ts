@@ -78,18 +78,22 @@ const contextDescription =
 const orderEntryOperation = {
   tags,
   security,
-  summary: "Enter a dine-in order at the counter",
+  summary: "Enter a counter order for dine-in, study-room, or takeaway service",
   description:
-    `Enters one counter order for a dining table during an open cashier shift. The request locks the table, asserts the table and its area are live and ACTIVE, ` +
-    `and occupies the table before any order write. Consecutive requests for the same table reuse its existing OPEN order and insert each provided line as a new OrderItem row; ` +
-    `after the prior order is PAID, a new OPEN order starts without modifying the paid order. The table is never released by order entry. ` +
+    `Enters one counter order during an open cashier shift for exactly one of three service contexts. ` +
+    `DINE_IN requires diningTableId and no roomRentalId: the request locks the table, asserts the table and its area are live and ACTIVE, ` +
+    `and occupies the table before any order write. STUDY_ROOM requires roomRentalId and no diningTableId: the request locks the active rental, ` +
+    `follows its room-transfer chain, and never checks the rental out. TAKEAWAY accepts neither context identifier and always creates a new order. ` +
+    `Consecutive DINE_IN requests for the same table and STUDY_ROOM requests for the same rental chain reuse the existing OPEN order and insert each provided line ` +
+    `as a new OrderItem row; after the prior order is PAID, a new OPEN order starts without modifying the paid order, and no table or rental is ever released by order entry. ` +
     `Every provided menu item is validated and locked through the menu seam, so an item that is out of stock, discontinued, or deleted rolls the whole request back as ` +
     `409 MENU_ITEM_UNAVAILABLE, and each new line snapshots the current unit price. The order total is recomputed from its items, assigned event surcharges, and room charges. ` +
     `Order creation is audited as ORDER_CREATED and each add-on round as ORDER_ITEMS_CHANGED with before/after line details. ` +
-    `An empty lines array creates a valid fee-only order. ` +
+    `An empty lines array is valid, so a fee-only, room-only, or takeaway-only order needs no menu line. ` +
     `A client requestId makes the write idempotent: replaying the same requestId and payload returns the original order with created false and adds no lines, while reusing the requestId ` +
-    `with a different payload answers 409 ORDER_REQUEST_CONFLICT. Concurrent identical submissions resolve on the database idempotency key, never on a session lock. ` +
-    `New lines immediately appear in the preparation queue with their own createdAt wait clock. ` +
+    `with a different payload answers 409 ORDER_REQUEST_CONFLICT. TAKEAWAY requires requestId, and identical takeaway double submits resolve on the database idempotency key, ` +
+    `so exactly one order is created and returned without taking an exclusive lock on the cashier shift. ` +
+    `New lines immediately appear in the preparation queue with their own createdAt wait clock, under the dining table code or the room code of the rental chain. ` +
     `Responds 201 when this request created the order and 200 when it reused an open order or replayed the request. Requires ${ORDERS_MANAGE_PERMISSION}.`,
   requestBody: {
     required: true,
@@ -98,33 +102,34 @@ const orderEntryOperation = {
   responses: {
     "201": {
       description:
-        "A new OPEN order was created for the dining table with the requested lines.",
+        "A new OPEN order was created for the service context with the requested lines.",
       content: jsonContent(orderEntryOutput),
     },
     "200": {
       description:
-        "The dining table's existing OPEN order was reused, or an identical requestId replayed the original response.",
+        "The context's existing OPEN order was reused, or an identical requestId replayed the original response.",
       content: jsonContent(orderEntryOutput),
     },
     "400": {
       description:
-        "INVALID_INPUT. The body is not a DINE_IN entry with a positive diningTableId, no roomRentalId, lines of positive 16-bit integer quantities, and notes up to 255 characters.",
+        "INVALID_INPUT. The body is not one valid service variant: DINE_IN with a positive diningTableId and no roomRentalId, STUDY_ROOM with a positive roomRentalId and no diningTableId, or TAKEAWAY with a required non-empty requestId and neither context identifier. Lines need positive 16-bit integer quantities and notes up to 255 characters.",
       content: errorContent,
     },
     "401": unauthorized,
     "403": forbiddenWrite,
     "404": {
-      description: "TABLE_NOT_FOUND. The dining table does not exist or is soft-deleted.",
+      description:
+        "TABLE_NOT_FOUND when the dining table does not exist or is soft-deleted, or RENTAL_NOT_FOUND when the study-room rental does not exist.",
       content: errorContent,
     },
     "409": {
       description:
-        "SHIFT_NOT_OPEN when no cashier shift is open, MENU_ITEM_UNAVAILABLE when a requested item cannot be sold, or ORDER_REQUEST_CONFLICT when the requestId already holds a different payload.",
+        "SHIFT_NOT_OPEN when no cashier shift is open, MENU_ITEM_UNAVAILABLE when a requested item cannot be sold, RENTAL_NOT_IN_USE when the study-room rental is already checked out, or ORDER_REQUEST_CONFLICT when the requestId already holds a different payload.",
       content: errorContent,
     },
     "422": {
       description:
-        "TABLE_UNAVAILABLE when the dining table is not ACTIVE, or AREA_UNAVAILABLE when its service area is inactive or soft-deleted.",
+        "TABLE_UNAVAILABLE when the dining table is not ACTIVE, or AREA_UNAVAILABLE when its service area is inactive or soft-deleted. Only DINE_IN entry evaluates table availability.",
       content: errorContent,
     },
     "500": internalError,

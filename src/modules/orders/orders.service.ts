@@ -2,10 +2,14 @@ import { createHash } from "node:crypto";
 import { ApiError } from "../../common/api-error.ts";
 import { audit } from "../../common/audit/audit.ts";
 import { transaction, type Transaction } from "../../database/transaction.ts";
+import type { OrderServiceType } from "../../generated/prisma/enums.ts";
 import { Prisma } from "../../generated/prisma/client.ts";
 import { authorize } from "../auth/auth.service.ts";
 import { resolveOrderMenuItems } from "../menu/menu.public.ts";
-import { readRentalChainIds } from "../rentals/rentals.public.ts";
+import {
+  lockActiveRental,
+  readRentalChainIds,
+} from "../rentals/rentals.public.ts";
 import { requireOpenShift } from "../shifts/shifts.public.ts";
 import {
   assertTableServiceable,
@@ -24,6 +28,8 @@ import {
   createDiningTableOrder,
   createOrderEntryKey,
   createOrderItems,
+  createRoomChargeOrder,
+  createTakeawayOrder,
   findOpenOrderForDiningTable,
   findOpenOrderForRentalChain,
   findOrderDetail,
@@ -36,6 +42,8 @@ import type {
   OpenOrderQuery,
   OrderEntryInput,
   OrderLineInput,
+  StudyRoomOrderEntry,
+  TakeawayOrderEntry,
 } from "./orders.schema.ts";
 
 /**
@@ -88,7 +96,10 @@ function entryContextPayload(input: OrderEntryInput): Record<string, number> {
   if (input.serviceType === "DINE_IN") {
     return { diningTableId: input.diningTableId };
   }
-  throw new Error(`Unsupported order service type: ${input.serviceType}`);
+  if (input.serviceType === "STUDY_ROOM") {
+    return { roomRentalId: input.roomRentalId };
+  }
+  return {};
 }
 
 /**
@@ -167,6 +178,89 @@ function auditedLines(lines: readonly OrderItemSnapshot[]) {
   }));
 }
 
+/** Current menu price of every requested line, locked and validated through the menu seam. */
+async function resolveEntryPrices(
+  tx: Transaction,
+  lines: readonly OrderLineInput[],
+) {
+  const prices = await resolveOrderMenuItems(
+    tx,
+    lines.map((line) => line.menuItemId),
+  );
+  return new Map(
+    prices.map(({ menuItemId, unitPrice }) => [menuItemId, unitPrice]),
+  );
+}
+
+/**
+ * Claim the client request key before the context write. The unique
+ * `(scope, request_key)` row is what serializes identical submissions, so a
+ * concurrent double submit resolves on the database key instead of on a shift or
+ * table lock.
+ */
+function claimEntryKey(
+  tx: Transaction,
+  requestId: string | undefined,
+  fingerprint: string,
+) {
+  if (requestId === undefined) return null;
+  return createOrderEntryKey(tx, {
+    scope: ORDER_ENTRY_SCOPE,
+    requestKey: requestId,
+    requestFingerprint: fingerprint,
+  });
+}
+
+/** Details of a created order name the service context that owns it. */
+type OrderCreationContext = {
+  serviceType: OrderServiceType;
+  createdInShiftId: number;
+  diningTableId?: number;
+  roomRentalId?: number;
+};
+
+function recordOrderCreated(
+  tx: Transaction,
+  employeeId: number,
+  orderId: number,
+  context: OrderCreationContext,
+) {
+  return audit(tx, {
+    action: "ORDER_CREATED",
+    entityType: ORDER_ENTITY_TYPE,
+    entityKey: { id: orderId },
+    employeeId,
+    details: { orderId, ...context },
+  });
+}
+
+/** Insert this round's lines, then persist the recomputed three-source total. */
+async function applyEntryLines(
+  tx: Transaction,
+  employeeId: number,
+  orderId: number,
+  lines: readonly OrderLineInput[],
+  priceByItemId: ReadonlyMap<number, number>,
+) {
+  if (lines.length > 0) {
+    await addOrderLines(tx, employeeId, orderId, lines, priceByItemId);
+  }
+  await recalculateOrderTotal(tx, orderId);
+}
+
+/** Attach the committed order to its request key and present the entry result. */
+async function completeEntry(
+  tx: Transaction,
+  orderId: number,
+  created: boolean,
+  entryKey: { id: number } | null,
+) {
+  if (entryKey !== null) {
+    await attachOrderEntryKeyOrder(tx, entryKey.id, orderId);
+  }
+  return presentEntryResult(tx, orderId, created);
+}
+
 /**
  * Insert an add-on round as new rows, then audit the whole line set before and
  * after so a reviewer can see exactly which lines the request added.
@@ -220,21 +314,8 @@ async function createDineInEntry(
   shiftId: number,
   fingerprint: string,
 ) {
-  const prices = await resolveOrderMenuItems(
-    tx,
-    input.lines.map((line) => line.menuItemId),
-  );
-  const priceByItemId = new Map(
-    prices.map(({ menuItemId, unitPrice }) => [menuItemId, unitPrice]),
-  );
-  const entryKey =
-    input.requestId === undefined
-      ? null
-      : await createOrderEntryKey(tx, {
-          scope: ORDER_ENTRY_SCOPE,
-          requestKey: input.requestId,
-          requestFingerprint: fingerprint,
-        });
+  const priceByItemId = await resolveEntryPrices(tx, input.lines);
+  const entryKey = await claimEntryKey(tx, input.requestId, fingerprint);
 
   const table = await lockTableContext(tx, input.diningTableId);
   assertTableServiceable(table);
@@ -250,27 +331,77 @@ async function createDineInEntry(
     });
     orderId = order.id;
     created = true;
-    await audit(tx, {
-      action: "ORDER_CREATED",
-      entityType: ORDER_ENTITY_TYPE,
-      entityKey: { id: orderId },
-      employeeId,
-      details: {
-        orderId,
-        serviceType: input.serviceType,
-        diningTableId: input.diningTableId,
-        createdInShiftId: shiftId,
-      },
+    await recordOrderCreated(tx, employeeId, orderId, {
+      serviceType: input.serviceType,
+      diningTableId: input.diningTableId,
+      createdInShiftId: shiftId,
     });
   }
-  if (input.lines.length > 0) {
-    await addOrderLines(tx, employeeId, orderId, input.lines, priceByItemId);
+  await applyEntryLines(tx, employeeId, orderId, input.lines, priceByItemId);
+  return completeEntry(tx, orderId, created, entryKey);
+}
+
+/**
+ * Enter one study-room round. The active rental row is locked first, so
+ * concurrent submissions for the same stay serialize and reuse one OPEN order
+ * across the rental transfer chain. The rental is never checked out here, and a
+ * prior PAID order stays untouched while a new OPEN order starts for the
+ * current stay.
+ */
+async function createStudyRoomEntry(
+  tx: Transaction,
+  employeeId: number,
+  input: StudyRoomOrderEntry,
+  shiftId: number,
+  fingerprint: string,
+) {
+  const priceByItemId = await resolveEntryPrices(tx, input.lines);
+  const entryKey = await claimEntryKey(tx, input.requestId, fingerprint);
+
+  const rental = await lockActiveRental(tx, input.roomRentalId);
+  const openOrder = await findOpenOrderForRentalChain(tx, rental.chainIds);
+  let orderId = openOrder?.id;
+  let created = false;
+  if (orderId === undefined) {
+    const order = await createRoomChargeOrder(tx, {
+      createdInShiftId: shiftId,
+      roomRentalId: rental.id,
+    });
+    orderId = order.id;
+    created = true;
+    await recordOrderCreated(tx, employeeId, orderId, {
+      serviceType: input.serviceType,
+      roomRentalId: rental.id,
+      createdInShiftId: shiftId,
+    });
   }
-  await recalculateOrderTotal(tx, orderId);
-  if (entryKey !== null) {
-    await attachOrderEntryKeyOrder(tx, entryKey.id, orderId);
-  }
-  return presentEntryResult(tx, orderId, created);
+  await applyEntryLines(tx, employeeId, orderId, input.lines, priceByItemId);
+  return completeEntry(tx, orderId, created, entryKey);
+}
+
+/**
+ * Enter one takeaway order. There is no table or rental context to lock, so the
+ * claimed request key is the only serialization point: a concurrent identical
+ * submit blocks on its unique row, loses the insert, and replays the committed
+ * order from a fresh transaction.
+ */
+async function createTakeawayEntry(
+  tx: Transaction,
+  employeeId: number,
+  input: TakeawayOrderEntry,
+  shiftId: number,
+  fingerprint: string,
+) {
+  const priceByItemId = await resolveEntryPrices(tx, input.lines);
+  const entryKey = await claimEntryKey(tx, input.requestId, fingerprint);
+
+  const order = await createTakeawayOrder(tx, { createdInShiftId: shiftId });
+  await recordOrderCreated(tx, employeeId, order.id, {
+    serviceType: input.serviceType,
+    createdInShiftId: shiftId,
+  });
+  await applyEntryLines(tx, employeeId, order.id, input.lines, priceByItemId);
+  return completeEntry(tx, order.id, true, entryKey);
 }
 
 async function createOrderEntry(
@@ -288,7 +419,10 @@ async function createOrderEntry(
   if (input.serviceType === "DINE_IN") {
     return createDineInEntry(tx, actor.id, input, shift.id, fingerprint);
   }
-  throw new Error(`Unsupported order service type: ${input.serviceType}`);
+  if (input.serviceType === "STUDY_ROOM") {
+    return createStudyRoomEntry(tx, actor.id, input, shift.id, fingerprint);
+  }
+  return createTakeawayEntry(tx, actor.id, input, shift.id, fingerprint);
 }
 
 async function replayCommittedEntry(

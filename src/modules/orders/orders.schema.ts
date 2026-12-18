@@ -92,11 +92,8 @@ export const orderLineInput = z.strictObject({
   notes: z.string().max(MAX_ORDER_NOTE_LENGTH).nullable().optional(),
 });
 
-const requestKey = z
-  .string()
-  .min(1)
-  .max(MAX_ORDER_REQUEST_KEY_LENGTH)
-  .optional();
+const requestKeyValue = z.string().min(1).max(MAX_ORDER_REQUEST_KEY_LENGTH);
+const requestKey = requestKeyValue.optional();
 
 /**
  * A dine-in entry needs a dining table and no rental. The strict object rejects a
@@ -111,13 +108,37 @@ const dineInOrderEntry = z.strictObject({
 });
 
 /**
+ * A study-room entry attaches to an active rental and no dining table. The strict
+ * object rejects a supplied `diningTableId`, so a room order can never occupy a
+ * floor table, while an empty `lines` array still creates a valid room-only order.
+ */
+const studyRoomOrderEntry = z.strictObject({
+  serviceType: z.literal("STUDY_ROOM"),
+  roomRentalId: id,
+  lines: z.array(orderLineInput).default([]),
+  requestId: requestKey,
+});
+
+/**
+ * A takeaway entry has no service context, so the strict object rejects both
+ * context identifiers, and it always carries a client request key, because that
+ * key is the only thing that separates a double submit from a second order.
+ */
+const takeawayOrderEntry = z.strictObject({
+  serviceType: z.literal("TAKEAWAY"),
+  lines: z.array(orderLineInput).default([]),
+  requestId: requestKeyValue,
+});
+
+/**
  * Order-entry input is a discriminated union on `serviceType`, so each service
- * context declares exactly the context fields it requires. Study-room and
- * takeaway variants extend this array without flattening the invariant into
- * optional fields.
+ * context declares exactly the context fields it requires and the strict
+ * variants reject a field belonging to another context.
  */
 export const orderEntryInput = z.discriminatedUnion("serviceType", [
   dineInOrderEntry,
+  studyRoomOrderEntry,
+  takeawayOrderEntry,
 ]);
 
 export const orderEntryOutput = z.strictObject({
@@ -129,4 +150,6 @@ export const orderEntryOutput = z.strictObject({
 export type OrderEntryInput = z.infer<typeof orderEntryInput>;
 export type OrderLineInput = z.infer<typeof orderLineInput>;
 export type DineInOrderEntry = z.infer<typeof dineInOrderEntry>;
+export type StudyRoomOrderEntry = z.infer<typeof studyRoomOrderEntry>;
+export type TakeawayOrderEntry = z.infer<typeof takeawayOrderEntry>;
 export type OpenOrderQuery = z.infer<typeof openOrderQuery>;

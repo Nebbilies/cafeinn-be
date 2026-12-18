@@ -28,10 +28,21 @@ const validEntryBody = {
   requestId: "request-0001",
 };
 
+const validStudyRoomBody = {
+  serviceType: "STUDY_ROOM",
+  roomRentalId: 3,
+  lines: [{ menuItemId: 2, quantity: 1 }],
+};
+
+const validTakeawayBody = {
+  serviceType: "TAKEAWAY",
+  lines: [{ menuItemId: 2, quantity: 1 }],
+  requestId: "request-takeaway-0001",
+};
+
 const invalidEntryBodies = [
   {},
-  { serviceType: "TAKEAWAY" },
-  { serviceType: "STUDY_ROOM", roomRentalId: 1 },
+  // DINE_IN needs a positive table and no rental.
   { serviceType: "DINE_IN" },
   { serviceType: "DINE_IN", diningTableId: 0 },
   { serviceType: "DINE_IN", diningTableId: -1 },
@@ -49,6 +60,24 @@ const invalidEntryBodies = [
   { serviceType: "DINE_IN", diningTableId: 1, lines: [{ menuItemId: 2, quantity: 1, unexpected: true }] },
   { serviceType: "DINE_IN", diningTableId: 1, requestId: "" },
   { serviceType: "DINE_IN", diningTableId: 1, requestId: "a".repeat(129) },
+  // STUDY_ROOM needs a positive rental and no table.
+  { serviceType: "STUDY_ROOM" },
+  { serviceType: "STUDY_ROOM", roomRentalId: 0 },
+  { serviceType: "STUDY_ROOM", roomRentalId: -1 },
+  { serviceType: "STUDY_ROOM", roomRentalId: 1.5 },
+  { serviceType: "STUDY_ROOM", roomRentalId: "1" },
+  { serviceType: "STUDY_ROOM", roomRentalId: 1, diningTableId: 2 },
+  { serviceType: "STUDY_ROOM", roomRentalId: 1, unexpected: true },
+  { serviceType: "STUDY_ROOM", roomRentalId: 1, requestId: "" },
+  { serviceType: "STUDY_ROOM", roomRentalId: 1, lines: [{ menuItemId: 2, quantity: 0 }] },
+  // TAKEAWAY needs a request key and neither context identifier.
+  { serviceType: "TAKEAWAY" },
+  { serviceType: "TAKEAWAY", requestId: "" },
+  { serviceType: "TAKEAWAY", requestId: "a".repeat(129) },
+  { serviceType: "TAKEAWAY", requestId: "takeaway-0001", diningTableId: 1 },
+  { serviceType: "TAKEAWAY", requestId: "takeaway-0001", roomRentalId: 1 },
+  { serviceType: "TAKEAWAY", requestId: "takeaway-0001", unexpected: true },
+  { serviceType: "TAKEAWAY", requestId: "takeaway-0001", lines: [{ menuItemId: 2, quantity: 0 }] },
   "not-an-object",
 ];
 
@@ -109,6 +138,8 @@ test("order reads require a staff session and are never cached", async (context)
     ["GET", openPath],
     ["GET", `${ordersPath}/42`],
     ["POST", ordersPath, validEntryBody],
+    ["POST", ordersPath, validStudyRoomBody],
+    ["POST", ordersPath, validTakeawayBody],
   ]);
 });
 
@@ -117,7 +148,7 @@ test("order entry rejects foreign origins before authentication and validation",
   await expectForeignOriginRejected(base, [["POST", ordersPath]]);
 });
 
-test("order entry validates the dine-in context, lines, notes, and request key", async (context) => {
+test("order entry validates the service context, lines, notes, and request key", async (context) => {
   const base = await serve(createApp(), context);
   await expectInvalidBodies(
     base,
@@ -168,25 +199,45 @@ test("the literal open path is registered before the order identifier route", as
   assert.notEqual(error.code, "INVALID_INPUT");
 });
 
-test("OpenAPI documents both order read endpoints and dine-in entry", async (context) => {
+test("OpenAPI documents both order read endpoints and every order entry variant", async (context) => {
   const base = await serve(createApp(), context);
   const document = await (await fetch(`${base}/api-docs.json`)).json();
 
   const entry = openApiStaffOnlyOperations(document, ordersPath, ["post"]).post;
   assert.equal(entry.requestBody.required, true);
   const request = entry.requestBody.content["application/json"].schema;
-  assert.equal(request.oneOf.length, 1);
-  const dineIn = request.oneOf[0];
+  assert.equal(request.oneOf.length, 3);
+  const [dineIn, studyRoom, takeaway] = request.oneOf;
   assert.deepEqual(dineIn.required, ["serviceType", "diningTableId"]);
   assert.deepEqual(dineIn.properties.serviceType.enum, ["DINE_IN"]);
   assert.equal(dineIn.properties.diningTableId.minimum, 0);
   assert.equal(dineIn.properties.diningTableId.exclusiveMinimum, true);
   assert.equal(dineIn.properties.diningTableId.maximum, 2_147_483_647);
+  assert.equal(dineIn.properties.roomRentalId, undefined);
   assert.deepEqual(dineIn.properties.lines.items.required, ["menuItemId", "quantity"]);
   assert.equal(dineIn.properties.lines.items.properties.quantity.minimum, 1);
   assert.equal(dineIn.properties.lines.items.properties.quantity.maximum, 65_535);
   assert.equal(dineIn.properties.lines.items.properties.notes.maxLength, 255);
   assert.equal(dineIn.properties.requestId.maxLength, 128);
+
+  assert.deepEqual(studyRoom.required, ["serviceType", "roomRentalId"]);
+  assert.deepEqual(studyRoom.properties.serviceType.enum, ["STUDY_ROOM"]);
+  assert.equal(studyRoom.properties.roomRentalId.minimum, 0);
+  assert.equal(studyRoom.properties.roomRentalId.exclusiveMinimum, true);
+  assert.equal(studyRoom.properties.roomRentalId.maximum, 2_147_483_647);
+  assert.equal(studyRoom.properties.diningTableId, undefined);
+  assert.equal(studyRoom.additionalProperties, false);
+  assert.deepEqual(studyRoom.properties.lines.items.required, ["menuItemId", "quantity"]);
+  assert.equal(studyRoom.properties.requestId.maxLength, 128);
+
+  assert.deepEqual(takeaway.required, ["serviceType", "requestId"]);
+  assert.deepEqual(takeaway.properties.serviceType.enum, ["TAKEAWAY"]);
+  assert.equal(takeaway.properties.diningTableId, undefined);
+  assert.equal(takeaway.properties.roomRentalId, undefined);
+  assert.equal(takeaway.additionalProperties, false);
+  assert.equal(takeaway.properties.requestId.minLength, 1);
+  assert.equal(takeaway.properties.requestId.maxLength, 128);
+
   for (const status of [200, 201, 400, 401, 403, 404, 409, 422, 500]) {
     assert.ok(entry.responses[status], String(status));
   }
@@ -197,7 +248,9 @@ test("OpenAPI documents both order read endpoints and dine-in entry", async (con
   }
   assert.match(entry.responses["400"].description, /INVALID_INPUT/);
   assert.match(entry.responses["404"].description, /TABLE_NOT_FOUND/);
+  assert.match(entry.responses["404"].description, /RENTAL_NOT_FOUND/);
   assert.match(entry.responses["409"].description, /ORDER_REQUEST_CONFLICT/);
+  assert.match(entry.responses["409"].description, /RENTAL_NOT_IN_USE/);
   assert.match(entry.responses["422"].description, /AREA_UNAVAILABLE/);
   assert.match(entry.responses["403"].description, /ORIGIN_REJECTED/);
   assert.match(entry.responses["403"].description, new RegExp(ORDERS_MANAGE_PERMISSION));
