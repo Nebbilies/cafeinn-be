@@ -261,6 +261,7 @@ export function createOrderEntryKey(
     scope: string;
     requestKey: string;
     requestFingerprint: string;
+    orderId?: number;
   },
 ) {
   return tx.orderIdempotencyKey.create({ data, select: { id: true } });

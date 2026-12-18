@@ -1,7 +1,17 @@
 import { Router } from "express";
 import { requireToken } from "../auth/auth-cookie.ts";
-import { openOrderQuery, orderEntryInput, orderId } from "./orders.schema.ts";
-import { createOrder, readOpenOrder, readOrderDetail } from "./orders.service.ts";
+import {
+  openOrderQuery,
+  orderEntryInput,
+  orderId,
+  orderItemsInput,
+} from "./orders.schema.ts";
+import {
+  appendOrderItems,
+  createOrder,
+  readOpenOrder,
+  readOrderDetail,
+} from "./orders.service.ts";
 
 export const orderRoutes = Router();
 
@@ -16,6 +26,15 @@ orderRoutes.post("/", async (req, res) => {
     orderEntryInput.parse(req.body ?? {}),
   );
   res.status(result.created ? 201 : 200).json(result);
+});
+
+orderRoutes.post("/:id/items", async (req, res) => {
+  const result = await appendOrderItems(
+    requireToken(req),
+    orderId.parse(req.params.id),
+    orderItemsInput.parse(req.body ?? {}),
+  );
+  res.status(result.replayed ? 200 : 201).json({ order: result.order });
 });
 
 orderRoutes.get("/:id", async (req, res) => {

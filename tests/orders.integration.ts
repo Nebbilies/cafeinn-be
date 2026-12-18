@@ -17,6 +17,7 @@ import {
   openOrderOutput,
   orderDto,
   orderEntryOutput,
+  orderItemsOutput,
 } from "../src/modules/orders/orders.schema.ts";
 import {
   lockActiveRental,
@@ -1742,6 +1743,438 @@ test("POS order foundation on isolated MySQL", async (context) => {
     assert.equal(
       await db.orderIdempotencyKey.count({
         where: { scope: "ORDER_ENTRY", requestKey: "takeaway-race-0001" },
+      }),
+      1,
+    );
+  });
+
+  await context.test("add-on rounds append fresh lines and preserve earlier snapshots", async () => {
+    const table = await seedDiningTable(db, { areaId: base.area.id, code: "A01" });
+    const order = await seedOrder(db, {
+      shiftId: base.shift.id,
+      diningTableId: table.id,
+      totalAmount: 25_000,
+    });
+    const earlier = addHours(POS_NOON, -2);
+    const earlierLine = await seedOrderItem(db, {
+      orderId: order.id,
+      menuItemId: base.menuItem.id,
+      quantity: 3,
+      preparedQuantity: 1,
+      cancelledQuantity: 1,
+      unitPrice: 25_000,
+      notes: "first round",
+    });
+    await db.orderItem.update({
+      where: { id: earlierLine.id },
+      data: { createdAt: earlier },
+    });
+
+    await db.menuItem.update({
+      where: { id: base.menuItem.id },
+      data: { unitPrice: 30_000 },
+    });
+    let addedLineId: number;
+    try {
+      const response = await requestJson(
+        http,
+        "POST",
+        `/api/v1/orders/${order.id}/items`,
+        viewer.cookie,
+        {
+          lines: [{ menuItemId: base.menuItem.id, quantity: 2, notes: "second round" }],
+          requestId: "add-round-0001",
+        },
+      );
+      assert.equal(response.status, 201);
+      assert.equal(
+        response.headers.get("cache-control"),
+        "private, no-store",
+      );
+      const body = orderItemsOutput.parse(response.body);
+      assert.equal(body.order.id, order.id);
+      assert.equal(body.order.status, "OPEN");
+      assert.equal(body.order.items.length, 2);
+
+      const [first, added] = body.order.items;
+      assert.equal(first.id, earlierLine.id);
+      assert.equal(first.unitPrice, 25_000, "the earlier round keeps its price snapshot");
+      assert.equal(first.preparedQuantity, 1);
+      assert.equal(first.cancelledQuantity, 1);
+      assert.equal(first.remainingQuantity, 1);
+      assert.equal(first.notes, "first round");
+      assert.equal(first.createdAt, earlier.toISOString());
+
+      assert.notEqual(added.id, earlierLine.id);
+      assert.equal(added.menuItemId, base.menuItem.id);
+      assert.equal(added.quantity, 2);
+      assert.equal(added.unitPrice, 30_000, "the add-on round captures the current price");
+      assert.equal(added.preparedQuantity, 0);
+      assert.equal(added.cancelledQuantity, 0);
+      assert.equal(added.remainingQuantity, 2);
+      assert.equal(added.status, "PENDING");
+      assert.equal(added.notes, "second round");
+      addedLineId = added.id;
+
+      // (3 - 1) * 25_000 + 2 * 30_000
+      assert.equal(body.order.itemsAmount, 110_000);
+      assert.equal(body.order.totalAmount, 110_000);
+    } finally {
+      await db.menuItem.update({
+        where: { id: base.menuItem.id },
+        data: { unitPrice: 25_000 },
+      });
+    }
+
+    const persisted = await db.order.findUniqueOrThrow({ where: { id: order.id } });
+    assert.equal(persisted.totalAmount, 110_000);
+
+    const changed = await db.auditLog.findFirstOrThrow({
+      where: {
+        action: "ORDER_ITEMS_CHANGED",
+        entityKey: { path: "$.id", equals: order.id },
+      },
+      select: { employeeId: true, details: true },
+    });
+    assert.equal(changed.employeeId, staffAccounts.cashier.id);
+    const details = auditOrderItemsChangedDetails.parse(changed.details);
+    assert.equal(details.beforeLines?.length, 1);
+    assert.equal(details.afterLines?.length, 2);
+    assert.equal(details.addedLines?.length, 1);
+    assert.equal(details.addedLines?.[0].id, addedLineId);
+    assert.equal(details.addedLines?.[0].unitPrice, 30_000);
+    assert.equal(details.beforeLines?.[0].preparedQuantity, 1);
+
+    const preparation = await requestJson(
+      http,
+      "GET",
+      `/api/v1/preparation-queue/${order.id}`,
+      viewer.cookie,
+    );
+    assert.equal(preparation.status, 200);
+    assert.equal(preparation.body.pendingUnits, 3);
+    assert.equal(preparation.body.preparedUnits, 1);
+    assert.deepEqual(
+      preparation.body.items.map((item: { id: number }) => item.id),
+      [earlierLine.id, addedLineId],
+    );
+    const [earlierQueued, addedQueued] = preparation.body.items;
+    assert.equal(earlierQueued.createdAt, earlier.toISOString());
+    assert.equal(preparation.body.oldestPendingAt, earlier.toISOString());
+    assert.equal(addedQueued.status, "PENDING");
+    assert.ok(
+      addedQueued.createdAt > earlierQueued.createdAt,
+      "the add-on line starts its own wait clock",
+    );
+  });
+
+  await context.test("add-ons are refused on paid, cancelled, and missing orders", async () => {
+    const keysBefore = await db.orderIdempotencyKey.count();
+    const paid = await seedOrder(db, {
+      shiftId: base.shift.id,
+      status: "PAID",
+      totalAmount: 25_000,
+    });
+    await seedOrderItem(db, {
+      orderId: paid.id,
+      menuItemId: base.menuItem.id,
+      quantity: 1,
+      unitPrice: 25_000,
+    });
+    const paidResponse = await requestJson(
+      http,
+      "POST",
+      `/api/v1/orders/${paid.id}/items`,
+      viewer.cookie,
+      { lines: [{ menuItemId: base.menuItem.id, quantity: 1 }], requestId: "add-paid-0001" },
+    );
+    assert.equal(paidResponse.status, 409);
+    assert.equal(paidResponse.body.error.code, "ORDER_ALREADY_PAID");
+    assert.match(paidResponse.body.error.message, /POST \/api\/v1\/orders/);
+    assert.equal(await db.orderItem.count({ where: { orderId: paid.id } }), 1);
+    assert.equal(
+      (await db.order.findUniqueOrThrow({ where: { id: paid.id } })).totalAmount,
+      25_000,
+    );
+
+    const cancelled = await seedOrder(db, {
+      shiftId: base.shift.id,
+      status: "CANCELLED",
+    });
+    const cancelledResponse = await requestJson(
+      http,
+      "POST",
+      `/api/v1/orders/${cancelled.id}/items`,
+      viewer.cookie,
+      { lines: [{ menuItemId: base.menuItem.id, quantity: 1 }], requestId: "add-cancelled-0001" },
+    );
+    assert.equal(cancelledResponse.status, 409);
+    assert.equal(cancelledResponse.body.error.code, "ORDER_NOT_OPEN");
+    assert.equal(await db.orderItem.count({ where: { orderId: cancelled.id } }), 0);
+
+    const missing = await requestJson(
+      http,
+      "POST",
+      "/api/v1/orders/9999999/items",
+      viewer.cookie,
+      { lines: [{ menuItemId: base.menuItem.id, quantity: 1 }], requestId: "add-missing-0001" },
+    );
+    assert.equal(missing.status, 404);
+    assert.equal(missing.body.error.code, "ORDER_NOT_FOUND");
+
+    assert.equal(
+      await db.orderIdempotencyKey.count(),
+      keysBefore,
+      "a refused add-on claims no request key",
+    );
+    assert.equal(
+      await db.auditLog.count({
+        where: { action: "ORDER_ITEMS_CHANGED", entityKey: { path: "$.id", equals: paid.id } },
+      }),
+      0,
+    );
+  });
+
+  await context.test("an unsaleable add-on line rolls the whole round back", async () => {
+    const order = await seedOrder(db, { shiftId: base.shift.id, totalAmount: 25_000 });
+    await seedOrderItem(db, {
+      orderId: order.id,
+      menuItemId: base.menuItem.id,
+      quantity: 1,
+      unitPrice: 25_000,
+    });
+    try {
+      await db.menuItem.update({
+        where: { id: base.menuItem.id },
+        data: { status: "OUT_OF_STOCK" },
+      });
+      const response = await requestJson(
+        http,
+        "POST",
+        `/api/v1/orders/${order.id}/items`,
+        viewer.cookie,
+        { lines: [{ menuItemId: base.menuItem.id, quantity: 2 }], requestId: "add-stock-0001" },
+      );
+      assert.equal(response.status, 409);
+      assert.equal(response.body.error.code, "MENU_ITEM_UNAVAILABLE");
+    } finally {
+      await db.menuItem.update({
+        where: { id: base.menuItem.id },
+        data: { status: "AVAILABLE" },
+      });
+    }
+
+    assert.equal(await db.orderItem.count({ where: { orderId: order.id } }), 1);
+    const persisted = await db.order.findUniqueOrThrow({ where: { id: order.id } });
+    assert.equal(persisted.totalAmount, 25_000);
+    assert.equal(
+      await db.orderIdempotencyKey.count({
+        where: { scope: `ORDER_ITEM_ADD:${order.id}` },
+      }),
+      0,
+    );
+    assert.equal(
+      await db.auditLog.count({
+        where: { action: "ORDER_ITEMS_CHANGED", entityKey: { path: "$.id", equals: order.id } },
+      }),
+      0,
+    );
+  });
+
+  await context.test("add-on rounds require an open cashier shift", async () => {
+    const order = await seedOrder(db, { shiftId: base.shift.id });
+    await seedOrderItem(db, {
+      orderId: order.id,
+      menuItemId: base.menuItem.id,
+      quantity: 1,
+      unitPrice: 25_000,
+    });
+    await db.cashierShift.update({
+      where: { id: base.shift.id },
+      data: { closedAt: new Date() },
+    });
+    try {
+      const closed = await requestJson(
+        http,
+        "POST",
+        `/api/v1/orders/${order.id}/items`,
+        viewer.cookie,
+        { lines: [{ menuItemId: base.menuItem.id, quantity: 1 }], requestId: "add-shift-0001" },
+      );
+      assert.equal(closed.status, 409);
+      assert.equal(closed.body.error.code, "SHIFT_NOT_OPEN");
+      assert.equal(await db.orderItem.count({ where: { orderId: order.id } }), 1);
+      assert.equal(
+        await db.orderIdempotencyKey.count({
+          where: { scope: `ORDER_ITEM_ADD:${order.id}` },
+        }),
+        0,
+      );
+    } finally {
+      await db.cashierShift.update({
+        where: { id: base.shift.id },
+        data: { closedAt: null },
+      });
+    }
+  });
+
+  await context.test("add-on rounds enforce session, grant, and shift order", async () => {
+    const order = await seedOrder(db, { shiftId: base.shift.id });
+    await seedOrderItem(db, {
+      orderId: order.id,
+      menuItemId: base.menuItem.id,
+      quantity: 1,
+      unitPrice: 25_000,
+    });
+    const body = {
+      lines: [{ menuItemId: base.menuItem.id, quantity: 1 }],
+      requestId: "add-auth-0001",
+    };
+
+    const anonymous = await requestJson(
+      http,
+      "POST",
+      `/api/v1/orders/${order.id}/items`,
+      undefined,
+      body,
+    );
+    assert.equal(anonymous.status, 401);
+    assert.equal(anonymous.body.error.code, "SESSION_REQUIRED");
+
+    const forbidden = await requestJson(
+      http,
+      "POST",
+      `/api/v1/orders/${order.id}/items`,
+      floorViewer.cookie,
+      body,
+    );
+    assert.equal(forbidden.status, 403);
+    assert.equal(forbidden.body.error.code, "FORBIDDEN");
+    assert.equal(await db.orderItem.count({ where: { orderId: order.id } }), 1);
+  });
+
+  await context.test("add-on replay returns the committed round and a changed payload conflicts", async () => {
+    const order = await seedOrder(db, { shiftId: base.shift.id });
+    await seedOrderItem(db, {
+      orderId: order.id,
+      menuItemId: base.menuItem.id,
+      quantity: 1,
+      unitPrice: 25_000,
+    });
+    const otherOrder = await seedOrder(db, { shiftId: base.shift.id });
+    const body = {
+      lines: [{ menuItemId: base.menuItem.id, quantity: 1 }],
+      requestId: "add-replay-0001",
+    };
+
+    const first = await requestJson(
+      http,
+      "POST",
+      `/api/v1/orders/${order.id}/items`,
+      viewer.cookie,
+      body,
+    );
+    assert.equal(first.status, 201);
+    const firstResult = orderItemsOutput.parse(first.body);
+    assert.equal(firstResult.order.items.length, 2);
+
+    const replay = await requestJson(
+      http,
+      "POST",
+      `/api/v1/orders/${order.id}/items`,
+      viewer.cookie,
+      body,
+    );
+    assert.equal(replay.status, 200);
+    const replayResult = orderItemsOutput.parse(replay.body);
+    assert.equal(replayResult.order.id, order.id);
+    assert.equal(replayResult.order.items.length, 2);
+    assert.equal(replayResult.order.totalAmount, 50_000);
+
+    const conflict = await requestJson(
+      http,
+      "POST",
+      `/api/v1/orders/${order.id}/items`,
+      viewer.cookie,
+      { ...body, lines: [{ menuItemId: base.menuItem.id, quantity: 2 }] },
+    );
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.body.error.code, "ORDER_REQUEST_CONFLICT");
+    assert.equal(await db.orderItem.count({ where: { orderId: order.id } }), 2);
+
+    const otherOrderResult = await requestJson(
+      http,
+      "POST",
+      `/api/v1/orders/${otherOrder.id}/items`,
+      viewer.cookie,
+      body,
+    );
+    assert.equal(
+      otherOrderResult.status,
+      201,
+      "the same request key on another order is an independent request",
+    );
+    assert.equal(
+      orderItemsOutput.parse(otherOrderResult.body).order.items.length,
+      1,
+    );
+
+    assert.equal(
+      await db.orderIdempotencyKey.count({
+        where: { scope: `ORDER_ITEM_ADD:${order.id}`, requestKey: "add-replay-0001" },
+      }),
+      1,
+    );
+    assert.equal(
+      await db.orderIdempotencyKey.count({
+        where: { scope: `ORDER_ITEM_ADD:${otherOrder.id}`, requestKey: "add-replay-0001" },
+      }),
+      1,
+    );
+  });
+
+  await context.test("concurrent identical add-on submits append exactly one round", async () => {
+    const order = await seedOrder(db, { shiftId: base.shift.id });
+    await seedOrderItem(db, {
+      orderId: order.id,
+      menuItemId: base.menuItem.id,
+      quantity: 1,
+      unitPrice: 25_000,
+    });
+    const body = {
+      lines: [{ menuItemId: base.menuItem.id, quantity: 2 }],
+      requestId: "add-race-0001",
+    };
+    const [left, right] = await Promise.all([
+      requestJson(http, "POST", `/api/v1/orders/${order.id}/items`, viewer.cookie, body),
+      requestJson(
+        http,
+        "POST",
+        `/api/v1/orders/${order.id}/items`,
+        secondViewer.cookie,
+        body,
+      ),
+    ]);
+    assert.deepEqual(
+      [left.status, right.status].sort((first, second) => first - second),
+      [200, 201],
+    );
+    for (const response of [left, right]) {
+      const presented = orderItemsOutput.parse(response.body);
+      assert.equal(presented.order.id, order.id);
+      assert.equal(presented.order.items.length, 2);
+      assert.equal(presented.order.totalAmount, 75_000);
+    }
+    assert.equal(await db.orderItem.count({ where: { orderId: order.id } }), 2);
+    assert.equal(
+      await db.orderIdempotencyKey.count({
+        where: { scope: `ORDER_ITEM_ADD:${order.id}`, requestKey: "add-race-0001" },
+      }),
+      1,
+    );
+    assert.equal(
+      await db.auditLog.count({
+        where: { action: "ORDER_ITEMS_CHANGED", entityKey: { path: "$.id", equals: order.id } },
       }),
       1,
     );

@@ -6,6 +6,8 @@ import {
   orderDto,
   orderEntryInput,
   orderEntryOutput,
+  orderItemsInput,
+  orderItemsOutput,
 } from "../modules/orders/orders.schema.ts";
 
 const error = z.strictObject({
@@ -136,6 +138,58 @@ const orderEntryOperation = {
   },
 };
 
+const orderItemsOperation = {
+  tags,
+  security,
+  summary: "Append add-on items to an open order",
+  description:
+    `Appends one add-on round to an existing order during an open cashier shift. The request locks the order row FOR UPDATE and refuses a missing order with ` +
+    `404 ORDER_NOT_FOUND, a PAID order with 409 ORDER_ALREADY_PAID, and a CANCELLED order with 409 ORDER_NOT_OPEN. ` +
+    `A paid order is collected history: append by creating a new order for the same context through POST /api/v1/orders instead. ` +
+    `Every requested line is validated and locked through the menu seam, so an item that is out of stock, discontinued, or deleted rolls the whole add-on ` +
+    `back as 409 MENU_ITEM_UNAVAILABLE, and every accepted line becomes a new OrderItem row even when the same menu item is already on the order. ` +
+    `Earlier lines therefore keep their original unitPrice, preparedQuantity, cancelledQuantity, and createdAt, while each new line snapshots the current ` +
+    `menu price and starts its own wait clock in the preparation queue. The order total is recomputed from its items, assigned event surcharges, and room ` +
+    `charges, and the round is audited as ORDER_ITEMS_CHANGED with before/after line details and the acting employee. ` +
+    `A client requestId makes the write idempotent per order: replaying the same requestId and payload returns the committed order with 200 and adds no lines, ` +
+    `while reusing that requestId on the same order with a different payload answers 409 ORDER_REQUEST_CONFLICT. The same requestId on another order is an ` +
+    `independent request. Responds 201 when this request appended the round. Requires ${ORDERS_MANAGE_PERMISSION}.`,
+  parameters: [orderPathId],
+  requestBody: {
+    required: true,
+    content: jsonInputContent(orderItemsInput),
+  },
+  responses: {
+    "201": {
+      description:
+        "The round was appended as new lines and the order now reports the recomputed totals.",
+      content: jsonContent(orderItemsOutput),
+    },
+    "200": {
+      description:
+        "An identical requestId replayed the committed round; no lines were added.",
+      content: jsonContent(orderItemsOutput),
+    },
+    "400": {
+      description:
+        "INVALID_INPUT. The path identifier is not a positive 32-bit integer, or the body is not one non-empty lines array plus a requestId: each line needs a positive 16-bit integer quantity and notes up to 255 characters, and the requestId is 1 to 128 characters. Unknown keys are rejected.",
+      content: errorContent,
+    },
+    "401": unauthorized,
+    "403": forbiddenWrite,
+    "404": {
+      description: "ORDER_NOT_FOUND. No order has the requested identifier.",
+      content: errorContent,
+    },
+    "409": {
+      description:
+        "ORDER_ALREADY_PAID when the order is paid, so append by creating a new order through POST /api/v1/orders; ORDER_NOT_OPEN when the order is cancelled; SHIFT_NOT_OPEN when no cashier shift is open; MENU_ITEM_UNAVAILABLE when a requested item cannot be sold; or ORDER_REQUEST_CONFLICT when the requestId already holds a different payload on this order.",
+      content: errorContent,
+    },
+    "500": internalError,
+  },
+};
+
 export const orderPaths = {
   "/api/v1/orders": {
     post: orderEntryOperation,
@@ -172,6 +226,9 @@ export const orderPaths = {
         "500": internalError,
       },
     },
+  },
+  "/api/v1/orders/{id}/items": {
+    post: orderItemsOperation,
   },
   "/api/v1/orders/{id}": {
     get: {

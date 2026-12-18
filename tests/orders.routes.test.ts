@@ -40,6 +40,34 @@ const validTakeawayBody = {
   requestId: "request-takeaway-0001",
 };
 
+const validAddItemsBody = {
+  lines: [{ menuItemId: 2, quantity: 1, notes: "no sugar" }],
+  requestId: "request-add-0001",
+};
+
+const itemsPath = (id: string | number) => `${ordersPath}/${id}/items`;
+
+const invalidAddItemsBodies = [
+  {},
+  { lines: [] },
+  { requestId: "add-0001" },
+  { lines: [], requestId: "add-0001" },
+  { lines: "not-an-array", requestId: "add-0001" },
+  { lines: [{ menuItemId: 2, quantity: 0 }], requestId: "add-0001" },
+  { lines: [{ menuItemId: 2, quantity: 1.5 }], requestId: "add-0001" },
+  { lines: [{ menuItemId: 2, quantity: 65_536 }], requestId: "add-0001" },
+  { lines: [{ menuItemId: 2, quantity: -1 }], requestId: "add-0001" },
+  { lines: [{ menuItemId: 0, quantity: 1 }], requestId: "add-0001" },
+  { lines: [{ menuItemId: "2", quantity: 1 }], requestId: "add-0001" },
+  { lines: [{ menuItemId: 2, quantity: 1, notes: "a".repeat(256) }], requestId: "add-0001" },
+  { lines: [{ menuItemId: 2, quantity: 1, unexpected: true }], requestId: "add-0001" },
+  { lines: [{ menuItemId: 2, quantity: 1 }] },
+  { lines: [{ menuItemId: 2, quantity: 1 }], requestId: "" },
+  { lines: [{ menuItemId: 2, quantity: 1 }], requestId: "a".repeat(129) },
+  { lines: [{ menuItemId: 2, quantity: 1 }], requestId: "add-0001", unexpected: true },
+  "not-an-object",
+];
+
 const invalidEntryBodies = [
   {},
   // DINE_IN needs a positive table and no rental.
@@ -140,12 +168,16 @@ test("order reads require a staff session and are never cached", async (context)
     ["POST", ordersPath, validEntryBody],
     ["POST", ordersPath, validStudyRoomBody],
     ["POST", ordersPath, validTakeawayBody],
+    ["POST", itemsPath(42), validAddItemsBody],
   ]);
 });
 
 test("order entry rejects foreign origins before authentication and validation", async (context) => {
   const base = await serve(createApp(), context);
-  await expectForeignOriginRejected(base, [["POST", ordersPath]]);
+  await expectForeignOriginRejected(base, [
+    ["POST", ordersPath],
+    ["POST", itemsPath(42)],
+  ]);
 });
 
 test("order entry validates the service context, lines, notes, and request key", async (context) => {
@@ -155,6 +187,17 @@ test("order entry validates the service context, lines, notes, and request key",
     "POST",
     ordersPath,
     invalidEntryBodies,
+    cookie,
+  );
+});
+
+test("add-on rounds require a non-empty lines array and a request key", async (context) => {
+  const base = await serve(createApp(), context);
+  await expectInvalidBodies(
+    base,
+    "POST",
+    itemsPath(42),
+    invalidAddItemsBodies,
     cookie,
   );
 });
@@ -181,7 +224,10 @@ test("order detail refuses malformed identifiers before storage access", async (
   await expectInvalidIds(
     base,
     ["0", "-1", "1.5", "abc", "01", "2147483648"],
-    [{ path: (id: string) => `${ordersPath}/${id}` }],
+    [
+      { path: (id: string) => `${ordersPath}/${id}` },
+      { path: itemsPath, method: "POST", body: validAddItemsBody },
+    ],
     { cookie },
   );
 });
@@ -293,6 +339,53 @@ test("OpenAPI documents both order read endpoints and every order entry variant"
   const lineRequired = new Set<string>(line.required);
   for (const field of orderLineFields) assert.ok(lineRequired.has(field), field);
   assert.deepEqual(line.properties.status.enum, ["PENDING", "PREPARED", "CANCELLED"]);
+
+  const items = openApiStaffOnlyOperations(document, `${ordersPath}/{id}/items`, [
+    "post",
+  ]).post;
+  assert.deepEqual(openApiParameters(items), {
+    id: { type: "integer", minimum: 1, maximum: 2_147_483_647 },
+  });
+  assert.equal(items.requestBody.required, true);
+  const addRequest = items.requestBody.content["application/json"].schema;
+  assert.deepEqual(sortedKeys(addRequest.properties), ["lines", "requestId"]);
+  assert.deepEqual(addRequest.required, ["lines", "requestId"]);
+  assert.equal(addRequest.additionalProperties, false);
+  assert.equal(addRequest.properties.lines.minItems, 1);
+  assert.deepEqual(addRequest.properties.lines.items.required, [
+    "menuItemId",
+    "quantity",
+  ]);
+  assert.equal(addRequest.properties.lines.items.properties.quantity.minimum, 1);
+  assert.equal(
+    addRequest.properties.lines.items.properties.quantity.maximum,
+    65_535,
+  );
+  assert.equal(addRequest.properties.lines.items.properties.notes.maxLength, 255);
+  assert.equal(addRequest.properties.requestId.minLength, 1);
+  assert.equal(addRequest.properties.requestId.maxLength, 128);
+  for (const status of [200, 201, 400, 401, 403, 404, 409, 500]) {
+    assert.ok(items.responses[status], String(status));
+  }
+  for (const status of [200, 201]) {
+    const addBody = items.responses[status].content["application/json"].schema;
+    assert.deepEqual(sortedKeys(addBody.properties), ["order"]);
+    assert.deepEqual(addBody.required, ["order"]);
+  }
+  assert.match(items.responses["400"].description, /INVALID_INPUT/);
+  assert.match(items.responses["403"].description, /ORIGIN_REJECTED/);
+  assert.match(items.responses["403"].description, new RegExp(ORDERS_MANAGE_PERMISSION));
+  assert.match(items.responses["404"].description, /ORDER_NOT_FOUND/);
+  for (const code of [
+    "ORDER_ALREADY_PAID",
+    "ORDER_NOT_OPEN",
+    "SHIFT_NOT_OPEN",
+    "MENU_ITEM_UNAVAILABLE",
+    "ORDER_REQUEST_CONFLICT",
+  ]) {
+    assert.match(items.responses["409"].description, new RegExp(code), code);
+  }
+  assert.match(items.responses["409"].description, /POST \/api\/v1\/orders/);
 
   assert.equal((await fetch(`${base}/api-docs/`)).status, 200);
 });

@@ -147,8 +147,21 @@ export const orderEntryOutput = z.strictObject({
   created: z.boolean(),
 });
 
+/**
+ * An add-on round adds lines to one existing order and replaces nothing, so at
+ * least one line is required and the client request key is mandatory: the key is
+ * what separates a double submit from a second round.
+ */
+export const orderItemsInput = z.strictObject({
+  lines: z.array(orderLineInput).min(1),
+  requestId: requestKeyValue,
+});
+
+export const orderItemsOutput = z.strictObject({ order: orderDto });
+
 export type OrderEntryInput = z.infer<typeof orderEntryInput>;
 export type OrderLineInput = z.infer<typeof orderLineInput>;
+export type OrderItemsInput = z.infer<typeof orderItemsInput>;
 export type DineInOrderEntry = z.infer<typeof dineInOrderEntry>;
 export type StudyRoomOrderEntry = z.infer<typeof studyRoomOrderEntry>;
 export type TakeawayOrderEntry = z.infer<typeof takeawayOrderEntry>;

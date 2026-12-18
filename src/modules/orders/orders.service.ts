@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { ApiError } from "../../common/api-error.ts";
 import { audit } from "../../common/audit/audit.ts";
 import { transaction, type Transaction } from "../../database/transaction.ts";
-import type { OrderServiceType } from "../../generated/prisma/enums.ts";
+import type { OrderServiceType, OrderStatus } from "../../generated/prisma/enums.ts";
 import { Prisma } from "../../generated/prisma/client.ts";
 import { authorize } from "../auth/auth.service.ts";
 import { resolveOrderMenuItems } from "../menu/menu.public.ts";
@@ -19,6 +19,7 @@ import {
 import {
   ORDER_ENTITY_TYPE,
   ORDER_ENTRY_SCOPE,
+  ORDER_ITEM_ADD_SCOPE,
   ORDERS_MANAGE_PERMISSION,
 } from "./orders.constants.ts";
 import { presentOrder } from "./orders.presenter.ts";
@@ -35,12 +36,14 @@ import {
   findOrderDetail,
   findOrderEntryKey,
   findOrderItemSnapshots,
+  lockOrderRow,
   type OrderItemSnapshot,
 } from "./orders.repository.ts";
 import type {
   DineInOrderEntry,
   OpenOrderQuery,
   OrderEntryInput,
+  OrderItemsInput,
   OrderLineInput,
   StudyRoomOrderEntry,
   TakeawayOrderEntry,
@@ -107,17 +110,36 @@ function entryContextPayload(input: OrderEntryInput): Record<string, number> {
  * no request key, so the same payload always hashes identically and a different
  * payload always differs.
  */
+function requestFingerprint(payload: unknown): string {
+  return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+}
+
+/** One requested line as fingerprinted: absent and null notes mean the same line. */
+function linesPayload(lines: readonly OrderLineInput[]) {
+  return lines.map((line) => ({
+    menuItemId: line.menuItemId,
+    quantity: line.quantity,
+    notes: line.notes ?? null,
+  }));
+}
+
 function orderEntryFingerprint(input: OrderEntryInput): string {
-  const canonical = JSON.stringify({
+  return requestFingerprint({
     serviceType: input.serviceType,
     context: entryContextPayload(input),
-    lines: input.lines.map((line) => ({
-      menuItemId: line.menuItemId,
-      quantity: line.quantity,
-      notes: line.notes ?? null,
-    })),
+    lines: linesPayload(input.lines),
   });
-  return createHash("sha256").update(canonical).digest("hex");
+}
+
+/**
+ * An add-on round belongs to exactly one order, so that order is part of the
+ * fingerprint and the same lines sent to another order are a different request.
+ */
+function orderItemsFingerprint(
+  orderId: number,
+  lines: readonly OrderLineInput[],
+): string {
+  return requestFingerprint({ orderId, lines: linesPayload(lines) });
 }
 
 function isUniqueEntryConflict(error: unknown) {
@@ -127,32 +149,52 @@ function isUniqueEntryConflict(error: unknown) {
   );
 }
 
+async function presentOrderById(tx: Transaction, orderId: number) {
+  const record = await findOrderDetail(tx, orderId);
+  if (record === null) throw new ApiError(404, "ORDER_NOT_FOUND");
+  return presentOrder(record);
+}
+
 async function presentEntryResult(
   tx: Transaction,
   orderId: number,
   created: boolean,
 ) {
-  const record = await findOrderDetail(tx, orderId);
-  if (record === null) throw new ApiError(404, "ORDER_NOT_FOUND");
-  return { order: presentOrder(record), created };
+  return { order: await presentOrderById(tx, orderId), created };
 }
 
 /**
- * The committed result of the same request key, or null when none exists. A
- * different payload under an already-used key is a conflict, never a second
- * write.
+ * The committed order of one request key, or null when none exists. A different
+ * payload under an already-used key is a conflict, never a second write.
  */
+async function findCommittedKeyOrderId(
+  tx: Transaction,
+  scope: string,
+  requestId: string,
+  fingerprint: string,
+): Promise<number | null> {
+  const existing = await findOrderEntryKey(tx, scope, requestId);
+  if (existing === null) return null;
+  if (existing.orderId === null || existing.requestFingerprint !== fingerprint) {
+    throw new ApiError(409, "ORDER_REQUEST_CONFLICT");
+  }
+  return existing.orderId;
+}
+
+/** The committed entry result of the same request key, or null when none exists. */
 async function findReplay(
   tx: Transaction,
   requestId: string,
   fingerprint: string,
 ) {
-  const existing = await findOrderEntryKey(tx, ORDER_ENTRY_SCOPE, requestId);
-  if (existing === null) return null;
-  if (existing.orderId === null || existing.requestFingerprint !== fingerprint) {
-    throw new ApiError(409, "ORDER_REQUEST_CONFLICT");
-  }
-  return presentEntryResult(tx, existing.orderId, false);
+  const orderId = await findCommittedKeyOrderId(
+    tx,
+    ORDER_ENTRY_SCOPE,
+    requestId,
+    fingerprint,
+  );
+  if (orderId === null) return null;
+  return presentEntryResult(tx, orderId, false);
 }
 
 function unitPriceFor(
@@ -436,25 +478,141 @@ async function replayCommittedEntry(
 }
 
 /**
+ * Run one request-keyed write. Losing the unique-key race to a concurrent
+ * identical submit replays the committed result instead of failing, and a key
+ * that still has no committed result rethrows the original conflict.
+ */
+async function withRequestKeyReplay<T>(
+  write: () => Promise<T>,
+  replay: () => Promise<T | null>,
+): Promise<T> {
+  try {
+    return await write();
+  } catch (error) {
+    if (!isUniqueEntryConflict(error)) throw error;
+    const committed = await replay();
+    if (committed === null) throw error;
+    return committed;
+  }
+}
+
+/**
  * Counter order entry for every service context. A request key is claimed inside
  * the write transaction, so concurrent submissions serialize on the idempotency
  * unique key and a committed replay returns the original order without touching
  * its lines. Losing the unique-key race replays from a fresh transaction.
  */
-export async function createOrder(token: string, input: OrderEntryInput) {
+export function createOrder(token: string, input: OrderEntryInput) {
   const fingerprint = orderEntryFingerprint(input);
   const requestId = "requestId" in input ? input.requestId : undefined;
-  try {
-    return await transaction((tx) =>
-      createOrderEntry(tx, token, input, fingerprint),
+  return withRequestKeyReplay(
+    () => transaction((tx) => createOrderEntry(tx, token, input, fingerprint)),
+    () =>
+      requestId === undefined
+        ? Promise.resolve(null)
+        : transaction(
+            (tx) => replayCommittedEntry(tx, token, requestId, fingerprint),
+            "RepeatableRead",
+          ),
+  );
+}
+
+/** Only an OPEN order accepts an add-on round; paid and cancelled history is immutable. */
+function assertOrderOpenForAppend(status: OrderStatus) {
+  if (status === "PAID") {
+    throw new ApiError(
+      409,
+      "ORDER_ALREADY_PAID",
+      "Append items by creating a new order with POST /api/v1/orders.",
     );
-  } catch (error) {
-    if (requestId === undefined || !isUniqueEntryConflict(error)) throw error;
-    const replay = await transaction(
-      (tx) => replayCommittedEntry(tx, token, requestId, fingerprint),
-      "RepeatableRead",
-    );
-    if (replay === null) throw error;
-    return replay;
   }
+  if (status === "CANCELLED") throw new ApiError(409, "ORDER_NOT_OPEN");
+}
+
+/**
+ * Append one add-on round to an existing order. The order row is locked before
+ * any line write, so concurrent add-ons serialize on that row and each add-on
+ * sees the lines committed before it. The request key is claimed under that lock,
+ * so a concurrent identical submit loses the unique-key insert, rolls back its
+ * copy of the round, and replays the committed order instead of appending twice.
+ */
+async function addItemsToOrder(
+  tx: Transaction,
+  token: string,
+  orderId: number,
+  input: OrderItemsInput,
+  scope: string,
+  fingerprint: string,
+) {
+  const actor = await authorize(tx, token, ORDERS_MANAGE_PERMISSION);
+  const replayOrderId = await findCommittedKeyOrderId(
+    tx,
+    scope,
+    input.requestId,
+    fingerprint,
+  );
+  if (replayOrderId !== null) {
+    return { order: await presentOrderById(tx, replayOrderId), replayed: true };
+  }
+  await requireOpenShift(tx);
+  const order = await lockOrderRow(tx, orderId);
+  if (order === null) throw new ApiError(404, "ORDER_NOT_FOUND");
+  assertOrderOpenForAppend(order.status);
+  await createOrderEntryKey(tx, {
+    scope,
+    requestKey: input.requestId,
+    requestFingerprint: fingerprint,
+    orderId,
+  });
+  const priceByItemId = await resolveEntryPrices(tx, input.lines);
+  await addOrderLines(tx, actor.id, orderId, input.lines, priceByItemId);
+  await recalculateOrderTotal(tx, orderId);
+  return { order: await presentOrderById(tx, orderId), replayed: false };
+}
+
+async function replayCommittedAddItems(
+  tx: Transaction,
+  token: string,
+  scope: string,
+  requestId: string,
+  fingerprint: string,
+) {
+  await authorize(tx, token, ORDERS_MANAGE_PERMISSION);
+  const orderId = await findCommittedKeyOrderId(
+    tx,
+    scope,
+    requestId,
+    fingerprint,
+  );
+  if (orderId === null) return null;
+  return { order: await presentOrderById(tx, orderId), replayed: true };
+}
+
+/**
+ * Append an add-on round to one order. Every requested line becomes a new
+ * `OrderItem` row, even when the same menu item is already on the order, so
+ * earlier lines keep their original price snapshot, preparation counts, and wait
+ * clock while each new line captures the current menu price and starts its own
+ * wait clock. A paid order is never modified: its context gets a new order
+ * through `POST /api/v1/orders` instead.
+ */
+export function appendOrderItems(
+  token: string,
+  orderId: number,
+  input: OrderItemsInput,
+) {
+  const scope = `${ORDER_ITEM_ADD_SCOPE}:${orderId}`;
+  const fingerprint = orderItemsFingerprint(orderId, input.lines);
+  return withRequestKeyReplay(
+    () =>
+      transaction((tx) =>
+        addItemsToOrder(tx, token, orderId, input, scope, fingerprint),
+      ),
+    () =>
+      transaction(
+        (tx) =>
+          replayCommittedAddItems(tx, token, scope, input.requestId, fingerprint),
+        "RepeatableRead",
+      ),
+  );
 }
