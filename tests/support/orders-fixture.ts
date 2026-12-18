@@ -113,13 +113,19 @@ export async function seedOrderStaff(db: PrismaClient) {
     salesRole.id,
     passwordHash,
   );
+  const cashier2 = await createStaffAccount(
+    db,
+    "orders-cashier-2",
+    salesRole.id,
+    passwordHash,
+  );
   const floor = await createStaffAccount(
     db,
     "orders-floor",
     floorRole.id,
     passwordHash,
   );
-  return { cashier, floor };
+  return { cashier, cashier2, floor };
 }
 
 export function seedRental(

@@ -3,7 +3,8 @@ import type { Prisma } from '../../generated/prisma/client.ts';
 import type { AuditRow } from './audit-logs.repository.ts';
 import {
   auditArtistDetails, auditCashierDetails, auditCheckInDetails, auditDiningTableDetails,
-  auditEntityId, auditFailureDetails, auditOutput, auditProgramDetails,
+  auditEntityId, auditFailureDetails, auditOrderCreatedDetails, auditOrderItemsChangedDetails,
+  auditOutput, auditProgramDetails,
   auditRoomExtendedDetails, auditRoomMovedDetails, auditSafeDetails, auditServiceAreaDetails,
   auditShiftCashMovementDetails, auditTableReleasedDetails,
 } from './audit-logs.schema.ts';
@@ -49,6 +50,10 @@ function detailSchema({ action, entityType }: AuditRow) {
       return auditFailureDetails;
     case 'TABLE_RELEASED':
       return auditTableReleasedDetails;
+    case 'ORDER_CREATED':
+      return auditOrderCreatedDetails;
+    case 'ORDER_ITEMS_CHANGED':
+      return auditOrderItemsChangedDetails;
     case 'RECORD_CREATED':
     case 'RECORD_UPDATED':
     case 'RECORD_DELETED':

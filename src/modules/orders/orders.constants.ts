@@ -4,3 +4,10 @@ export const ORDER_ENTITY_TYPE = "Order";
 
 /** Counter order entry and reads require the sales-staff till permission. */
 export const ORDERS_MANAGE_PERMISSION = "sales.manage" as const;
+
+/** One idempotency namespace for every counter order entry, whatever its service context. */
+export const ORDER_ENTRY_SCOPE = "ORDER_ENTRY" as const;
+
+/** `order_items.notes` and the client request key column are both VARCHAR(255)/VARCHAR(128). */
+export const MAX_ORDER_NOTE_LENGTH = 255;
+export const MAX_ORDER_REQUEST_KEY_LENGTH = 128;

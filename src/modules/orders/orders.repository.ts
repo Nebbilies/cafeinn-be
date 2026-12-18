@@ -176,3 +176,88 @@ export function createRoomChargeOrder(
     select: { id: true },
   });
 }
+
+/** A new dine-in order always starts OPEN, empty, and bound to the open shift. */
+export function createDiningTableOrder(
+  tx: Transaction,
+  input: { createdInShiftId: number; diningTableId: number },
+): Promise<{ id: number }> {
+  return tx.order.create({
+    data: {
+      createdInShiftId: input.createdInShiftId,
+      serviceType: "DINE_IN",
+      diningTableId: input.diningTableId,
+      status: "OPEN",
+      totalAmount: 0,
+    },
+    select: { id: true },
+  });
+}
+
+export const orderItemSnapshotFields = {
+  id: true,
+  menuItemId: true,
+  quantity: true,
+  preparedQuantity: true,
+  cancelledQuantity: true,
+  unitPrice: true,
+  notes: true,
+} as const;
+
+export type OrderItemSnapshot = Prisma.OrderItemGetPayload<{
+  select: typeof orderItemSnapshotFields;
+}>;
+
+/** Every line of one order in insertion order, as audited before and after a write. */
+export function findOrderItemSnapshots(
+  tx: Transaction,
+  orderId: number,
+): Promise<OrderItemSnapshot[]> {
+  return tx.orderItem.findMany({
+    where: { orderId },
+    orderBy: { id: "asc" },
+    select: orderItemSnapshotFields,
+  });
+}
+
+/** Insert an add-on round as distinct rows so earlier price snapshots stay untouched. */
+export function createOrderItems(
+  tx: Transaction,
+  data: Prisma.OrderItemCreateManyInput[],
+) {
+  return tx.orderItem.createMany({ data });
+}
+
+export function findOrderEntryKey(
+  tx: Transaction,
+  scope: string,
+  requestKey: string,
+) {
+  return tx.orderIdempotencyKey.findUnique({
+    where: { scope_requestKey: { scope, requestKey } },
+    select: { id: true, requestFingerprint: true, orderId: true },
+  });
+}
+
+export function createOrderEntryKey(
+  tx: Transaction,
+  data: {
+    scope: string;
+    requestKey: string;
+    requestFingerprint: string;
+  },
+) {
+  return tx.orderIdempotencyKey.create({ data, select: { id: true } });
+}
+
+export function attachOrderEntryKeyOrder(
+  tx: Transaction,
+  id: number,
+  orderId: number,
+) {
+  return tx.orderIdempotencyKey.update({
+    where: { id },
+    data: { orderId },
+    select: { id: true },
+  });
+}

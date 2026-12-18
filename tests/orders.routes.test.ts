@@ -5,6 +5,8 @@ import { ApiError } from "../src/common/api-error.ts";
 import { authorize } from "../src/modules/auth/auth.service.ts";
 import { ORDERS_MANAGE_PERMISSION } from "../src/modules/orders/orders.constants.ts";
 import {
+  expectForeignOriginRejected,
+  expectInvalidBodies,
   expectInvalidIds,
   expectInvalidQueries,
   expectStaffSessionRequired,
@@ -18,6 +20,37 @@ import { fakeAuthTx, staff } from "./support/auth-fixture.ts";
 const ordersPath = "/api/v1/orders";
 const openPath = `${ordersPath}/open`;
 const cookie = "cafeinn_session=" + "c".repeat(64);
+
+const validEntryBody = {
+  serviceType: "DINE_IN",
+  diningTableId: 1,
+  lines: [{ menuItemId: 2, quantity: 1, notes: "less ice" }],
+  requestId: "request-0001",
+};
+
+const invalidEntryBodies = [
+  {},
+  { serviceType: "TAKEAWAY" },
+  { serviceType: "STUDY_ROOM", roomRentalId: 1 },
+  { serviceType: "DINE_IN" },
+  { serviceType: "DINE_IN", diningTableId: 0 },
+  { serviceType: "DINE_IN", diningTableId: -1 },
+  { serviceType: "DINE_IN", diningTableId: 1.5 },
+  { serviceType: "DINE_IN", diningTableId: "1" },
+  { serviceType: "DINE_IN", diningTableId: 2_147_483_648 },
+  { serviceType: "DINE_IN", diningTableId: 1, roomRentalId: 2 },
+  { serviceType: "DINE_IN", diningTableId: 1, unexpected: true },
+  { serviceType: "DINE_IN", diningTableId: 1, lines: "not-an-array" },
+  { serviceType: "DINE_IN", diningTableId: 1, lines: [{ menuItemId: 2, quantity: 0 }] },
+  { serviceType: "DINE_IN", diningTableId: 1, lines: [{ menuItemId: 2, quantity: 1.5 }] },
+  { serviceType: "DINE_IN", diningTableId: 1, lines: [{ menuItemId: 2, quantity: 65_536 }] },
+  { serviceType: "DINE_IN", diningTableId: 1, lines: [{ menuItemId: 0, quantity: 1 }] },
+  { serviceType: "DINE_IN", diningTableId: 1, lines: [{ menuItemId: 2, quantity: 1, notes: "a".repeat(256) }] },
+  { serviceType: "DINE_IN", diningTableId: 1, lines: [{ menuItemId: 2, quantity: 1, unexpected: true }] },
+  { serviceType: "DINE_IN", diningTableId: 1, requestId: "" },
+  { serviceType: "DINE_IN", diningTableId: 1, requestId: "a".repeat(129) },
+  "not-an-object",
+];
 
 const invalidContextQueries = [
   "",
@@ -75,7 +108,24 @@ test("order reads require a staff session and are never cached", async (context)
   await expectStaffSessionRequired(base, [
     ["GET", openPath],
     ["GET", `${ordersPath}/42`],
+    ["POST", ordersPath, validEntryBody],
   ]);
+});
+
+test("order entry rejects foreign origins before authentication and validation", async (context) => {
+  const base = await serve(createApp(), context);
+  await expectForeignOriginRejected(base, [["POST", ordersPath]]);
+});
+
+test("order entry validates the dine-in context, lines, notes, and request key", async (context) => {
+  const base = await serve(createApp(), context);
+  await expectInvalidBodies(
+    base,
+    "POST",
+    ordersPath,
+    invalidEntryBodies,
+    cookie,
+  );
 });
 
 test("order reads require the sales.manage grant", async () => {
@@ -118,9 +168,39 @@ test("the literal open path is registered before the order identifier route", as
   assert.notEqual(error.code, "INVALID_INPUT");
 });
 
-test("OpenAPI documents both order read endpoints", async (context) => {
+test("OpenAPI documents both order read endpoints and dine-in entry", async (context) => {
   const base = await serve(createApp(), context);
   const document = await (await fetch(`${base}/api-docs.json`)).json();
+
+  const entry = openApiStaffOnlyOperations(document, ordersPath, ["post"]).post;
+  assert.equal(entry.requestBody.required, true);
+  const request = entry.requestBody.content["application/json"].schema;
+  assert.equal(request.oneOf.length, 1);
+  const dineIn = request.oneOf[0];
+  assert.deepEqual(dineIn.required, ["serviceType", "diningTableId"]);
+  assert.deepEqual(dineIn.properties.serviceType.enum, ["DINE_IN"]);
+  assert.equal(dineIn.properties.diningTableId.minimum, 0);
+  assert.equal(dineIn.properties.diningTableId.exclusiveMinimum, true);
+  assert.equal(dineIn.properties.diningTableId.maximum, 2_147_483_647);
+  assert.deepEqual(dineIn.properties.lines.items.required, ["menuItemId", "quantity"]);
+  assert.equal(dineIn.properties.lines.items.properties.quantity.minimum, 1);
+  assert.equal(dineIn.properties.lines.items.properties.quantity.maximum, 65_535);
+  assert.equal(dineIn.properties.lines.items.properties.notes.maxLength, 255);
+  assert.equal(dineIn.properties.requestId.maxLength, 128);
+  for (const status of [200, 201, 400, 401, 403, 404, 409, 422, 500]) {
+    assert.ok(entry.responses[status], String(status));
+  }
+  for (const status of [200, 201]) {
+    const body = entry.responses[status].content["application/json"].schema;
+    assert.deepEqual(sortedKeys(body.properties), ["created", "order"]);
+    assert.deepEqual(body.required, ["order", "created"]);
+  }
+  assert.match(entry.responses["400"].description, /INVALID_INPUT/);
+  assert.match(entry.responses["404"].description, /TABLE_NOT_FOUND/);
+  assert.match(entry.responses["409"].description, /ORDER_REQUEST_CONFLICT/);
+  assert.match(entry.responses["422"].description, /AREA_UNAVAILABLE/);
+  assert.match(entry.responses["403"].description, /ORIGIN_REJECTED/);
+  assert.match(entry.responses["403"].description, new RegExp(ORDERS_MANAGE_PERMISSION));
 
   const open = openApiStaffOnlyOperations(document, openPath, ["get"]).get;
   const parameters = openApiParameters(open);

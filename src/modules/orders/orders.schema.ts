@@ -1,6 +1,13 @@
 import { z } from "zod";
-import { MAX_SIGNED_INT } from "../../common/constants/database-limits.constants.ts";
+import {
+  MAX_SIGNED_INT,
+  MAX_UNSIGNED_SMALLINT,
+} from "../../common/constants/database-limits.constants.ts";
 import { positiveIntId } from "../../common/schemas/positive-int-id.schema.ts";
+import {
+  MAX_ORDER_NOTE_LENGTH,
+  MAX_ORDER_REQUEST_KEY_LENGTH,
+} from "./orders.constants.ts";
 
 const id = z.int().positive().max(MAX_SIGNED_INT);
 const money = z.int().nonnegative();
@@ -78,4 +85,48 @@ export const openOrderOutput = z.strictObject({
   order: orderDto.nullable(),
 });
 
+/** One requested line snapshots the menu price when it is inserted, never later. */
+export const orderLineInput = z.strictObject({
+  menuItemId: id,
+  quantity: z.int().min(1).max(MAX_UNSIGNED_SMALLINT),
+  notes: z.string().max(MAX_ORDER_NOTE_LENGTH).nullable().optional(),
+});
+
+const requestKey = z
+  .string()
+  .min(1)
+  .max(MAX_ORDER_REQUEST_KEY_LENGTH)
+  .optional();
+
+/**
+ * A dine-in entry needs a dining table and no rental. The strict object rejects a
+ * supplied `roomRentalId` or any other unknown key as invalid input, while an
+ * empty `lines` array still creates a valid fee-only order.
+ */
+const dineInOrderEntry = z.strictObject({
+  serviceType: z.literal("DINE_IN"),
+  diningTableId: id,
+  lines: z.array(orderLineInput).default([]),
+  requestId: requestKey,
+});
+
+/**
+ * Order-entry input is a discriminated union on `serviceType`, so each service
+ * context declares exactly the context fields it requires. Study-room and
+ * takeaway variants extend this array without flattening the invariant into
+ * optional fields.
+ */
+export const orderEntryInput = z.discriminatedUnion("serviceType", [
+  dineInOrderEntry,
+]);
+
+export const orderEntryOutput = z.strictObject({
+  order: orderDto,
+  /** True only when this request inserted the order, false when it reused one or replayed. */
+  created: z.boolean(),
+});
+
+export type OrderEntryInput = z.infer<typeof orderEntryInput>;
+export type OrderLineInput = z.infer<typeof orderLineInput>;
+export type DineInOrderEntry = z.infer<typeof dineInOrderEntry>;
 export type OpenOrderQuery = z.infer<typeof openOrderQuery>;

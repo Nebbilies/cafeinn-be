@@ -4,6 +4,8 @@ import { ORDERS_MANAGE_PERMISSION } from "../modules/orders/orders.constants.ts"
 import {
   openOrderOutput,
   orderDto,
+  orderEntryInput,
+  orderEntryOutput,
 } from "../modules/orders/orders.schema.ts";
 
 const error = z.strictObject({
@@ -24,12 +26,25 @@ function jsonContent(schema: z.ZodType) {
   };
 }
 
+/** Request bodies describe what a caller may send, so omit output defaults from `required`. */
+function jsonInputContent(schema: z.ZodType) {
+  return {
+    "application/json": {
+      schema: z.toJSONSchema(schema, { target: "openapi-3.0", io: "input" }),
+    },
+  };
+}
+
 const unauthorized = {
   description: "SESSION_REQUIRED. Missing or expired staff session.",
   content: errorContent,
 };
 const forbidden = {
   description: `FORBIDDEN requires ${ORDERS_MANAGE_PERMISSION}.`,
+  content: errorContent,
+};
+const forbiddenWrite = {
+  description: `FORBIDDEN requires ${ORDERS_MANAGE_PERMISSION}. A mutation from an untrusted origin answers 403 ORIGIN_REJECTED before authentication.`,
   content: errorContent,
 };
 const internalError = {
@@ -60,7 +75,66 @@ const orderPathId = {
 const contextDescription =
   "Supply exactly one context. tableId looks up a dining table; rentalId follows the study-room transfer chain to its current stay.";
 
+const orderEntryOperation = {
+  tags,
+  security,
+  summary: "Enter a dine-in order at the counter",
+  description:
+    `Enters one counter order for a dining table during an open cashier shift. The request locks the table, asserts the table and its area are live and ACTIVE, ` +
+    `and occupies the table before any order write. Consecutive requests for the same table reuse its existing OPEN order and insert each provided line as a new OrderItem row; ` +
+    `after the prior order is PAID, a new OPEN order starts without modifying the paid order. The table is never released by order entry. ` +
+    `Every provided menu item is validated and locked through the menu seam, so an item that is out of stock, discontinued, or deleted rolls the whole request back as ` +
+    `409 MENU_ITEM_UNAVAILABLE, and each new line snapshots the current unit price. The order total is recomputed from its items, assigned event surcharges, and room charges. ` +
+    `Order creation is audited as ORDER_CREATED and each add-on round as ORDER_ITEMS_CHANGED with before/after line details. ` +
+    `An empty lines array creates a valid fee-only order. ` +
+    `A client requestId makes the write idempotent: replaying the same requestId and payload returns the original order with created false and adds no lines, while reusing the requestId ` +
+    `with a different payload answers 409 ORDER_REQUEST_CONFLICT. Concurrent identical submissions resolve on the database idempotency key, never on a session lock. ` +
+    `New lines immediately appear in the preparation queue with their own createdAt wait clock. ` +
+    `Responds 201 when this request created the order and 200 when it reused an open order or replayed the request. Requires ${ORDERS_MANAGE_PERMISSION}.`,
+  requestBody: {
+    required: true,
+    content: jsonInputContent(orderEntryInput),
+  },
+  responses: {
+    "201": {
+      description:
+        "A new OPEN order was created for the dining table with the requested lines.",
+      content: jsonContent(orderEntryOutput),
+    },
+    "200": {
+      description:
+        "The dining table's existing OPEN order was reused, or an identical requestId replayed the original response.",
+      content: jsonContent(orderEntryOutput),
+    },
+    "400": {
+      description:
+        "INVALID_INPUT. The body is not a DINE_IN entry with a positive diningTableId, no roomRentalId, lines of positive 16-bit integer quantities, and notes up to 255 characters.",
+      content: errorContent,
+    },
+    "401": unauthorized,
+    "403": forbiddenWrite,
+    "404": {
+      description: "TABLE_NOT_FOUND. The dining table does not exist or is soft-deleted.",
+      content: errorContent,
+    },
+    "409": {
+      description:
+        "SHIFT_NOT_OPEN when no cashier shift is open, MENU_ITEM_UNAVAILABLE when a requested item cannot be sold, or ORDER_REQUEST_CONFLICT when the requestId already holds a different payload.",
+      content: errorContent,
+    },
+    "422": {
+      description:
+        "TABLE_UNAVAILABLE when the dining table is not ACTIVE, or AREA_UNAVAILABLE when its service area is inactive or soft-deleted.",
+      content: errorContent,
+    },
+    "500": internalError,
+  },
+};
+
 export const orderPaths = {
+  "/api/v1/orders": {
+    post: orderEntryOperation,
+  },
   "/api/v1/orders/open": {
     get: {
       tags,
