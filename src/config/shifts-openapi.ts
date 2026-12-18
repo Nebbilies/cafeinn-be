@@ -257,7 +257,7 @@ export const shiftPaths = {
         `The pending handover list (open orders, active room rentals with collected and remaining amounts, unresolved refund requests, and ` +
         `RECONCILIATION_REQUIRED transactions) is captured into the SHIFT_CLOSED audit details without changing any order, room rental, refund request, ` +
         `or payment transaction, and the next shift does not have to be open first. countedCash becomes the next shift's opening handover figure. ` +
-        `Repeating the same payload on a closed shift returns the stored close result without a second SHIFT_CLOSED audit row, while different values return 409 SHIFT_ALREADY_CLOSED. ` +
+        `Repeating the same payload on a closed shift returns the stored close result without a second SHIFT_CLOSED audit row when a complete stored snapshot exists; different values or a missing/invalid stored snapshot return 409 SHIFT_ALREADY_CLOSED. ` +
         `The drawer lock serializes concurrent closes, and any failure rolls back to an open shift. ` +
         `This endpoint addresses a shift by ID, so SHIFT_NOT_OPEN is not raised here: it stays enforced by the open-shift seam and by drawer ` +
         `movements for collections, refunds, and cash movements attempted after a close. ` +
@@ -294,7 +294,7 @@ export const shiftPaths = {
         },
         "409": {
           description:
-            "SHIFT_ALREADY_CLOSED when the addressed shift is closed with different values. SHIFT_WRITE_CONFLICT when the drawer write lock cannot be acquired in time.",
+            "SHIFT_ALREADY_CLOSED when the addressed shift is closed with different values or lacks a valid stored SHIFT_CLOSED snapshot to replay. SHIFT_WRITE_CONFLICT when the drawer write lock cannot be acquired in time.",
           content: errorContent,
         },
         "500": internalError,
