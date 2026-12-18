@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createApp } from "../src/app.ts";
 import { isMysqlLockConflict } from "../src/database/mysql-lock-conflict.ts";
 import { disconnectDatabase, getPrisma } from "../src/database/prisma.ts";
 import { transaction } from "../src/database/transaction.ts";
@@ -8,18 +9,27 @@ import {
   recalculateOrderTotal,
 } from "../src/modules/orders/orders.public.ts";
 import {
+  openOrderOutput,
+  orderDto,
+} from "../src/modules/orders/orders.schema.ts";
+import {
   lockActiveRental,
   lockRental,
 } from "../src/modules/rentals/rentals.public.ts";
+import { login, requestJson } from "./support/db-integration.ts";
+import { serve } from "./support/http-fixture.ts";
 import {
   addHours,
   linkRentalToOrder,
+  ORDERS_STAFF_PASSWORD,
   POS_NOON,
   seedCollection,
+  seedDiningTable,
   seedEventSurcharge,
   seedOrder,
   seedOrderItem,
   seedOrdersBase,
+  seedOrderStaff,
   seedRental,
   seedRoom,
 } from "./support/orders-fixture.ts";
@@ -48,6 +58,18 @@ test("POS order foundation on isolated MySQL", async (context) => {
   assert.equal(await db.order.count(), 0);
   const base = await seedOrdersBase(db);
   const secondRoom = await seedRoom(db, "P2", "POS room two");
+  const http = await serve(createApp(), context);
+  const staffAccounts = await seedOrderStaff(db);
+  const viewer = await login(
+    http,
+    staffAccounts.cashier.username,
+    ORDERS_STAFF_PASSWORD,
+  );
+  const floorViewer = await login(
+    http,
+    staffAccounts.floor.username,
+    ORDERS_STAFF_PASSWORD,
+  );
 
   await context.test("lockActiveRental reports a missing rental", async () => {
     await assert.rejects(transaction((tx) => lockActiveRental(tx, 9_999_999)), {
@@ -319,5 +341,291 @@ test("POS order foundation on isolated MySQL", async (context) => {
     assert.equal(closed.totalAmount, 40_000);
     const unchanged = await db.order.findUniqueOrThrow({ where: { id: paidOrder.id } });
     assert.equal(unchanged.totalAmount, 40_000);
+  });
+
+  await context.test("order detail reports the persisted three-source breakdown and line states", async () => {
+    const rental = await seedRental(db, {
+      roomId: base.room.id,
+      checkedInAt: addHours(POS_NOON, 30),
+      amount: 60_000,
+    });
+    const order = await seedOrder(db, {
+      shiftId: base.shift.id,
+      roomRentalId: rental.id,
+      totalAmount: 175_000,
+    });
+    await linkRentalToOrder(db, rental.id, order.id);
+    const pending = await seedOrderItem(db, {
+      orderId: order.id,
+      menuItemId: base.menuItem.id,
+      quantity: 3,
+      preparedQuantity: 2,
+      unitPrice: 25_000,
+      notes: "less ice",
+    });
+    const prepared = await seedOrderItem(db, {
+      orderId: order.id,
+      menuItemId: base.menuItem.id,
+      quantity: 2,
+      preparedQuantity: 2,
+      unitPrice: 10_000,
+    });
+    const cancelled = await seedOrderItem(db, {
+      orderId: order.id,
+      menuItemId: base.menuItem.id,
+      quantity: 1,
+      cancelledQuantity: 1,
+      unitPrice: 5_000,
+    });
+    const surcharge = await seedEventSurcharge(db, {
+      areaId: base.area.id,
+      orderId: order.id,
+      amount: 20_000,
+    });
+    const collection = await seedCollection(db, {
+      shiftId: base.shift.id,
+      amount: 150_000,
+      allocations: [
+        { orderId: order.id, amount: 80_000 },
+        { eventSurchargeId: surcharge.id, amount: 20_000 },
+        { roomRentalId: rental.id, amount: 50_000 },
+      ],
+    });
+    await db.refundRequest.create({
+      data: {
+        allocationId: collection.paymentAllocations[0].id,
+        amount: 30_000,
+        status: "COMPLETED",
+        reason: "POS read refund",
+      },
+    });
+
+    const response = await requestJson(
+      http,
+      "GET",
+      `/api/v1/orders/${order.id}`,
+      viewer.cookie,
+    );
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "private, no-store");
+    const body = orderDto.parse(response.body);
+    assert.equal(body.id, order.id);
+    assert.equal(body.code, "DH" + String(order.id).padStart(3, "0"));
+    assert.equal(body.serviceType, "STUDY_ROOM");
+    assert.equal(body.status, "OPEN");
+    assert.equal(body.diningTableId, null);
+    assert.equal(body.roomRentalId, rental.id);
+    assert.equal(body.createdInShiftId, base.shift.id);
+    assert.equal(body.itemsAmount, 95_000);
+    assert.equal(body.surchargeAmount, 20_000);
+    assert.equal(body.roomCharge, 60_000);
+    assert.equal(body.totalAmount, 175_000);
+    assert.equal(body.paidAmount, 120_000);
+    assert.equal(body.dueAmount, 55_000);
+    assert.deepEqual(body.surcharges, [{ id: surcharge.id, amount: 20_000 }]);
+    assert.deepEqual(body.roomCharges, [
+      { rentalId: rental.id, roomId: base.room.id, amount: 60_000 },
+    ]);
+    assert.deepEqual(
+      body.items.map((item) => item.id),
+      [pending.id, prepared.id, cancelled.id],
+    );
+
+    const [pendingLine, preparedLine, cancelledLine] = body.items;
+    assert.equal(pendingLine.menuItemName, "POS coffee");
+    assert.equal(pendingLine.remainingQuantity, 1);
+    assert.equal(pendingLine.status, "PENDING");
+    assert.equal(pendingLine.lineTotal, 75_000);
+    assert.equal(pendingLine.notes, "less ice");
+    assert.equal(preparedLine.remainingQuantity, 0);
+    assert.equal(preparedLine.status, "PREPARED");
+    assert.equal(preparedLine.lineTotal, 20_000);
+    assert.equal(cancelledLine.remainingQuantity, 0);
+    assert.equal(cancelledLine.status, "CANCELLED");
+    assert.equal(cancelledLine.lineTotal, 0);
+
+    const persisted = await db.order.findUniqueOrThrow({
+      where: { id: order.id },
+    });
+    assert.equal(persisted.totalAmount, body.totalAmount);
+  });
+
+  await context.test("fee-only and room-only orders report empty items with their amounts", async () => {
+    const rental = await seedRental(db, {
+      roomId: secondRoom.id,
+      checkedInAt: addHours(POS_NOON, 50),
+      amount: 45_000,
+    });
+    const order = await seedOrder(db, {
+      shiftId: base.shift.id,
+      roomRentalId: rental.id,
+    });
+    await linkRentalToOrder(db, rental.id, order.id);
+    await seedEventSurcharge(db, {
+      areaId: base.area.id,
+      orderId: order.id,
+      amount: 30_000,
+    });
+    await seedCollection(db, {
+      shiftId: base.shift.id,
+      amount: 25_000,
+      allocations: [{ orderId: order.id, amount: 25_000 }],
+    });
+
+    const response = await requestJson(
+      http,
+      "GET",
+      `/api/v1/orders/${order.id}`,
+      viewer.cookie,
+    );
+    assert.equal(response.status, 200);
+    const body = orderDto.parse(response.body);
+    assert.deepEqual(body.items, []);
+    assert.equal(body.itemsAmount, 0);
+    assert.equal(body.surchargeAmount, 30_000);
+    assert.equal(body.roomCharge, 45_000);
+    assert.equal(body.totalAmount, 75_000);
+    assert.equal(body.paidAmount, 25_000);
+    assert.equal(body.dueAmount, 50_000);
+  });
+
+  await context.test("open lookup finds the table's open order and ignores closed ones", async () => {
+    const table = await seedDiningTable(db, {
+      areaId: base.area.id,
+      code: "R91",
+    });
+    await seedOrder(db, {
+      shiftId: base.shift.id,
+      diningTableId: table.id,
+      status: "PAID",
+      totalAmount: 10_000,
+    });
+    const open = await seedOrder(db, {
+      shiftId: base.shift.id,
+      diningTableId: table.id,
+    });
+    await seedOrderItem(db, {
+      orderId: open.id,
+      menuItemId: base.menuItem.id,
+      quantity: 1,
+      unitPrice: 25_000,
+    });
+
+    const found = await requestJson(
+      http,
+      "GET",
+      `/api/v1/orders/open?tableId=${table.id}`,
+      viewer.cookie,
+    );
+    assert.equal(found.status, 200);
+    const foundBody = openOrderOutput.parse(found.body);
+    assert.equal(foundBody.order?.id, open.id);
+    assert.equal(foundBody.order?.serviceType, "DINE_IN");
+    assert.equal(foundBody.order?.diningTableId, table.id);
+    assert.deepEqual(
+      foundBody.order?.items.map((item) => item.lineTotal),
+      [25_000],
+    );
+
+    await db.order.update({ where: { id: open.id }, data: { status: "PAID" } });
+    const settled = await requestJson(
+      http,
+      "GET",
+      `/api/v1/orders/open?tableId=${table.id}`,
+      viewer.cookie,
+    );
+    assert.equal(settled.status, 200);
+    assert.deepEqual(settled.body, { order: null });
+
+    const cancelledTable = await seedDiningTable(db, {
+      areaId: base.area.id,
+      code: "R92",
+    });
+    await seedOrder(db, {
+      shiftId: base.shift.id,
+      diningTableId: cancelledTable.id,
+      status: "CANCELLED",
+    });
+    const cancelled = await requestJson(
+      http,
+      "GET",
+      `/api/v1/orders/open?tableId=${cancelledTable.id}`,
+      viewer.cookie,
+    );
+    assert.deepEqual(cancelled.body, { order: null });
+  });
+
+  await context.test("open lookup follows a transferred rental chain", async () => {
+    const chainFromRoom = await seedRoom(db, "P8", "POS chain one");
+    const chainToRoom = await seedRoom(db, "P9", "POS chain two");
+    const chainFrom = await seedRental(db, {
+      roomId: chainFromRoom.id,
+      checkedInAt: addHours(POS_NOON, 60),
+      checkedOutAt: addHours(POS_NOON, 61),
+      amount: 50_000,
+    });
+    const chainTo = await seedRental(db, {
+      roomId: chainToRoom.id,
+      checkedInAt: addHours(POS_NOON, 61),
+    });
+    await db.auditLog.create({
+      data: {
+        action: "ROOM_MOVED",
+        entityType: "RoomRental",
+        entityKey: { id: chainTo.id },
+        details: { oldRentalId: chainFrom.id, newRentalId: chainTo.id },
+      },
+    });
+    const order = await seedOrder(db, {
+      shiftId: base.shift.id,
+      roomRentalId: chainFrom.id,
+    });
+    await linkRentalToOrder(db, chainFrom.id, order.id);
+
+    const lookups = await Promise.all(
+      [chainFrom.id, chainTo.id].map((rentalId) =>
+        requestJson(
+          http,
+          "GET",
+          `/api/v1/orders/open?rentalId=${rentalId}`,
+          viewer.cookie,
+        ),
+      ),
+    );
+    for (const lookup of lookups) {
+      assert.equal(lookup.status, 200);
+      assert.equal(openOrderOutput.parse(lookup.body).order?.id, order.id);
+    }
+
+    await db.order.update({ where: { id: order.id }, data: { status: "PAID" } });
+    const settled = await requestJson(
+      http,
+      "GET",
+      `/api/v1/orders/open?rentalId=${chainTo.id}`,
+      viewer.cookie,
+    );
+    assert.deepEqual(settled.body, { order: null });
+  });
+
+  await context.test("order reads enforce session, grant, and order existence", async () => {
+    const order = await seedOrder(db, { shiftId: base.shift.id });
+    const path = `/api/v1/orders/${order.id}`;
+
+    const anonymous = await requestJson(http, "GET", path);
+    assert.equal(anonymous.status, 401);
+    assert.equal(anonymous.body.error.code, "SESSION_REQUIRED");
+
+    const forbidden = await requestJson(http, "GET", path, floorViewer.cookie);
+    assert.equal(forbidden.status, 403);
+    assert.equal(forbidden.body.error.code, "FORBIDDEN");
+
+    const missing = await requestJson(
+      http,
+      "GET",
+      "/api/v1/orders/9999999",
+      viewer.cookie,
+    );
+    assert.equal(missing.status, 404);
+    assert.equal(missing.body.error.code, "ORDER_NOT_FOUND");
   });
 });

@@ -1,6 +1,11 @@
 import type { Prisma, PrismaClient } from "../../src/generated/prisma/client.ts";
+import type { OrderServiceType } from "../../src/generated/prisma/enums.ts";
+import { hashPassword } from "../../src/modules/auth/auth-password.ts";
 
 const HOUR_MS = 3_600_000;
+
+/** Password of both order-read staff accounts created by `seedOrderStaff`. */
+export const ORDERS_STAFF_PASSWORD = "orders-read-Pass-123";
 
 /** One fixed instant so transfer edges share exact check-out and check-in times. */
 export const POS_NOON = new Date("2026-12-18T05:00:00.000Z");
@@ -51,6 +56,72 @@ export function seedRoom(db: PrismaClient, code: string, name: string) {
   });
 }
 
+/** A vacant table in an existing service area, ready for dine-in order reads. */
+export function seedDiningTable(
+  db: PrismaClient,
+  input: { areaId: number; code: string; seats?: number },
+) {
+  return db.diningTable.create({
+    data: {
+      areaId: input.areaId,
+      code: input.code,
+      seats: input.seats ?? 2,
+      status: "ACTIVE",
+      occupancy: "VACANT",
+    },
+  });
+}
+
+function createStaffAccount(
+  db: PrismaClient,
+  username: string,
+  roleId: number,
+  passwordHash: string,
+) {
+  return db.employee.create({
+    data: {
+      username,
+      fullName: `Orders ${username}`,
+      email: `${username}@example.test`,
+      passwordHash,
+      status: "ACTIVE",
+      employeeRoles: { create: { roleId } },
+    },
+  });
+}
+
+/**
+ * The grants and accounts the HTTP read suite signs in with: one cashier holding
+ * `sales.manage` and one floor account holding none of it. The orders schema is
+ * migrated empty, so the suite creates the grants it needs.
+ */
+export async function seedOrderStaff(db: PrismaClient) {
+  const salesManage = await db.permission.create({
+    data: { code: "sales.manage" },
+  });
+  const salesRole = await db.role.create({
+    data: {
+      name: "SALES_STAFF",
+      rolePermissions: { create: { permissionId: salesManage.id } },
+    },
+  });
+  const floorRole = await db.role.create({ data: { name: "EVENT_STAFF" } });
+  const passwordHash = await hashPassword(ORDERS_STAFF_PASSWORD);
+  const cashier = await createStaffAccount(
+    db,
+    "orders-cashier",
+    salesRole.id,
+    passwordHash,
+  );
+  const floor = await createStaffAccount(
+    db,
+    "orders-floor",
+    floorRole.id,
+    passwordHash,
+  );
+  return { cashier, floor };
+}
+
 export function seedRental(
   db: PrismaClient,
   input: {
@@ -79,21 +150,33 @@ export function seedRental(
   });
 }
 
-/** Dine-in context is unused here, so every fixture order is takeaway or room service. */
+function orderServiceType(
+  diningTableId: number | null,
+  roomRentalId: number | null,
+): OrderServiceType {
+  if (diningTableId !== null) return "DINE_IN";
+  if (roomRentalId !== null) return "STUDY_ROOM";
+  return "TAKEAWAY";
+}
+
+/** An order in the requested service context: a table, a rental, or takeaway. */
 export function seedOrder(
   db: PrismaClient,
   input: {
     shiftId: number;
     roomRentalId?: number;
-    status?: "OPEN" | "PAID";
+    diningTableId?: number;
+    status?: "OPEN" | "PAID" | "CANCELLED";
     totalAmount?: number;
   },
 ) {
   const roomRentalId = input.roomRentalId ?? null;
+  const diningTableId = input.diningTableId ?? null;
   return db.order.create({
     data: {
       createdInShiftId: input.shiftId,
-      serviceType: roomRentalId === null ? "TAKEAWAY" : "STUDY_ROOM",
+      serviceType: orderServiceType(diningTableId, roomRentalId),
+      diningTableId,
       roomRentalId,
       status: input.status ?? "OPEN",
       totalAmount: input.totalAmount ?? 0,
@@ -108,7 +191,9 @@ export function seedOrderItem(
     menuItemId: number;
     quantity: number;
     unitPrice: number;
+    preparedQuantity?: number;
     cancelledQuantity?: number;
+    notes?: string;
   },
 ) {
   return db.orderItem.create({
@@ -116,8 +201,10 @@ export function seedOrderItem(
       orderId: input.orderId,
       menuItemId: input.menuItemId,
       quantity: input.quantity,
+      preparedQuantity: input.preparedQuantity ?? 0,
       cancelledQuantity: input.cancelledQuantity ?? 0,
       unitPrice: input.unitPrice,
+      notes: input.notes ?? null,
     },
   });
 }
