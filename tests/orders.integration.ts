@@ -659,12 +659,11 @@ test("POS order foundation on isolated MySQL", async (context) => {
           if (prop !== "$queryRaw") return Reflect.get(target, prop, receiver);
           return async (strings: TemplateStringsArray, ...values: unknown[]) => {
             const rows = await target.$queryRaw(strings, ...values);
-            if (!renderedQuery(strings, values).includes("WITH RECURSIVE")) {
-              return rows;
+            if (renderedQuery(strings, values).includes("WITH RECURSIVE")) {
+              head = await appendRentalTransfer(head.id, room.id, transferAt);
+              transferAt = addHours(transferAt, 1);
+              transfers += 1;
             }
-            head = await appendRentalTransfer(head.id, room.id, transferAt);
-            transferAt = addHours(transferAt, 1);
-            transfers += 1;
             return rows;
           };
         },
