@@ -2,7 +2,7 @@
 CREATE TABLE `order_idempotency_keys` (
     `id` INTEGER NOT NULL AUTO_INCREMENT,
     `scope` VARCHAR(64) NOT NULL,
-    `request_key` VARCHAR(128) NOT NULL,
+    `request_key` VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
     `request_fingerprint` VARCHAR(64) NOT NULL,
     `order_id` INTEGER NULL,
     `created_at` TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),

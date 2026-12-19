@@ -19,6 +19,40 @@ export type RentalContext = Prisma.RoomRentalGetPayload<{
   select: typeof rentalContextFields;
 }>;
 
+type RawRentalContextRow = {
+  id: number | bigint;
+  roomId: number | bigint;
+  roomBookingId: number | bigint | null;
+  roomChargeOrderId: number | bigint | null;
+  checkedInAt: Date;
+  expectedCheckoutAt: Date;
+  checkedOutAt: Date | null;
+  hourlyRate: number | bigint;
+  minimumDurationMinutes: number | bigint;
+  roundingMinutes: number | bigint;
+  amount: number | bigint | null;
+};
+
+function nullableNumber(value: number | bigint | null): number | null {
+  return value === null ? null : Number(value);
+}
+
+function toRentalContext(row: RawRentalContextRow): RentalContext {
+  return {
+    id: Number(row.id),
+    roomId: Number(row.roomId),
+    roomBookingId: nullableNumber(row.roomBookingId),
+    roomChargeOrderId: nullableNumber(row.roomChargeOrderId),
+    checkedInAt: row.checkedInAt,
+    expectedCheckoutAt: row.expectedCheckoutAt,
+    checkedOutAt: row.checkedOutAt,
+    hourlyRate: Number(row.hourlyRate),
+    minimumDurationMinutes: Number(row.minimumDurationMinutes),
+    roundingMinutes: Number(row.roundingMinutes),
+    amount: nullableNumber(row.amount),
+  };
+}
+
 /**
  * Shared `moves` and `rental_edges` CTE clauses for room-transfer resolution.
  * One unambiguous successor whose check-in equals the predecessor's check-out
@@ -73,6 +107,13 @@ export async function readRentalChain(
   return rows.map((row) => Number(row.rentalId));
 }
 
+const RENTAL_CONTEXT_COLUMNS = Prisma.sql`
+  id, room_id AS roomId, room_booking_id AS roomBookingId,
+  room_charge_order_id AS roomChargeOrderId, checked_in_at AS checkedInAt,
+  expected_checkout_at AS expectedCheckoutAt, checked_out_at AS checkedOutAt,
+  hourly_rate AS hourlyRate, minimum_duration_minutes AS minimumDurationMinutes,
+  rounding_minutes AS roundingMinutes, amount`;
+
 /**
  * Lock one rental row with a transaction-scoped InnoDB lock and read its
  * context. InnoDB releases the lock on commit, rollback, or connection loss, so
@@ -82,14 +123,11 @@ export async function lockRentalRow(
   tx: Transaction,
   rentalId: number,
 ): Promise<RentalContext | null> {
-  const rows = await tx.$queryRaw<
-    { id: number | bigint }[]
-  >`SELECT id FROM room_rentals WHERE id = ${rentalId} FOR UPDATE`;
-  if (rows.length === 0) return null;
-  return tx.roomRental.findUnique({
-    where: { id: rentalId },
-    select: rentalContextFields,
-  });
+  const rows = await tx.$queryRaw<RawRentalContextRow[]>`
+    SELECT ${RENTAL_CONTEXT_COLUMNS}
+    FROM room_rentals WHERE id = ${rentalId} FOR UPDATE`;
+  const [row] = rows;
+  return row === undefined ? null : toRentalContext(row);
 }
 
 /**
@@ -102,14 +140,14 @@ export async function lockRentalRowsOrdered(
 ): Promise<Map<number, RentalContext>> {
   const ordered = [...new Set(rentalIds)].sort((a, b) => a - b);
   if (ordered.length === 0) return new Map();
-  await tx.$queryRaw<
-    { id: number | bigint }[]
-  >`SELECT id FROM room_rentals WHERE id IN (${Prisma.join(ordered)}) ORDER BY id ASC FOR UPDATE`;
-  const rows = await tx.roomRental.findMany({
-    where: { id: { in: ordered } },
-    select: rentalContextFields,
+  const rows = await tx.$queryRaw<RawRentalContextRow[]>`
+    SELECT ${RENTAL_CONTEXT_COLUMNS}
+    FROM room_rentals WHERE id IN (${Prisma.join(ordered)}) ORDER BY id ASC FOR UPDATE`;
+  const entries: [number, RentalContext][] = rows.map((row) => {
+    const rental = toRentalContext(row);
+    return [rental.id, rental];
   });
-  return new Map(rows.map((row) => [row.id, row]));
+  return new Map(entries);
 }
 
 /** Attach the order that owns one rental's room charge. Callers hold the rental lock. */

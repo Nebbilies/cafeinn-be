@@ -205,6 +205,53 @@ async function findReplay(
   return presentEntryResult(tx, orderId, false);
 }
 
+/** The committed order of one request key, or null when the key has not been written. */
+async function presentCommittedReplay(
+  tx: Transaction,
+  scope: string,
+  requestId: string,
+  fingerprint: string,
+) {
+  const orderId = await findCommittedKeyOrderId(tx, scope, requestId, fingerprint);
+  return orderId === null ? null : presentOrderById(tx, orderId);
+}
+
+function isShiftNotOpen(error: unknown) {
+  return (
+    error instanceof ApiError &&
+    error.status === 409 &&
+    error.code === "SHIFT_NOT_OPEN"
+  );
+}
+
+/**
+ * Require an open shift, but let a request key committed just as the shift
+ * closed still replay or report its fingerprint conflict instead of failing as
+ * SHIFT_NOT_OPEN.
+ */
+async function requireOpenShiftOrCommittedReplay<T>(
+  tx: Transaction,
+  requestId: string | undefined,
+  scope: string,
+  fingerprint: string,
+  replayResult: (orderId: number) => Promise<T>,
+): Promise<{ shiftId: number } | { replay: T }> {
+  try {
+    const shift = await requireOpenShift(tx);
+    return { shiftId: shift.id };
+  } catch (error) {
+    if (requestId === undefined || !isShiftNotOpen(error)) throw error;
+    const orderId = await findCommittedKeyOrderId(
+      tx,
+      scope,
+      requestId,
+      fingerprint,
+    );
+    if (orderId === null) throw error;
+    return { replay: await replayResult(orderId) };
+  }
+}
+
 function unitPriceFor(
   priceByItemId: ReadonlyMap<number, number>,
   menuItemId: number,
@@ -492,14 +539,27 @@ async function createOrderEntry(
     const replay = await findReplay(tx, input.requestId, fingerprint);
     if (replay !== null) return replay;
   }
-  const shift = await requireOpenShift(tx);
+  const openShift = await requireOpenShiftOrCommittedReplay(
+    tx,
+    input.requestId,
+    ORDER_ENTRY_SCOPE,
+    fingerprint,
+    (orderId) => presentEntryResult(tx, orderId, false),
+  );
+  if ("replay" in openShift) return openShift.replay;
   if (input.serviceType === "DINE_IN") {
-    return createDineInEntry(tx, actor.id, input, shift.id, fingerprint);
+    return createDineInEntry(tx, actor.id, input, openShift.shiftId, fingerprint);
   }
   if (input.serviceType === "STUDY_ROOM") {
-    return createStudyRoomEntry(tx, actor.id, input, shift.id, fingerprint);
+    return createStudyRoomEntry(
+      tx,
+      actor.id,
+      input,
+      openShift.shiftId,
+      fingerprint,
+    );
   }
-  return createTakeawayEntry(tx, actor.id, input, shift.id, fingerprint);
+  return createTakeawayEntry(tx, actor.id, input, openShift.shiftId, fingerprint);
 }
 
 async function replayCommittedEntry(
@@ -580,18 +640,35 @@ async function addItemsToOrder(
   fingerprint: string,
 ) {
   const actor = await authorize(tx, token, ORDERS_MANAGE_PERMISSION);
-  const replayOrderId = await findCommittedKeyOrderId(
+  const replayedOrder = await presentCommittedReplay(
     tx,
     scope,
     input.requestId,
     fingerprint,
   );
-  if (replayOrderId !== null) {
-    return { order: await presentOrderById(tx, replayOrderId), replayed: true };
-  }
-  await requireOpenShift(tx);
+  if (replayedOrder !== null) return { order: replayedOrder, replayed: true };
+  const openShift = await requireOpenShiftOrCommittedReplay(
+    tx,
+    input.requestId,
+    scope,
+    fingerprint,
+    async (orderId) => ({
+      order: await presentOrderById(tx, orderId),
+      replayed: true,
+    }),
+  );
+  if ("replay" in openShift) return openShift.replay;
   const order = await lockOrderRow(tx, orderId);
   if (order === null) throw new ApiError(404, "ORDER_NOT_FOUND");
+  const lockedReplayOrder = await presentCommittedReplay(
+    tx,
+    scope,
+    input.requestId,
+    fingerprint,
+  );
+  if (lockedReplayOrder !== null) {
+    return { order: lockedReplayOrder, replayed: true };
+  }
   assertOrderOpenForAppend(order.status);
   await createOrderEntryKey(tx, {
     scope,
@@ -780,18 +857,30 @@ async function editOrderLine(
   fingerprint: string,
 ) {
   const actor = await authorize(tx, token, ORDERS_MANAGE_PERMISSION);
-  const replayOrderId = await findCommittedKeyOrderId(
+  const replayedOrder = await presentCommittedReplay(
     tx,
     scope,
     input.requestId,
     fingerprint,
   );
-  if (replayOrderId !== null) {
-    return { order: await presentOrderById(tx, replayOrderId) };
-  }
-  await requireOpenShift(tx);
+  if (replayedOrder !== null) return { order: replayedOrder };
+  const openShift = await requireOpenShiftOrCommittedReplay(
+    tx,
+    input.requestId,
+    scope,
+    fingerprint,
+    async (orderId) => ({ order: await presentOrderById(tx, orderId) }),
+  );
+  if ("replay" in openShift) return openShift.replay;
   const order = await lockOrderRow(tx, orderId);
   if (order === null) throw new ApiError(404, "ORDER_NOT_FOUND");
+  const lockedReplayOrder = await presentCommittedReplay(
+    tx,
+    scope,
+    input.requestId,
+    fingerprint,
+  );
+  if (lockedReplayOrder !== null) return { order: lockedReplayOrder };
   assertOrderOpenForEdit(order.status);
   const item = await lockOrderItemRow(tx, orderId, orderItemId);
   if (item === null) throw new ApiError(404, "ORDER_ITEM_NOT_FOUND");

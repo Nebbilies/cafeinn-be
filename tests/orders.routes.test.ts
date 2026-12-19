@@ -4,6 +4,7 @@ import { createApp } from "../src/app.ts";
 import { ApiError } from "../src/common/api-error.ts";
 import { authorize } from "../src/modules/auth/auth.service.ts";
 import { ORDERS_MANAGE_PERMISSION } from "../src/modules/orders/orders.constants.ts";
+import { orderRoutes } from "../src/modules/orders/orders.routes.ts";
 import {
   expectForeignOriginRejected,
   expectInvalidBodies,
@@ -277,17 +278,19 @@ test("order detail refuses malformed identifiers before storage access", async (
   );
 });
 
-test("the literal open path is registered before the order identifier route", async (context) => {
-  const base = await serve(createApp(), context);
-  const response = await fetch(`${base}${openPath}?tableId=1`, {
-    headers: { cookie },
-  });
-  const { error } = await response.json();
+test("the literal open path is registered before the order identifier route", () => {
+  const router = orderRoutes as unknown as {
+    stack: { route?: { path?: string } }[];
+  };
+  const paths = router.stack.flatMap((layer) => layer.route?.path ?? []);
+  const openIndex = paths.indexOf("/open");
+  const detailIndex = paths.indexOf("/:id");
+  assert.ok(openIndex >= 0, "the open route must be registered");
+  assert.ok(detailIndex >= 0, "the order detail route must be registered");
   assert.ok(
-    response.status === 401 || response.status === 500,
-    `the open handler must own the literal path, got ${response.status}`,
+    openIndex < detailIndex,
+    "the open handler must be registered before the identifier route",
   );
-  assert.notEqual(error.code, "INVALID_INPUT");
 });
 
 test("OpenAPI documents order reads, every entry variant, add-ons, and line edits", async (context) => {

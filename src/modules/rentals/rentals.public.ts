@@ -1,6 +1,9 @@
 import { ApiError } from "../../common/api-error.ts";
 import type { Transaction } from "../../database/transaction.ts";
-import { MAX_ACTIVE_RENTAL_LOCK_ATTEMPTS } from "./rentals.constants.ts";
+import {
+  MAX_ACTIVE_RENTAL_LOCK_ATTEMPTS,
+  RENTAL_TRANSFER_CHANGED,
+} from "./rentals.constants.ts";
 import {
   linkRentalChargeOrder,
   lockRentalRow,
@@ -105,9 +108,12 @@ async function lockRentalWithChainAttempt(
   if (rental === undefined || current === undefined) {
     throw new ApiError(404, "RENTAL_NOT_FOUND");
   }
-  if (current.checkedOutAt !== null && attempt < MAX_ACTIVE_RENTAL_LOCK_ATTEMPTS) {
+  if (current.checkedOutAt !== null) {
     const refreshedChain = await readRentalChain(tx, rentalId);
     if (refreshedChain.at(-1) !== currentId) {
+      if (attempt >= MAX_ACTIVE_RENTAL_LOCK_ATTEMPTS) {
+        throw new ApiError(409, RENTAL_TRANSFER_CHANGED);
+      }
       return lockRentalWithChainAttempt(tx, rentalId, attempt + 1);
     }
   }
@@ -117,7 +123,9 @@ async function lockRentalWithChainAttempt(
 /**
  * Lock both `rentalId` and the current head of its transfer chain in ascending
  * ID order so room-charge linkage on an earlier rental serializes cleanly with
- * counter orders on the current stay without deadlocking.
+ * counter orders on the current stay without deadlocking. Throws
+ * `409 RENTAL_TRANSFER_CHANGED` when the chain head keeps moving past the
+ * bounded lock attempts.
  */
 export function lockRentalWithChain(
   tx: Transaction,

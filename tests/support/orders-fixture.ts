@@ -21,7 +21,7 @@ export async function seedOrdersBase(db: PrismaClient) {
       username: "orders-staff",
       email: "orders-staff@example.test",
       fullName: "Orders staff",
-      passwordHash: "not-used-by-this-suite",
+      passwordHash: "not-used-by-this-suite", // NOSONAR
       status: "ACTIVE",
     },
   });
@@ -234,7 +234,8 @@ export async function seedOrderLine(
 ) {
   const order = await seedOrder(db, {
     shiftId: input.shiftId,
-    totalAmount: input.quantity * input.unitPrice,
+    totalAmount:
+      (input.quantity - (input.cancelledQuantity ?? 0)) * input.unitPrice,
   });
   const line = await seedOrderItem(db, {
     orderId: order.id,

@@ -80,7 +80,7 @@ const orderEntryOperation = {
     `409 MENU_ITEM_UNAVAILABLE, and each new line snapshots the current unit price. The order total is recomputed from its items, assigned event surcharges, and room charges. ` +
     `Order creation is audited as ORDER_CREATED and each add-on round as ORDER_ITEMS_CHANGED with before/after line details. ` +
     `An empty lines array is valid, so a fee-only, room-only, or takeaway-only order needs no menu line. ` +
-    `A client requestId makes the write idempotent: replaying the same requestId and payload returns the original order with created false and adds no lines, while reusing the requestId ` +
+    `A client requestId makes the write idempotent: replaying the same requestId and payload acknowledges the earlier commit, returns the committed order's current view with created false, and adds no lines, while reusing the requestId ` +
     `with a different payload answers 409 ORDER_REQUEST_CONFLICT. TAKEAWAY requires requestId, and identical takeaway double submits resolve on the database idempotency key, ` +
     `so exactly one order is created and returned without taking an exclusive lock on the cashier shift. ` +
     `New lines immediately appear in the preparation queue with their own createdAt wait clock, under the dining table code or the room code of the rental chain. ` +
@@ -97,7 +97,7 @@ const orderEntryOperation = {
     },
     "200": {
       description:
-        "The context's existing OPEN order was reused, or an identical requestId replayed the original response.",
+        "The context's existing OPEN order was reused, or an identical requestId acknowledged the earlier commit and returned the committed order's current view.",
       content: jsonContent(orderEntryOutput),
     },
     "400": {
@@ -139,7 +139,7 @@ const orderItemsOperation = {
     `Earlier lines therefore keep their original unitPrice, preparedQuantity, cancelledQuantity, and createdAt, while each new line snapshots the current ` +
     `menu price and starts its own wait clock in the preparation queue. The order total is recomputed from its items, assigned event surcharges, and room ` +
     `charges, and the round is audited as ORDER_ITEMS_CHANGED with before/after line details and the acting employee. ` +
-    `A client requestId makes the write idempotent per order: replaying the same requestId and payload returns the committed order with 200 and adds no lines, ` +
+    `A client requestId makes the write idempotent per order: replaying the same requestId and payload acknowledges the earlier commit, returns the committed order's current view with 200, and adds no lines, ` +
     `while reusing that requestId on the same order with a different payload answers 409 ORDER_REQUEST_CONFLICT. The same requestId on another order is an ` +
     `independent request. Responds 201 when this request appended the round. Requires ${ORDERS_MANAGE_PERMISSION}.`,
   parameters: [orderPathId],
@@ -155,7 +155,7 @@ const orderItemsOperation = {
     },
     "200": {
       description:
-        "An identical requestId replayed the committed round; no lines were added.",
+        "An identical requestId acknowledged the earlier commit and returned the committed order's current view; no lines were added.",
       content: jsonContent(orderItemsOutput),
     },
     "400": {
@@ -195,7 +195,7 @@ const orderItemEditOperation = {
     `prepared or cancelled units answers 409 ORDER_CHANGE_NOT_ALLOWED. ` +
     `The order total is recomputed from its items, assigned event surcharges, and room charges, and the edit is audited as ORDER_ITEMS_CHANGED with ` +
     `the line's before and after quantity and notes, a deleted flag, and the acting employee. ` +
-    `A client requestId makes the write idempotent per order line: replaying the same requestId and payload returns the committed order with 200 and ` +
+    `A client requestId makes the write idempotent per order line: replaying the same requestId and payload acknowledges the earlier commit, returns the committed order's current view with 200, and ` +
     `applies nothing again, while reusing that requestId on the same line with a different payload answers 409 ORDER_REQUEST_CONFLICT. The same ` +
     `requestId on another line or another order is an independent request. Requires ${ORDERS_MANAGE_PERMISSION}.`,
   parameters: [orderPathId, orderItemPathId],
@@ -206,7 +206,7 @@ const orderItemEditOperation = {
   responses: {
     "200": {
       description:
-        "The edit was applied, or an identical requestId replayed the committed result; the order reports its recomputed totals.",
+        "The edit was applied, or an identical requestId acknowledged the earlier commit and returned the committed order's current view; the order reports its recomputed totals.",
       content: jsonContent(orderItemsOutput),
     },
     "400": {

@@ -22,7 +22,12 @@ import {
 import {
   lockActiveRental,
   lockRental,
+  lockRentalWithChain,
 } from "../src/modules/rentals/rentals.public.ts";
+import {
+  MAX_ACTIVE_RENTAL_LOCK_ATTEMPTS,
+  RENTAL_TRANSFER_CHANGED,
+} from "../src/modules/rentals/rentals.constants.ts";
 import {
   isRowLockOn,
   login,
@@ -70,6 +75,131 @@ function probeLockConflict(rentalId: number) {
 
 type HttpResult = Awaited<ReturnType<typeof requestJson>>;
 
+function isShiftLockQuery(strings: TemplateStringsArray) {
+  const rendered = strings.join("?");
+  return rendered.includes("cashier_shifts") && rendered.includes("LOCK IN SHARE MODE");
+}
+
+function renderedQuery(strings: TemplateStringsArray, values: unknown[]) {
+  const nested = values.map((value) => {
+    if (typeof value !== "object" || value === null || !("strings" in value)) {
+      return "";
+    }
+    return (value as { strings: string[] }).strings.join("?");
+  });
+  return [strings.join("?"), ...nested].join(" ");
+}
+
+type ShiftLockGate = {
+  arm: (tx: Transaction) => Transaction;
+  firstReached: Promise<void>;
+  release: () => void;
+};
+
+/** Parks the first transaction that asks for the shared open-shift lock before it runs the query. */
+function createShiftLockGate(): ShiftLockGate {
+  let released = false;
+  let releaseGate!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseGate = resolve;
+  });
+  let signalReached!: () => void;
+  const firstReached = new Promise<void>((resolve) => {
+    signalReached = resolve;
+  });
+  let firstArrived = false;
+  const arm = (tx: Transaction): Transaction =>
+    new Proxy(tx, {
+      get(target, prop, receiver) {
+        if (prop !== "$queryRaw") return Reflect.get(target, prop, receiver);
+        return async (strings: TemplateStringsArray, ...values: unknown[]) => {
+          if (!isShiftLockQuery(strings)) {
+            return target.$queryRaw(strings, ...values);
+          }
+          if (!firstArrived) {
+            firstArrived = true;
+            signalReached();
+            await gate;
+          }
+          return target.$queryRaw(strings, ...values);
+        };
+      },
+    });
+  return {
+    arm,
+    firstReached,
+    release: () => {
+      if (released) return;
+      released = true;
+      releaseGate();
+    },
+  };
+}
+
+/**
+ * Starts a deferred request that parks before locking the open shift, lets a
+ * counterpart commit the same request key, closes the shift, and releases the
+ * deferred request to prove it finds the committed key instead of SHIFT_NOT_OPEN.
+ */
+async function replayWhileShiftCloses(input: {
+  label: string;
+  shiftId: number;
+  expectedCommittedStatus: number;
+  deferred: () => Promise<HttpResult>;
+  committed: () => Promise<HttpResult>;
+}) {
+  const gate = createShiftLockGate();
+  let deferredRequest: Promise<HttpResult> | undefined;
+  let committedResponse: HttpResult | undefined;
+  let deferredResponse: HttpResult | undefined;
+  try {
+    await withArmedTransactions(gate.arm, async () => {
+      deferredRequest = input.deferred();
+      await waitForLockPoint(
+        gate.firstReached,
+        deferredRequest,
+        `${input.label} deferred request`,
+      );
+      committedResponse = await input.committed();
+      assert.equal(
+        committedResponse.status,
+        input.expectedCommittedStatus,
+        `${input.label} committed request`,
+      );
+      await withClosedShift(db, input.shiftId, async () => {
+        gate.release();
+        deferredResponse = await deferredRequest;
+      });
+    });
+  } finally {
+    gate.release();
+    if (deferredRequest !== undefined) {
+      await Promise.allSettled([deferredRequest]);
+    }
+  }
+  if (deferredResponse === undefined || committedResponse === undefined) {
+    throw new Error(`${input.label} requests did not settle`);
+  }
+  return { committed: committedResponse, deferred: deferredResponse };
+}
+
+async function appendRentalTransfer(previousId: number, roomId: number, at: Date) {
+  const next = await seedRental(db, { roomId, checkedInAt: at });
+  await db.roomRental.update({
+    where: { id: previousId },
+    data: { checkedOutAt: at },
+  });
+  await db.auditLog.create({
+    data: {
+      action: "ROOM_MOVED",
+      entityType: "RoomRental",
+      entityKey: { id: next.id },
+      details: { oldRentalId: previousId, newRentalId: next.id },
+    },
+  });
+  return next;
+}
+
 /** The ORDER_CREATED audit written for one order, parsed and attributed to its actor. */
 async function readCreatedAudit(orderId: number) {
   const row = await db.auditLog.findFirstOrThrow({
@@ -107,7 +237,9 @@ type GatedRace<T> = {
   arm: (tx: Transaction) => Transaction;
   /** Resolves when the first worker holds the real database gate. */
   firstReached: Promise<void>;
-  /** Resolves when the contender's gated statement really executed. */
+  /** Resolves when the contender dispatched its gated database query. */
+  contenderDispatched: Promise<void>;
+  /** Resolves when the contender's gated statement really completed. */
   contenderReached: Promise<void>;
   release: () => void;
   startFirst: () => Promise<T>;
@@ -116,18 +248,26 @@ type GatedRace<T> = {
 
 /**
  * Starts the first worker, waits until it holds the real database gate, starts
- * the contender, and proves the contender stays blocked while the gate is held.
- * The gate is released and every started worker is settled in `finally`.
+ * the contender, waits until the contender dispatches its gated query, and
+ * proves the contender stays blocked while the gate is held. The gate is
+ * released and every started worker is settled in `finally`.
  */
 async function raceGatedWorkers<T>(race: GatedRace<T>): Promise<[T, T]> {
   let first: Promise<T> | undefined;
   let second: Promise<T> | undefined;
   let failed = false;
+  let failure: unknown;
+  let results: [T, T] | undefined;
   try {
     await withArmedTransactions(race.arm, async () => {
       first = race.startFirst();
       await waitForLockPoint(race.firstReached, first, `${race.label} first worker`);
       second = race.startSecond();
+      await waitForLockPoint(
+        race.contenderDispatched,
+        second,
+        `${race.label} contender`,
+      );
       const contender = await Promise.race([
         race.contenderReached.then(() => "executed" as const),
         second.then(() => "settled" as const, () => "settled" as const),
@@ -141,15 +281,32 @@ async function raceGatedWorkers<T>(race: GatedRace<T>): Promise<[T, T]> {
     });
   } catch (error) {
     failed = true;
-    throw error;
+    failure = error;
   } finally {
     race.release();
-    if (failed) {
-      await Promise.allSettled([first, second].filter((p): p is Promise<T> => p !== undefined));
+    const settled = await Promise.allSettled(
+      [first, second].filter((worker): worker is Promise<T> => worker !== undefined),
+    );
+    if (!failed) {
+      if (settled.length !== 2) {
+        failed = true;
+        failure = new Error(`${race.label} workers were not started`);
+      } else if (settled[0].status === "rejected") {
+        failed = true;
+        failure = settled[0].reason;
+      } else if (settled[1].status === "rejected") {
+        failed = true;
+        failure = settled[1].reason;
+      } else {
+        results = [settled[0].value, settled[1].value];
+      }
     }
   }
-  if (!first || !second) throw new Error(`${race.label} workers were not started`);
-  return Promise.all([first, second]);
+  if (failed) throw failure;
+  if (results === undefined) {
+    throw new Error(`${race.label} workers were not started`);
+  }
+  return results;
 }
 
 type RowLockState = {
@@ -159,6 +316,7 @@ type RowLockState = {
   matchedLocks: number;
   signalFirstLocked: () => void;
   firstGate: Promise<void>;
+  signalContenderDispatched: () => void;
   signalSecondProbed: () => void;
 };
 
@@ -178,8 +336,10 @@ function armRowLock(state: RowLockState, tx: Transaction): Transaction {
           await state.firstGate;
           return rows;
         }
+        const pending = target.$queryRaw(strings, ...values);
+        state.signalContenderDispatched();
         try {
-          return await target.$queryRaw(strings, ...values);
+          return await pending;
         } finally {
           state.signalSecondProbed();
         }
@@ -210,6 +370,10 @@ function raceRowLock<T>(
   const firstGate = new Promise<void>((resolve) => {
     releaseFirst = resolve;
   });
+  let signalSecondDispatched!: () => void;
+  const secondDispatched = new Promise<void>((resolve) => {
+    signalSecondDispatched = resolve;
+  });
   let signalSecondProbed!: () => void;
   const secondProbed = new Promise<void>((resolve) => {
     signalSecondProbed = resolve;
@@ -221,6 +385,7 @@ function raceRowLock<T>(
     matchedLocks: 0,
     signalFirstLocked,
     firstGate,
+    signalContenderDispatched: signalSecondDispatched,
     signalSecondProbed,
   };
 
@@ -228,6 +393,7 @@ function raceRowLock<T>(
     label,
     arm: (tx) => armRowLock(state, tx),
     firstReached: firstLocked,
+    contenderDispatched: secondDispatched,
     contenderReached: secondProbed,
     release: releaseFirst,
     startFirst,
@@ -291,6 +457,7 @@ type KeyInsertState = {
   matched: number;
   signalFirst: () => void;
   gate: Promise<void>;
+  signalContenderDispatched: () => void;
   signalContender: () => void;
 };
 
@@ -299,7 +466,11 @@ function runGatedKeyCreate(
   run: () => Promise<unknown>,
 ): Promise<unknown> {
   state.matched += 1;
-  if (state.matched > 1) return run().finally(() => state.signalContender());
+  if (state.matched > 1) {
+    const pending = run();
+    state.signalContenderDispatched();
+    return pending.finally(() => state.signalContender());
+  }
   return run().then(async (row) => {
     state.signalFirst();
     await state.gate;
@@ -344,6 +515,10 @@ function createKeyInsertGate() {
   const gate = new Promise<void>((resolve) => {
     releaseGate = resolve;
   });
+  let signalContenderDispatched!: () => void;
+  const contenderDispatched = new Promise<void>((resolve) => {
+    signalContenderDispatched = resolve;
+  });
   let signalContender!: () => void;
   const contenderReached = new Promise<void>((resolve) => {
     signalContender = resolve;
@@ -352,12 +527,14 @@ function createKeyInsertGate() {
     matched: 0,
     signalFirst,
     gate,
+    signalContenderDispatched,
     signalContender,
   };
 
   return {
     arm: (tx: Transaction) => armKeyInsertGate(state, tx),
     firstReached,
+    contenderDispatched,
     contenderReached,
     release: () => releaseGate(),
     matched: () => state.matched,
@@ -465,6 +642,38 @@ test("POS order foundation on isolated MySQL", async (context) => {
       assert.equal(fromCurrent.id, transferredTo.id);
       assert.deepEqual(fromCurrent.chainIds, chain);
     });
+  });
+
+  await context.test("a moving transfer head exhausts bounded locking with 409 RENTAL_TRANSFER_CHANGED", async () => {
+    const room = await seedRoom(db, "S20", "POS moving transfer room");
+    let head = await seedRental(db, {
+      roomId: room.id,
+      checkedInAt: addHours(POS_NOON, 120),
+    });
+    const chainStart = head.id;
+    let transferAt = addHours(POS_NOON, 121);
+    let transfers = 0;
+    const armChainRead = (tx: Transaction): Transaction =>
+      new Proxy(tx, {
+        get(target, prop, receiver) {
+          if (prop !== "$queryRaw") return Reflect.get(target, prop, receiver);
+          return async (strings: TemplateStringsArray, ...values: unknown[]) => {
+            const rows = await target.$queryRaw(strings, ...values);
+            if (!renderedQuery(strings, values).includes("WITH RECURSIVE")) {
+              return rows;
+            }
+            head = await appendRentalTransfer(head.id, room.id, transferAt);
+            transferAt = addHours(transferAt, 1);
+            transfers += 1;
+            return rows;
+          };
+        },
+      });
+    await assert.rejects(
+      transaction((tx) => lockRentalWithChain(armChainRead(tx), chainStart)),
+      { status: 409, code: RENTAL_TRANSFER_CHANGED },
+    );
+    assert.equal(transfers, MAX_ACTIVE_RENTAL_LOCK_ATTEMPTS * 2);
   });
 
   await context.test("recalculateOrderTotal persists the three-source total", async () => {
@@ -925,7 +1134,9 @@ test("POS order foundation on isolated MySQL", async (context) => {
 
   await context.test("order reads enforce session, grant, and order existence", async () => {
     const order = await seedOrder(db, { shiftId: base.shift.id });
+    const table = await seedDiningTable(db, { areaId: base.area.id, code: "R93" });
     const path = `/api/v1/orders/${order.id}`;
+    const openLookup = `/api/v1/orders/open?tableId=${table.id}`;
 
     const anonymous = await requestJson(http, "GET", path);
     assert.equal(anonymous.status, 401);
@@ -934,6 +1145,15 @@ test("POS order foundation on isolated MySQL", async (context) => {
     const forbidden = await requestJson(http, "GET", path, floorViewer.cookie);
     assert.equal(forbidden.status, 403);
     assert.equal(forbidden.body.error.code, "FORBIDDEN");
+
+    const forbiddenOpen = await requestJson(
+      http,
+      "GET",
+      openLookup,
+      floorViewer.cookie,
+    );
+    assert.equal(forbiddenOpen.status, 403);
+    assert.equal(forbiddenOpen.body.error.code, "FORBIDDEN");
 
     const missing = await requestJson(
       http,
@@ -1280,6 +1500,264 @@ test("POS order foundation on isolated MySQL", async (context) => {
         },
       }),
       1,
+    );
+  });
+
+  await context.test("distinct-case request keys create separate orders while identical keys replay", async () => {
+    const upperBody = {
+      serviceType: "TAKEAWAY",
+      lines: [{ menuItemId: base.menuItem.id, quantity: 1 }],
+      requestId: "sale-A",
+    };
+    const upper = await requestJson(http, "POST", "/api/v1/orders", viewer.cookie, upperBody);
+    assert.equal(upper.status, 201);
+    const lower = await requestJson(
+      http,
+      "POST",
+      "/api/v1/orders",
+      viewer.cookie,
+      { ...upperBody, requestId: "sale-a" },
+    );
+    assert.equal(lower.status, 201);
+    const upperEntry = orderEntryOutput.parse(upper.body);
+    const lowerEntry = orderEntryOutput.parse(lower.body);
+    assert.notEqual(upperEntry.order.id, lowerEntry.order.id);
+
+    const replay = await requestJson(http, "POST", "/api/v1/orders", viewer.cookie, upperBody);
+    assert.equal(replay.status, 200);
+    const replayEntry = orderEntryOutput.parse(replay.body);
+    assert.equal(replayEntry.created, false);
+    assert.equal(replayEntry.order.id, upperEntry.order.id);
+    assert.equal(
+      await db.orderIdempotencyKey.count({
+        where: { scope: "ORDER_ENTRY", requestKey: "sale-A" },
+      }),
+      1,
+    );
+    assert.equal(
+      await db.orderIdempotencyKey.count({
+        where: { scope: "ORDER_ENTRY", requestKey: "sale-a" },
+      }),
+      1,
+    );
+  });
+
+  await context.test("a committed order entry request replays or conflicts as the shift closes", async () => {
+    const table = await seedDiningTable(db, { areaId: base.area.id, code: "D14" });
+    const requestId = "entry-shift-race-0001";
+    const committedBody = {
+      serviceType: "DINE_IN",
+      diningTableId: table.id,
+      lines: [{ menuItemId: base.menuItem.id, quantity: 1 }],
+      requestId,
+    };
+    const replay = await replayWhileShiftCloses({
+      label: "entry replay",
+      shiftId: base.shift.id,
+      expectedCommittedStatus: 201,
+      deferred: () => requestJson(http, "POST", "/api/v1/orders", viewer.cookie, committedBody),
+      committed: () =>
+        requestJson(http, "POST", "/api/v1/orders", secondViewer.cookie, committedBody),
+    });
+    assert.equal(replay.deferred.status, 200, JSON.stringify(replay.deferred.body));
+    const replayedEntry = orderEntryOutput.parse(replay.deferred.body);
+    assert.equal(replayedEntry.created, false);
+    assert.equal(
+      replayedEntry.order.id,
+      orderEntryOutput.parse(replay.committed.body).order.id,
+    );
+    assert.equal(
+      await db.orderItem.count({ where: { orderId: replayedEntry.order.id } }),
+      1,
+    );
+
+    const conflictTable = await seedDiningTable(db, { areaId: base.area.id, code: "D15" });
+    const conflictRequestId = "entry-shift-race-0002";
+    const conflictCommittedBody = {
+      serviceType: "DINE_IN",
+      diningTableId: conflictTable.id,
+      lines: [{ menuItemId: base.menuItem.id, quantity: 1 }],
+      requestId: conflictRequestId,
+    };
+    const conflict = await replayWhileShiftCloses({
+      label: "entry conflict",
+      shiftId: base.shift.id,
+      expectedCommittedStatus: 201,
+      deferred: () =>
+        requestJson(http, "POST", "/api/v1/orders", viewer.cookie, {
+          ...conflictCommittedBody,
+          lines: [{ menuItemId: base.menuItem.id, quantity: 2 }],
+        }),
+      committed: () =>
+        requestJson(http, "POST", "/api/v1/orders", secondViewer.cookie, conflictCommittedBody),
+    });
+    assert.equal(conflict.deferred.status, 409);
+    assert.equal(conflict.deferred.body.error.code, "ORDER_REQUEST_CONFLICT");
+
+    await withClosedShift(db, base.shift.id, async () => {
+      const fresh = await requestJson(http, "POST", "/api/v1/orders", viewer.cookie, {
+        serviceType: "TAKEAWAY",
+        lines: [],
+        requestId: "entry-shift-closed-0001",
+      });
+      assert.equal(fresh.status, 409);
+      assert.equal(fresh.body.error.code, "SHIFT_NOT_OPEN");
+    });
+  });
+
+  await context.test("a committed add-on request replays or conflicts as the shift closes", async () => {
+    const { order, line } = await seedOrderLine(db, {
+      shiftId: base.shift.id,
+      menuItemId: base.menuItem.id,
+      quantity: 1,
+      unitPrice: 25_000,
+    });
+    const requestId = "add-shift-race-0001";
+    const committedBody = {
+      lines: [{ menuItemId: base.menuItem.id, quantity: 1 }],
+      requestId,
+    };
+    const replay = await replayWhileShiftCloses({
+      label: "add-on replay",
+      shiftId: base.shift.id,
+      expectedCommittedStatus: 201,
+      deferred: () =>
+        requestJson(http, "POST", `/api/v1/orders/${order.id}/items`, viewer.cookie, committedBody),
+      committed: () =>
+        requestJson(
+          http,
+          "POST",
+          `/api/v1/orders/${order.id}/items`,
+          secondViewer.cookie,
+          committedBody,
+        ),
+    });
+    assert.equal(replay.deferred.status, 200, JSON.stringify(replay.deferred.body));
+    const replayedOrder = orderItemsOutput.parse(replay.deferred.body).order;
+    assert.equal(replayedOrder.id, order.id);
+    assert.equal(replayedOrder.items.length, 2);
+    assert.equal(replayedOrder.totalAmount, 50_000);
+    assert.equal(await db.orderItem.count({ where: { orderId: order.id } }), 2);
+    assert.equal(
+      (await db.orderItem.findUniqueOrThrow({ where: { id: line.id } })).quantity,
+      1,
+    );
+
+    const conflictOrder = await seedOrderLine(db, {
+      shiftId: base.shift.id,
+      menuItemId: base.menuItem.id,
+      quantity: 1,
+      unitPrice: 25_000,
+    });
+    const conflictRequestId = "add-shift-race-0002";
+    const conflictCommittedBody = {
+      lines: [{ menuItemId: base.menuItem.id, quantity: 1 }],
+      requestId: conflictRequestId,
+    };
+    const conflict = await replayWhileShiftCloses({
+      label: "add-on conflict",
+      shiftId: base.shift.id,
+      expectedCommittedStatus: 201,
+      deferred: () =>
+        requestJson(
+          http,
+          "POST",
+          `/api/v1/orders/${conflictOrder.order.id}/items`,
+          viewer.cookie,
+          {
+            ...conflictCommittedBody,
+            lines: [{ menuItemId: base.menuItem.id, quantity: 2 }],
+          },
+        ),
+      committed: () =>
+        requestJson(
+          http,
+          "POST",
+          `/api/v1/orders/${conflictOrder.order.id}/items`,
+          secondViewer.cookie,
+          conflictCommittedBody,
+        ),
+    });
+    assert.equal(conflict.deferred.status, 409);
+    assert.equal(conflict.deferred.body.error.code, "ORDER_REQUEST_CONFLICT");
+    assert.equal(
+      await db.orderItem.count({ where: { orderId: conflictOrder.order.id } }),
+      2,
+    );
+  });
+
+  await context.test("a committed line edit replays or conflicts as the shift closes", async () => {
+    const { order, line } = await seedOrderLine(db, {
+      shiftId: base.shift.id,
+      menuItemId: base.menuItem.id,
+      quantity: 3,
+      unitPrice: 25_000,
+    });
+    const requestId = "edit-shift-race-0001";
+    const committedBody = { quantity: 2, requestId };
+    const replay = await replayWhileShiftCloses({
+      label: "line edit replay",
+      shiftId: base.shift.id,
+      expectedCommittedStatus: 200,
+      deferred: () =>
+        editLine(
+          http,
+          viewer.cookie,
+          { orderId: order.id, itemId: line.id },
+          committedBody,
+        ),
+      committed: () =>
+        editLine(
+          http,
+          secondViewer.cookie,
+          { orderId: order.id, itemId: line.id },
+          committedBody,
+        ),
+    });
+    assert.equal(replay.deferred.status, 200, JSON.stringify(replay.deferred.body));
+    const replayedOrder = orderItemsOutput.parse(replay.deferred.body).order;
+    assert.equal(replayedOrder.id, order.id);
+    assert.equal(replayedOrder.totalAmount, 50_000);
+    assert.equal(
+      (await db.orderItem.findUniqueOrThrow({ where: { id: line.id } })).quantity,
+      2,
+    );
+
+    const conflictLine = await seedOrderLine(db, {
+      shiftId: base.shift.id,
+      menuItemId: base.menuItem.id,
+      quantity: 3,
+      unitPrice: 25_000,
+    });
+    const conflictRequestId = "edit-shift-race-0002";
+    const conflict = await replayWhileShiftCloses({
+      label: "line edit conflict",
+      shiftId: base.shift.id,
+      expectedCommittedStatus: 200,
+      deferred: () =>
+        editLine(
+          http,
+          viewer.cookie,
+          { orderId: conflictLine.order.id, itemId: conflictLine.line.id },
+          { quantity: 1, requestId: conflictRequestId },
+        ),
+      committed: () =>
+        editLine(
+          http,
+          secondViewer.cookie,
+          { orderId: conflictLine.order.id, itemId: conflictLine.line.id },
+          { quantity: 2, requestId: conflictRequestId },
+        ),
+    });
+    assert.equal(conflict.deferred.status, 409);
+    assert.equal(conflict.deferred.body.error.code, "ORDER_REQUEST_CONFLICT");
+    assert.equal(
+      (
+        await db.orderItem.findUniqueOrThrow({
+          where: { id: conflictLine.line.id },
+        })
+      ).quantity,
+      2,
     );
   });
 
@@ -1769,6 +2247,7 @@ test("POS order foundation on isolated MySQL", async (context) => {
       label: "takeaway double submit",
       arm: gate.arm,
       firstReached: gate.firstReached,
+      contenderDispatched: gate.contenderDispatched,
       contenderReached: gate.contenderReached,
       release: gate.release,
       startFirst: () =>
@@ -2746,7 +3225,7 @@ test("POS order foundation on isolated MySQL", async (context) => {
           http,
           "POST",
           `/api/v1/preparation-queue/${order.id}/prepare`,
-          viewer.cookie,
+          secondViewer.cookie,
           {
             operationId: `${order.id}:3f0c8a1e-9b2d-4c5f-8a1b-2d3e4f5a6b7c`,
             lines: [{ orderItemId: line.id, quantity: 2 }],
@@ -2779,6 +3258,51 @@ test("POS order foundation on isolated MySQL", async (context) => {
       }),
       0,
       "the refused preparation wrote nothing",
+    );
+  });
+
+  await context.test("concurrent identical line deletions both replay with one deletion", async () => {
+    const { order, line } = await seedOrderLine(db, {
+      shiftId: base.shift.id,
+      menuItemId: base.menuItem.id,
+      quantity: 2,
+      unitPrice: 25_000,
+    });
+    const target = { orderId: order.id, itemId: line.id };
+    const body = { quantity: 0, requestId: "edit-delete-race-0001" };
+    const [first, second] = await raceRowLock(
+      "concurrent line deletion",
+      "orders",
+      order.id,
+      () => editLine(http, viewer.cookie, target, body),
+      () => editLine(http, secondViewer.cookie, target, body),
+    );
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    assert.equal(second.status, 200, JSON.stringify(second.body));
+    assert.equal(orderItemsOutput.parse(first.body).order.items.length, 0);
+    assert.equal(orderItemsOutput.parse(second.body).order.items.length, 0);
+    assert.equal(orderItemsOutput.parse(first.body).order.totalAmount, 0);
+    assert.equal(
+      await db.orderItem.count({ where: { orderId: order.id } }),
+      0,
+    );
+    assert.equal(
+      await db.orderIdempotencyKey.count({
+        where: {
+          scope: `ORDER_ITEM_EDIT:${order.id}:${line.id}`,
+          requestKey: "edit-delete-race-0001",
+        },
+      }),
+      1,
+    );
+    assert.equal(
+      await db.auditLog.count({
+        where: {
+          action: "ORDER_ITEMS_CHANGED",
+          entityKey: { path: "$.id", equals: order.id },
+        },
+      }),
+      1,
     );
   });
 
