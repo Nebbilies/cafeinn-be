@@ -598,6 +598,33 @@ Source: `CHI_TIEU_BAO_CAO`.
 | (added) | created_at | createdAt | TIMESTAMP(3) | No | - | now() |
 | (added) | updated_at | updatedAt | TIMESTAMP(3) | No | - | now(); Prisma @updatedAt |
 
+## CashierShiftWriteLock (`cashier_shift_write_locks`)
+
+Added by migration `202612170001_cashier_shift_open`. No source ERD table.
+
+| Source field | SQL column | Prisma field | Native type | Nullable | Keys/reference | Default/update |
+| --- | --- | --- | --- | --- | --- | --- |
+| (added) | id | id | TINYINT UNSIGNED | No | PK | Seeded with `1` by the migration |
+
+Exactly one row exists. Shift open and close lock `id = 1` inside their transaction; the row carries no business data.
+
+## ShiftCashMovement (`shift_cash_movements`)
+
+Added by migration `202612170001_cashier_shift_open`. Valid non-sales drawer cash movements; separate from sales collections and period expenses.
+
+| Source field | SQL column | Prisma field | Native type | Nullable | Keys/reference | Default/update |
+| --- | --- | --- | --- | --- | --- | --- |
+| (added) | id | id | INT | No | PK | autoincrement() |
+| (added) | shift_id | shiftId | INT | No | FK -> cashier_shifts | Explicit input |
+| (added) | kind | kind | ENUM(CASH_IN,CASH_OUT) | No | - | Explicit input |
+| (added) | request_id | requestId | VARCHAR(36) | Yes | UNIQUE | UUID for new API requests |
+| (added) | amount | amount | INT UNSIGNED | No | - | Explicit input |
+| (added) | reason | reason | VARCHAR(255) | No | - | Explicit input |
+| (added) | employee_id | employeeId | INT | No | FK -> employees | Explicit input |
+| (added) | created_at | createdAt | TIMESTAMP(3) | No | - | now() |
+
+Both foreign keys use `RESTRICT`; `shift_id` and `employee_id` are indexed.
+
 ## Enum translations
 
 Each mapping preserves the corresponding source meaning; report codes and existing English audit actions remain unchanged.
@@ -737,6 +764,8 @@ Existing actions from source page 05:
 `LOGIN_SUCCESS`, `LOGIN_FAILED`, `LOGOUT`, `SESSION_EXPIRED`, `PASSWORD_RESET`, `OTP_REQUESTED`, `OTP_VERIFIED`, `OTP_FAILED`, `OTP_EXPIRED`, `USER_CREATED`, `USER_UPDATED`, `USER_SUSPENDED`, `ROLE_ASSIGNED`, `ROLE_REVOKED`, `RECORD_CREATED`, `RECORD_UPDATED`, `RECORD_DELETED`, `PROGRAM_PUBLISHED`, `PROGRAM_CANCELLED`, `SCHEDULE_FINALIZED`, `RECURRING_GENERATED`, `INVITATION_SENT`, `INVITATION_RESPONDED`, `BOOKING_CREATED`, `BOOKING_CANCELLED`, `BOOKING_HOLD_RELEASED`, `CHECKIN_RECORDED`, `SURCHARGE_ASSIGNED`, `ROOM_CHECKED_IN`, `ROOM_EXTENDED`, `ROOM_MOVED`, `ROOM_CHECKED_OUT`, `ORDER_CREATED`, `ORDER_ITEMS_CHANGED`, `ITEM_PREPARED`, `ITEM_CANCELLED`, `TABLE_RELEASED`, `PAYMENT_CONFIRMED`, `PAYMENT_MISMATCH`, `RECEIPT_ISSUED`, `RECEIPT_REPRINTED`, `REFUND_REQUESTED`, `REFUND_APPROVED`, `REFUND_REJECTED`, `REFUND_COMPLETED`, `SHIFT_OPENED`, `REPORT_CREATED`, `REPORT_CHECKED`, `REPORT_EXPORTED`, `SHIFT_CLOSED`.
 
 Added: `RECORD_SOFT_DELETED` and `RECORD_RESTORED`. Both use the directory table name, its English primary-key object, and `deleted_at` before/after values in the details payload. No audit-target FK is added.
+
+Added with the cashier shift drawer extension: `SHIFT_CASH_MOVEMENT_RECORDED`, which records a non-sales `CASH_IN` or `CASH_OUT` drawer movement for the owning shift with its kind, amount, and reason.
 
 All source payload identifiers must use the English fields above. For example ROOM_MOVED uses `from_rental_id`, `to_rental_id`, `from_room_id`, `to_room_id`, and `order_id`; ROOM_EXTENDED uses `previous_expected_checkout_at` and `expected_checkout_at`.
 

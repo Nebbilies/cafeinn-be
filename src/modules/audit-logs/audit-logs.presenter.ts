@@ -5,7 +5,7 @@ import {
   auditArtistDetails, auditCashierDetails, auditCheckInDetails, auditDiningTableDetails,
   auditEntityId, auditFailureDetails, auditOutput, auditProgramDetails,
   auditRoomExtendedDetails, auditRoomMovedDetails, auditSafeDetails, auditServiceAreaDetails,
-  auditTableReleasedDetails,
+  auditShiftCashMovementDetails, auditTableReleasedDetails,
 } from './audit-logs.schema.ts';
 
 const referenceId = z.union([z.int().positive(), auditEntityId]);
@@ -32,22 +32,40 @@ export function auditDetail(row: AuditRow & { details: Prisma.JsonValue }) {
 }
 
 function detailSchema({ action, entityType }: AuditRow) {
-  if (action === 'ROOM_EXTENDED') return auditRoomExtendedDetails;
-  if (action === 'ROOM_MOVED') return auditRoomMovedDetails;
-  if (action === 'SHIFT_OPENED' || action === 'SHIFT_CLOSED') return auditCashierDetails;
-  if (action === 'CHECKIN_RECORDED') return auditCheckInDetails;
-  if (action === 'PAYMENT_MISMATCH' || action === 'REFUND_REJECTED') return auditFailureDetails;
-  if (action === 'TABLE_RELEASED') return auditTableReleasedDetails;
-  if (
-    action === 'RECORD_CREATED' ||
-    action === 'RECORD_UPDATED' ||
-    action === 'RECORD_DELETED' ||
-    action === 'RECORD_SOFT_DELETED'
-  ) {
-    if (entityType === 'programs') return auditProgramDetails;
-    if (entityType === 'artist') return auditArtistDetails;
-    if (entityType === 'service_areas') return auditServiceAreaDetails;
-    if (entityType === 'dining_tables') return auditDiningTableDetails;
+  switch (action) {
+    case 'ROOM_EXTENDED':
+      return auditRoomExtendedDetails;
+    case 'ROOM_MOVED':
+      return auditRoomMovedDetails;
+    case 'SHIFT_OPENED':
+    case 'SHIFT_CLOSED':
+      return auditCashierDetails;
+    case 'SHIFT_CASH_MOVEMENT_RECORDED':
+      return auditShiftCashMovementDetails;
+    case 'CHECKIN_RECORDED':
+      return auditCheckInDetails;
+    case 'PAYMENT_MISMATCH':
+    case 'REFUND_REJECTED':
+      return auditFailureDetails;
+    case 'TABLE_RELEASED':
+      return auditTableReleasedDetails;
+    case 'RECORD_CREATED':
+    case 'RECORD_UPDATED':
+    case 'RECORD_DELETED':
+    case 'RECORD_SOFT_DELETED':
+      switch (entityType) {
+        case 'programs':
+          return auditProgramDetails;
+        case 'artist':
+          return auditArtistDetails;
+        case 'service_areas':
+          return auditServiceAreaDetails;
+        case 'dining_tables':
+          return auditDiningTableDetails;
+        default:
+          return auditSafeDetails;
+      }
+    default:
+      return auditSafeDetails;
   }
-  return auditSafeDetails;
 }

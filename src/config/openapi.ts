@@ -16,6 +16,7 @@ import { tablePaths } from "./tables-openapi.ts";
 import { roomPaths } from "./rooms-openapi.ts";
 import { bookingPaths, roomBookingSecuritySchemes } from "./bookings-openapi.ts";
 import { preparationPaths } from "./preparation-queue-openapi.ts";
+import { shiftPaths } from "./shifts-openapi.ts";
 
 export const openApiDocument = {
   openapi: "3.0.3",
@@ -53,6 +54,7 @@ export const openApiDocument = {
       description:
         "Study-room bookings created by staff on a guest's behalf or online by a verified customer, and the internal booking calendar.",
     },
+    { name: "Shifts", description: "Cashier shift custody, handover, and drawer reconciliation." },
   ],
   components: {
     securitySchemes: {
@@ -80,6 +82,7 @@ export const openApiDocument = {
     ...roomPaths,
     ...bookingPaths,
     ...preparationPaths,
+    ...shiftPaths,
     "/api/v1/health": {
       get: {
         tags: ["Health"],

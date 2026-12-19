@@ -21,49 +21,9 @@ import {
   openApiStaffOnlyOperations,
 } from './support/http-contract.ts';
 import { serve } from './support/http-fixture.ts';
+import { fakeAuthTx, staff } from './support/auth-fixture.ts';
 
 const cookie = 'cafeinn_session=' + 'a'.repeat(64);
-
-function staff(permissions: string[]) {
-  return {
-    id: 7,
-    fullName: 'Floor Staff',
-    status: 'ACTIVE',
-    deletedAt: null,
-    employeeRoles: [
-      {
-        role: {
-          name: 'STAFF',
-          rolePermissions: permissions.map((code) => ({ permission: { code } })),
-        },
-      },
-    ],
-  };
-}
-
-function fakeAuthTx(
-  employee: ReturnType<typeof staff> | null,
-  overrides: { updatedAt?: Date; expiresAt?: Date } = {},
-) {
-  const session = employee && {
-    employeeId: employee.id,
-    updatedAt: overrides.updatedAt ?? new Date(),
-    expiresAt: overrides.expiresAt ?? new Date(Date.now() + 3_600_000),
-    employee,
-  };
-  const refreshes: Date[] = [];
-  const tx = {
-    $queryRaw: async () => (employee ? [{ id: employee.id }] : []),
-    authSession: {
-      findUnique: async () => session,
-      update: async ({ data }: { data: { updatedAt: Date } }) => {
-        refreshes.push(data.updatedAt);
-        return {};
-      },
-    },
-  } as unknown as Transaction;
-  return { tx, refreshes };
-}
 
 const readTablePermissions = ['tables.manage', 'sales.manage'] as const;
 
