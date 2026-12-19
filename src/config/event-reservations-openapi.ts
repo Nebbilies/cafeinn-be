@@ -52,6 +52,7 @@ const booking = z.strictObject({
   holdUntil: instant,
   cancellationDeadline: instant,
   createdAt: instant,
+  cancelledByEvent: z.boolean().describe("True when the event cancellation caused this booking to be cancelled."),
   canCancel: z.boolean(),
   cancellationReason: z.enum(CANCELLATION_BLOCKS).nullable(),
 });

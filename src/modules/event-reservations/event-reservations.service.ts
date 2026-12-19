@@ -17,7 +17,7 @@ import {
 } from "./event-reservations.policy.ts";
 import { bookingView, staffBookingView } from "./event-reservations.presenter.ts";
 import {
-  activeBookingPhones, cancelBooking, createBooking, findBooking, findBookingPage,
+  activeBookingPhones, bookingsCancelledByEvent, cancelBooking, createBooking, findBooking, findBookingPage,
   latestBookingDeliveryStatuses, recordBookingDelivery, type BookingRow,
 } from "./event-reservations.repository.ts";
 import type { ConfirmationAttemptStatus, OnlineCreation, StaffCreation, StaffLookup } from "./event-reservations.schema.ts";
@@ -120,9 +120,10 @@ export function lookupOwnBookings(email: string, page: Pagination) {
   return transaction(async (tx) => {
     const { rows, total } = await findBookingPage(tx, { by: "EMAIL", value: email }, page);
     const statuses = await latestBookingDeliveryStatuses(tx, rows.map(({ id }) => id));
+    const cancelled = await bookingsCancelledByEvent(tx, rows);
     const now = new Date();
     return pageResult(rows.map((row) => ({
-      ...bookingView(row, now),
+      ...bookingView(row, now, false, cancelled.has(row.id)),
       deliveryStatus: lookupDeliveryStatus(row, statuses.get(row.id)),
     })), page, total);
   }, "RepeatableRead");
@@ -147,9 +148,10 @@ export function lookupStaffBookings(token: string, programId: number, input: Sta
     }
     const { rows, total } = await findBookingPage(tx, condition, input, programId);
     const statuses = await latestBookingDeliveryStatuses(tx, rows.map(({ id }) => id));
+    const cancelled = await bookingsCancelledByEvent(tx, rows);
     const now = new Date();
     return pageResult(rows.map((row) => ({
-      ...staffBookingView(row, now),
+      ...staffBookingView(row, now, cancelled.has(row.id)),
       deliveryStatus: lookupDeliveryStatus(row, statuses.get(row.id)),
     })), input, total);
   }, "RepeatableRead");
@@ -174,7 +176,10 @@ export function cancelEventBooking(actor: Actor, code: string, reason?: string) 
   return bookingTransaction(async (tx) => {
     const { booking, employeeId, now } = await lockedScopedBooking(tx, actor, code);
     const staff = employeeId !== undefined;
-    if (booking.status === "CANCELLED") return bookingView(booking, now, staff);
+    if (booking.status === "CANCELLED") {
+      const cancelled = await bookingsCancelledByEvent(tx, [booking]);
+      return bookingView(booking, now, staff, cancelled.has(booking.id));
+    }
     const arrived = arrivedGuestCount(booking);
     const { program, cancellationDeadline } = booking.specialEvent;
     const status = effectiveBookingStatus(booking, program, now, arrived);

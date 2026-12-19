@@ -104,6 +104,23 @@ export function recordBookingDelivery(
   });
 }
 
+export async function bookingsCancelledByEvent(tx: Transaction, rows: Pick<BookingRow, "id" | "status">[]) {
+  const ids = rows.filter(({ status }) => status === "CANCELLED").map(({ id }) => id);
+  if (ids.length === 0) return new Set<number>();
+
+  // Manual cancellation audits carry a source and may contain arbitrary reason text.
+  const bookingId = Prisma.sql`CAST(JSON_UNQUOTE(JSON_EXTRACT(entity_key, '$.id')) AS UNSIGNED)`;
+  const matches = await tx.$queryRaw<{ bookingId: bigint }[]>`
+    SELECT DISTINCT ${bookingId} AS bookingId
+    FROM audit_logs
+    WHERE action = 'BOOKING_CANCELLED' AND entity_type = 'EventBooking'
+      AND ${bookingId} IN (${Prisma.join(ids)})
+      AND JSON_UNQUOTE(JSON_EXTRACT(details, '$.reason')) = 'EVENT_CANCELLED'
+      AND JSON_CONTAINS_PATH(details, 'one', '$.source') = 0
+  `;
+  return new Set(matches.map((match) => Number(match.bookingId)));
+}
+
 export async function latestBookingDeliveryStatuses(tx: Transaction, bookingIds: number[]) {
   const statuses = new Map<number, ConfirmationAttemptStatus>();
   if (bookingIds.length === 0) return statuses;
