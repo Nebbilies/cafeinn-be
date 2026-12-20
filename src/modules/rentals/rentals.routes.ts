@@ -3,6 +3,10 @@ import { createErrorHandler } from "../../common/middleware/error-handler.ts";
 import { requireToken } from "../auth/auth-cookie.ts";
 import { walkInCheckIn } from "./rentals.check-in.schema.ts";
 import { startWalkInRental } from "./rentals.check-in.service.ts";
+import {
+  checkOutRoomRental,
+  readCheckoutPreview,
+} from "./rentals.checkout.service.ts";
 import { roomRentalExtension } from "./rentals.extend.schema.ts";
 import { extendActiveRental } from "./rentals.extend.service.ts";
 import { moveRentalInput } from "./rentals.move.schema.ts";
@@ -25,6 +29,8 @@ const rentalErrors = createErrorHandler({
   SLOT_CONFLICT: "The study room is already booked in that interval.",
   SHIFT_NOT_OPEN: "Open a cashier shift before checking a guest in.",
   RENTAL_NOT_FOUND: "The study-room rental was not found.",
+  RENTAL_NOT_IN_USE: "The study-room rental is not in use.",
+  CHECKOUT_FAILED: "Checkout must be later than check-in.",
 });
 
 export const rentalRoutes = Router();
@@ -62,6 +68,21 @@ rentalRoutes.post("/:id/move", async (req, res) => {
     }
     throw error;
   }
+});
+
+rentalRoutes.get("/:id/checkout-preview", async (req, res) => {
+  res.json(
+    await readCheckoutPreview(
+      requireToken(req),
+      rentalId.parse(req.params.id),
+    ),
+  );
+});
+
+rentalRoutes.post("/:id/check-out", async (req, res) => {
+  res.json(
+    await checkOutRoomRental(requireToken(req), rentalId.parse(req.params.id)),
+  );
 });
 
 rentalRoutes.get("/:id", async (req, res) => {

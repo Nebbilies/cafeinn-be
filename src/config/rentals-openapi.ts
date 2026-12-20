@@ -2,6 +2,7 @@ import { z } from "zod";
 import { MAX_SIGNED_INT } from "../common/constants/database-limits.constants.ts";
 import { RENTALS_MANAGE_PERMISSION } from "../modules/rentals/rentals.constants.ts";
 import { walkInCheckIn } from "../modules/rentals/rentals.check-in.schema.ts";
+import { checkoutPreviewDto } from "../modules/rentals/rentals.checkout.schema.ts";
 import { roomRentalExtension } from "../modules/rentals/rentals.extend.schema.ts";
 import {
   MOVE_TARGET_REASONS,
@@ -73,6 +74,31 @@ const moveRentalErrorDescriptions: Readonly<Record<number, string>> = {
   403: `Foreign write origin (ORIGIN_REJECTED) or missing ${RENTALS_MANAGE_PERMISSION} permission (FORBIDDEN).`,
   404: "Study-room rental not found (RENTAL_NOT_FOUND).",
   409: "Rental is not in use (RENTAL_NOT_IN_USE), transfer target is unavailable (MOVE_TARGET_UNAVAILABLE with error.reason), transfer timestamp is not after check-in (CHECKOUT_FAILED), no cashier shift is open when creating a new order (SHIFT_NOT_OPEN), or concurrent transfer chain changed repeatedly (RENTAL_TRANSFER_CHANGED).",
+  500: "Internal server error (INTERNAL_ERROR).",
+};
+
+const checkoutPreviewErrorDescriptions: Readonly<Record<number, string>> = {
+  400: "Invalid rental identifier (INVALID_INPUT).",
+  401: "Authentication session required or expired (SESSION_REQUIRED).",
+  403: `Missing ${RENTALS_MANAGE_PERMISSION} permission (FORBIDDEN).`,
+  404: "Study-room rental not found (RENTAL_NOT_FOUND).",
+  409:
+    "The rental is not in use (RENTAL_NOT_IN_USE), or the preview instant is not later " +
+    "than the rental's check-in (CHECKOUT_FAILED).",
+  500: "Internal server error (INTERNAL_ERROR).",
+};
+
+const checkOutErrorDescriptions: Readonly<Record<number, string>> = {
+  400: "Invalid rental identifier (INVALID_INPUT).",
+  401: "Authentication session required or expired (SESSION_REQUIRED).",
+  403:
+    `Foreign write origin (ORIGIN_REJECTED) or missing ${RENTALS_MANAGE_PERMISSION} ` +
+    "permission (FORBIDDEN).",
+  404: "Study-room rental not found (RENTAL_NOT_FOUND).",
+  409:
+    "The checkout instant is not later than the rental's check-in (CHECKOUT_FAILED), no " +
+    "cashier shift is open when a new room-charge order must be created (SHIFT_NOT_OPEN), or " +
+    "the transfer chain kept changing past the bounded lock attempts (RENTAL_TRANSFER_CHANGED).",
   500: "Internal server error (INTERNAL_ERROR).",
 };
 
@@ -198,6 +224,59 @@ export const rentalPaths = {
           description: moveRentalErrorDescriptions[409],
           content: jsonContent(moveTargetErrorResponse),
         },
+      },
+    },
+  },
+  "/api/v1/room-rentals/{id}/checkout-preview": {
+    get: {
+      tags: ["Rentals"],
+      summary: "Preview a study-room checkout",
+      description:
+        `Read-only, informative breakdown of one \`IN_USE\` rental priced at the server clock: ` +
+        `\`at\`, this rental's \`actualMinutes\` and \`billableMinutes\` (minimum duration and rounding ` +
+        `step applied), \`roomCharge\` including the recorded charges of earlier rentals in the transfer ` +
+        `chain, \`itemsAmount\` from the reusable open room-charge order (or no items when check-out must ` +
+        `open a new order), and \`total\`. Nothing is locked, written, paid, or confirmed ready; the ` +
+        `confirming check-out always prices its own server instant, so the preview may differ across a ` +
+        `rounding boundary. Requires ${RENTALS_MANAGE_PERMISSION}.`,
+      security: [{ staffCookie: [] }],
+      parameters: [rentalIdParameter],
+      responses: {
+        "200": {
+          description: "Server-time checkout breakdown for one active rental.",
+          content: jsonContent(checkoutPreviewDto),
+        },
+        ...errorResponses(
+          [400, 401, 403, 404, 409, 500],
+          checkoutPreviewErrorDescriptions,
+        ),
+      },
+    },
+  },
+  "/api/v1/room-rentals/{id}/check-out": {
+    post: {
+      tags: ["Rentals"],
+      summary: "Check out a study-room rental",
+      description:
+        `Records the server's own checkout instant and computes the room charge once from the check-in ` +
+        `snapshot (minimum duration and rounding step applied), writes \`checkedOutAt\` and \`amount\`, links ` +
+        `and recalculates the shared room-charge order (reusing an open order across a shift boundary, or ` +
+        `opening one on the active shift), audits \`ROOM_CHECKED_OUT\` with \`amount\` and \`orderId\`, and ` +
+        `returns the rental as \`CHECKED_OUT\`. The order is never marked paid and the room is never ` +
+        `confirmed ready. Idempotent: a rental already ended by checkout or transfer returns \`200\` with ` +
+        `its stored result without recomputing, changing timestamps or amounts, or writing an order or ` +
+        `audit row; a checkout instant not later than check-in answers \`409 CHECKOUT_FAILED\`. Requires ` +
+        `${RENTALS_MANAGE_PERMISSION}; a foreign write origin is rejected with 403 ORIGIN_REJECTED before ` +
+        `authentication.`,
+      security: [{ staffCookie: [] }],
+      parameters: [rentalIdParameter],
+      responses: {
+        "200": {
+          description:
+            "The checked-out rental with its final billing, or the stored result of an earlier checkout.",
+          content: jsonContent(roomRentalOutput),
+        },
+        ...errorResponses([400, 401, 403, 404, 409, 500], checkOutErrorDescriptions),
       },
     },
   },

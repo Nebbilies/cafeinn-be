@@ -27,6 +27,19 @@ export type RentalBilling = {
   amount: number;
 };
 
+/** Snapshot view of one stored rental row's price and rounding columns. */
+export function rentalSnapshotFrom(row: {
+  hourlyRate: number;
+  minimumDurationMinutes: number;
+  roundingMinutes: number;
+}): RentalSnapshot {
+  return {
+    hourlyRate: row.hourlyRate,
+    minimumDurationMinutes: row.minimumDurationMinutes,
+    roundingBlockMinutes: row.roundingMinutes,
+  };
+}
+
 /** Minimal order view needed to evaluate room readiness blockers. */
 export type ReadyBlockerOrder = {
   status: OrderStatus;

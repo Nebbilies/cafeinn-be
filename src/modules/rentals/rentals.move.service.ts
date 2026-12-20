@@ -15,7 +15,7 @@ import {
   billRental,
   carryOverSnapshot,
   rentalClosingInstant,
-  type RentalSnapshot,
+  rentalSnapshotFrom,
 } from "./rentals.billing.ts";
 import {
   RENTAL_ENTITY_TYPE,
@@ -76,18 +76,6 @@ function computeMoveTargetEnd(expectedCheckoutAt: Date, now: Date): Date {
   const nextGrid = nextHalfHourBoundary(now);
   // Math.max coerces Date operands to numbers and returns a number, so the ternary keeps the Date type.
   return expectedCheckoutAt > nextGrid ? expectedCheckoutAt : nextGrid; // NOSONAR
-}
-
-function rentalSnapshotFrom(row: {
-  hourlyRate: number;
-  minimumDurationMinutes: number;
-  roundingMinutes: number;
-}): RentalSnapshot {
-  return {
-    hourlyRate: row.hourlyRate,
-    minimumDurationMinutes: row.minimumDurationMinutes,
-    roundingBlockMinutes: row.roundingMinutes,
-  };
 }
 
 /**
