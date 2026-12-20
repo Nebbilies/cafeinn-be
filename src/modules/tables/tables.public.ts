@@ -2,13 +2,27 @@ import { ApiError } from "../../common/api-error.ts";
 import type { Transaction } from "../../database/transaction.ts";
 import {
   findDiningTableContext,
+  findDiningTablePage,
   lockDiningTable,
   markDiningTableOccupied,
   type DiningTableContext,
 } from "./dining-tables.repository.ts";
 import { findArea, lockServiceAreas } from "./tables.repository.ts";
+import type { DiningTableListQuery } from "./dining-tables.schema.ts";
 
 export type LockedTableContext = DiningTableContext;
+
+/** Return table choices for an area already authorized by the calling module. */
+export async function listActiveTableOptions(
+  tx: Transaction,
+  areaId: number,
+  query: Pick<DiningTableListQuery, "page" | "pageSize" | "search">,
+) {
+  const { items, pagination } = await findDiningTablePage(tx, {
+    ...query, areaId, status: "ACTIVE", sort: "code.asc",
+  });
+  return { items: items.map(({ id, code }) => ({ id, code })), pagination };
+}
 
 /**
  * Lock service areas in ascending unique ID order inside the caller's transaction.

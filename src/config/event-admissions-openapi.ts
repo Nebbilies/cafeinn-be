@@ -6,10 +6,12 @@ import {
 import { resourceIdValue } from "../common/schemas/resource-id.schema.ts";
 import {
   admissionReceipt,
+  admissionSearch,
   batchMetadata,
   bookedAdmission,
   directAdmission,
   directAdmissionBatch,
+  recordedOperation,
 } from "../modules/event-admissions/event-admissions.schema.ts";
 
 function schema(value: z.ZodType, io: "input" | "output" = "output") {
@@ -50,6 +52,7 @@ const detail = summary.extend({
       guestCount: nonnegative,
       createdAt: instant,
       metadata: batchMetadata.extend({ employeeId: id.nullable() }).nullable(),
+      operation: recordedOperation.nullable(),
       surcharge: z
         .object({
           id,
@@ -86,6 +89,12 @@ function parameter(name: string, location: "path" | "query", value: z.ZodType) {
 }
 const path = "/api/v1/programs/{programId}/admissions";
 const parameters = [parameter("programId", "path", id)];
+const listParameters = [
+  ...parameters,
+  parameter("page", "query", paginationParameters.page),
+  parameter("pageSize", "query", paginationParameters.pageSize),
+  parameter("search", "query", admissionSearch),
+];
 const staff = { tags: ["Event admissions"], security: [{ staffCookie: [] }] };
 const errors = {
   400: failure("INVALID_INPUT"),
@@ -111,7 +120,9 @@ function writeOperation(
     description: [
       "Requires events.manage. The special event must be published and accepting guests.",
       description,
+      "Send the sessionId from the login that reviewed the arrival as expectedSessionId, including on retries.",
       "Set guestConfirmed after disclosing the surcharge. Send the displayed unit price as expectedSurchargePerPerson.",
+      "Send the sessionId of the reviewed staff session as expectedSessionId. The authenticated cookie session must match.",
       "Generate one operationId for each submission and reuse it unchanged after timeouts. A matching retry from the original operator returns the original receipt, including its seat counts.",
       "diningTableId records an optional table in the event area. Each check-in records one surcharge, including a zero charge for free events. The POS links the order and collects payment separately.",
     ].join(" "),
@@ -124,7 +135,7 @@ function writeOperation(
         "PROGRAM_NOT_FOUND, EVENT_ADMISSION_EVENT_NOT_FOUND, EVENT_BOOKING_NOT_FOUND, EVENT_ATTENDANCE_NOT_FOUND, AREA_NOT_FOUND or TABLE_NOT_FOUND",
       ),
       409: failure(
-        "EVENT_ADMISSION_CLOSED, EVENT_ADMISSION_UPDATING, BOOKING_ALREADY_ARRIVED, BOOKING_HOLD_UNAVAILABLE, BOOKING_ARRIVALS_CHANGED, BOOKING_HOLD_EXCEEDED, EVENT_ATTENDANCE_BOOKING_LINKED, EVENT_ATTENDANCE_ARRIVALS_CHANGED, EVENT_CAPACITY_EXCEEDED, DIRECT_ADMISSION_ACTIVE_BOOKING, DIRECT_ADMISSION_CONFIRM_NEW_GUESTS, EVENT_SURCHARGE_CHANGED, ADMISSION_OPERATION_CONFLICT or EVENT_ADMISSION_CONFLICT. Capacity errors include error.maxGuestCount.",
+        "STAFF_SESSION_CHANGED, EVENT_ADMISSION_CLOSED, EVENT_ADMISSION_UPDATING, BOOKING_ALREADY_ARRIVED, BOOKING_HOLD_UNAVAILABLE, BOOKING_ARRIVALS_CHANGED, BOOKING_HOLD_EXCEEDED, EVENT_ATTENDANCE_BOOKING_LINKED, EVENT_ATTENDANCE_ARRIVALS_CHANGED, EVENT_CAPACITY_EXCEEDED, DIRECT_ADMISSION_ACTIVE_BOOKING, DIRECT_ADMISSION_CONFIRM_NEW_GUESTS, EVENT_SURCHARGE_CHANGED, ADMISSION_OPERATION_CONFLICT or EVENT_ADMISSION_CONFLICT. Capacity errors include error.maxGuestCount.",
       ),
       413: failure("REQUEST_TOO_LARGE"),
       422: failure(
@@ -136,6 +147,21 @@ function writeOperation(
 }
 
 export const eventAdmissionPaths = {
+  [path + "/tables"]: {
+    get: {
+      ...staff,
+      parameters: listParameters,
+      operationId: "listEventAdmissionTables",
+      summary: "List active table choices in the event area",
+      description: "Requires events.manage. Search by table code. Results are ordered by code then ID.",
+      responses: {
+        ...errors,
+        200: ok("Table choices.", paginatedResponse(z.object({ id, code: z.string() }))),
+        404: failure("PROGRAM_NOT_FOUND, EVENT_ADMISSION_EVENT_NOT_FOUND or AREA_NOT_FOUND"),
+        422: failure("AREA_UNAVAILABLE"),
+      },
+    },
+  },
   [path + "/context"]: {
     get: {
       ...staff,
@@ -185,13 +211,8 @@ export const eventAdmissionPaths = {
       operationId: "listEventAdmissions",
       summary: "List event attendances",
       description:
-        "Requires events.manage. Search by exact booking code, name, or phone. Results are ordered by newest attendance and descending ID.",
-      parameters: [
-        ...parameters,
-        parameter("page", "query", paginationParameters.page),
-        parameter("pageSize", "query", paginationParameters.pageSize),
-        parameter("search", "query", z.string().min(1).max(100)),
-      ],
+        "Requires events.manage. Search by exact operation ID for a recorded receipt, attendance ID (for example #123), exact booking code, name, or phone. Results are ordered by newest attendance and descending ID.",
+      parameters: listParameters,
       responses: {
         ...errors,
         200: ok("Attendance page.", paginatedResponse(summary)),
@@ -204,7 +225,7 @@ export const eventAdmissionPaths = {
       operationId: "getEventAttendance",
       summary: "Get attendance with check-in batches and surcharge sources",
       description:
-        "Requires events.manage. Batches are ordered oldest first. Historical records can have missing audit metadata or surcharge. Collected amounts include successful collection allocations for the surcharge. Refunds do not reopen the amount due.",
+        "Requires events.manage. Batches are ordered oldest first. Each audited operation includes its original receipt and operation ID. Historical records can have missing operation, metadata or surcharge. Collected amounts include successful collection allocations for the surcharge. Refunds do not reopen the amount due.",
       parameters: [...parameters, parameter("attendanceId", "path", id)],
       responses: {
         ...errors,

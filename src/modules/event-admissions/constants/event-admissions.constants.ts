@@ -8,6 +8,7 @@ export const ADMISSION_WRITE_ATTEMPTS = 3;
 export const ADMISSION_ERROR_MESSAGES = {
   INVALID_INPUT: "Check the event, confirmation, and submitted fields.",
   SESSION_REQUIRED: "Sign in as staff to record event arrivals.",
+  STAFF_SESSION_CHANGED: "The staff login changed. Review the arrival again.",
   FORBIDDEN:
     "Your staff account does not have permission to record event arrivals.",
   EVENT_ADMISSION_EVENT_NOT_FOUND: "Only special events support admission.",

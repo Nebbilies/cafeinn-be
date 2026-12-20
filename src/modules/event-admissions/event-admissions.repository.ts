@@ -1,4 +1,5 @@
 import { pageOffset } from "../../common/pagination.ts";
+import { resourceId } from "../../common/schemas/resource-id.schema.ts";
 import { escapeLike } from "../../common/utils/escape-like.ts";
 import { storedPhoneMatches } from "../../common/utils/phone-sql.ts";
 import { normalizePhone } from "../../common/utils/phone.ts";
@@ -114,6 +115,10 @@ export function setArrivalStatus(
 function searchFilter(search: string) {
   if (bookingCodeInput.safeParse(search).success)
     return Prisma.sql`a.event_booking_id = ${bookingId(search)}`;
+  const explicitId = search.startsWith("#");
+  const attendanceId = resourceId.safeParse(explicitId ? search.slice(1) : search);
+  if (explicitId && attendanceId.success)
+    return Prisma.sql`a.id = ${attendanceId.data}`;
 
   const match = "%" + escapeLike(search) + "%";
   const normalized = normalizePhone(search);
@@ -122,7 +127,8 @@ function searchFilter(search: string) {
         OR ${storedPhoneMatches(Prisma.sql`b.phone`, normalized)}`
     : Prisma.sql`a.phone LIKE ${match} OR b.phone LIKE ${match}`;
 
-  return Prisma.sql`(a.contact_name LIKE ${match} OR b.contact_name LIKE ${match} OR ${phoneMatch})`;
+  const matchesId = attendanceId.success ? Prisma.sql`OR a.id = ${attendanceId.data}` : Prisma.empty;
+  return Prisma.sql`(a.contact_name LIKE ${match} OR b.contact_name LIKE ${match} OR ${phoneMatch} ${matchesId})`;
 }
 
 export async function attendancePage(

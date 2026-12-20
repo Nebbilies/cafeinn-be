@@ -6,8 +6,10 @@ import { bookingCodeInput, bookingEmail, bookingPhone } from "../event-reservati
 
 const count = z.int().min(0).max(MAX_UNSIGNED_SMALLINT);
 const money = z.int().min(0).max(MAX_UNSIGNED_INT);
+export const admissionOperationId = z.uuid().transform((value) => value.toLowerCase());
 const fields = {
-  operationId: z.uuid().transform((value) => value.toLowerCase()),
+  expectedSessionId: z.uuid(),
+  operationId: admissionOperationId,
   guestCount: count.min(1),
   guestConfirmed: z.boolean(),
   expectedSurchargePerPerson: money,
@@ -40,8 +42,9 @@ export const directAdmissionBatch = z.strictObject({
   source: directSource,
   expectedArrivedGuestCount: count,
 });
+export const admissionSearch = z.string().trim().min(1).max(100);
 export const admissionQuery = paginationQuery.safeExtend({
-  search: z.string().trim().min(1).max(100).optional(),
+  search: admissionSearch.optional(),
 }).strict();
 
 export const batchMetadata = z.object({
@@ -65,6 +68,7 @@ export const admissionReceipt = z.object({
   remaining: count,
   createdAt: z.iso.datetime(),
 });
+export const recordedOperation = z.object({ operationId: z.uuid(), receipt: admissionReceipt });
 export const replayDetails = z.object({
   fingerprint: z.string(),
   receipt: admissionReceipt,
