@@ -10,6 +10,17 @@ test('anonymous session and employee list require sign-in', async (context) => {
   }
 });
 
+test('OpenAPI documents the authenticated session ID on login and session reads', async (context) => {
+  const base = await serve(createApp(), context);
+  const docs = await (await fetch(base + '/api-docs.json')).json();
+  const auth = '/api/v1/auth';
+  for (const operation of [docs.paths[auth + '/login'].post, docs.paths[auth + '/session'].get]) {
+    const schema = operation.responses['200'].content['application/json'].schema;
+    assert.ok(schema.required.includes('sessionId'));
+    assert.equal(schema.properties.sessionId.format, 'uuid');
+  }
+});
+
 test('login limit counts requests across identifiers and rejects foreign origins', async (context) => {
   const base = await serve(createApp(), context);
   const path = base + '/api/v1/auth/login';

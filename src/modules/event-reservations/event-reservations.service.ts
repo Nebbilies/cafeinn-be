@@ -17,14 +17,14 @@ import {
 } from "./event-reservations.policy.ts";
 import { bookingView, staffBookingView } from "./event-reservations.presenter.ts";
 import {
-  activeBookingPhones, cancelBooking, createBooking, findBooking, findBookingPage,
+  activeBookingPhones, bookingsCancelledByEvent, cancelBooking, createBooking, findBooking, findBookingPage,
   latestBookingDeliveryStatuses, recordBookingDelivery, type BookingRow,
 } from "./event-reservations.repository.ts";
 import type { ConfirmationAttemptStatus, OnlineCreation, StaffCreation, StaffLookup } from "./event-reservations.schema.ts";
 import { bookingTransaction } from "./event-reservations.transaction.ts";
 
-type Actor = { email: string } | { token: string; programId: number };
-type BookingInput = Omit<StaffCreation, "guestConfirmed">;
+type Actor = { email: string } | { token: string; programId: number; expectedSessionId: string };
+type BookingInput = Omit<StaffCreation, "guestConfirmed" | "expectedSessionId">;
 type Pagination = { page: number; pageSize: number };
 type Program = Awaited<ReturnType<typeof publishedBookingProgram>>;
 let deliveryLogger: ReturnType<typeof createLogger> | undefined;
@@ -106,7 +106,7 @@ export async function createOnlineBooking(programId: number, input: OnlineCreati
 
 export async function createStaffBooking(token: string, programId: number, input: StaffCreation, mailer = sendMail) {
   const result = await bookingTransaction(async (tx) => {
-    const staff = await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
+    const staff = await authorize(tx, token, EVENTS_MANAGE_PERMISSION, input.expectedSessionId);
     const program = await publishedBookingProgram(tx, programId, "WRITE");
     const now = new Date();
     return { row: await book(tx, program, input, now, staff.id), employeeId: staff.id };
@@ -120,9 +120,10 @@ export function lookupOwnBookings(email: string, page: Pagination) {
   return transaction(async (tx) => {
     const { rows, total } = await findBookingPage(tx, { by: "EMAIL", value: email }, page);
     const statuses = await latestBookingDeliveryStatuses(tx, rows.map(({ id }) => id));
+    const cancelled = await bookingsCancelledByEvent(tx, rows);
     const now = new Date();
     return pageResult(rows.map((row) => ({
-      ...bookingView(row, now),
+      ...bookingView(row, now, false, cancelled.has(row.id)),
       deliveryStatus: lookupDeliveryStatus(row, statuses.get(row.id)),
     })), page, total);
   }, "RepeatableRead");
@@ -130,7 +131,7 @@ export function lookupOwnBookings(email: string, page: Pagination) {
 
 export function lookupStaffBookings(token: string, programId: number, input: StaffLookup) {
   return transaction(async (tx) => {
-    await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
+    await authorize(tx, token, EVENTS_MANAGE_PERMISSION, input.expectedSessionId);
     await requireProgramExists(tx, programId);
     const { by, value } = input.search;
     let condition: Parameters<typeof findBookingPage>[1];
@@ -147,9 +148,10 @@ export function lookupStaffBookings(token: string, programId: number, input: Sta
     }
     const { rows, total } = await findBookingPage(tx, condition, input, programId);
     const statuses = await latestBookingDeliveryStatuses(tx, rows.map(({ id }) => id));
+    const cancelled = await bookingsCancelledByEvent(tx, rows);
     const now = new Date();
     return pageResult(rows.map((row) => ({
-      ...staffBookingView(row, now),
+      ...staffBookingView(row, now, cancelled.has(row.id)),
       deliveryStatus: lookupDeliveryStatus(row, statuses.get(row.id)),
     })), input, total);
   }, "RepeatableRead");
@@ -163,7 +165,9 @@ function requireScopedBooking(row: BookingRow | null, actor: Actor) {
 
 async function lockedScopedBooking(tx: Transaction, actor: Actor, code: string) {
   const id = bookingId(code);
-  const staff = "token" in actor ? await authorize(tx, actor.token, EVENTS_MANAGE_PERMISSION) : undefined;
+  const staff = "token" in actor
+    ? await authorize(tx, actor.token, EVENTS_MANAGE_PERMISSION, actor.expectedSessionId)
+    : undefined;
   const target = requireScopedBooking(await findBooking(tx, id), actor);
   await lockProgramContext(tx, target.specialEventId);
   const booking = requireScopedBooking(await findBooking(tx, target.id), actor);
@@ -174,7 +178,10 @@ export function cancelEventBooking(actor: Actor, code: string, reason?: string) 
   return bookingTransaction(async (tx) => {
     const { booking, employeeId, now } = await lockedScopedBooking(tx, actor, code);
     const staff = employeeId !== undefined;
-    if (booking.status === "CANCELLED") return bookingView(booking, now, staff);
+    if (booking.status === "CANCELLED") {
+      const cancelled = await bookingsCancelledByEvent(tx, [booking]);
+      return bookingView(booking, now, staff, cancelled.has(booking.id));
+    }
     const arrived = arrivedGuestCount(booking);
     const { program, cancellationDeadline } = booking.specialEvent;
     const status = effectiveBookingStatus(booking, program, now, arrived);

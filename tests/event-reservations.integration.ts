@@ -128,10 +128,16 @@ test("BL-052 reservations use the published program and enforce the shared capac
   const staffBookings = (id: number) => "/api/v1/programs/" + id + "/bookings";
   let proxyAddress = 1;
   const senderAddresses = new Map<string, string>();
+  const staffSessions = new Map<string, string>();
 
   async function post(path: string, input: unknown, headers: Record<string, string> = {}): Promise<HttpResult> {
+    const sessionId = staffSessions.get(headers.cookie);
+    // Bind staff reservation fixtures to the session that issued their cookie.
+    const body = sessionId && /^\/api\/v1\/programs\/\d+\/bookings(?:\/|$)/.test(path) && input && typeof input === "object"
+      ? { expectedSessionId: sessionId, ...input }
+      : input;
     const response = await fetch(base + path, {
-      method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(input),
+      method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body),
     });
     return { status: response.status, body: await response.json() };
   }
@@ -149,7 +155,11 @@ test("BL-052 reservations use the published program and enforce the shared capac
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ identifier, password }),
     });
     assert.equal(response.status, 200);
-    return { cookie: response.headers.get("set-cookie")!.split(";")[0] };
+    const cookie = response.headers.get("set-cookie")!.split(";")[0];
+    const { sessionId } = await response.json();
+    assert.match(sessionId, /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i);
+    staffSessions.set(cookie, sessionId);
+    return { cookie };
   }
   const [staff, sales, secondStaff] = await Promise.all(operators.map((operator) => login(operator.username)));
   const startsAt = new Date(Date.now() + 24 * 3_600_000);
@@ -692,6 +702,36 @@ test("BL-052 reservations use the published program and enforce the shared capac
     error(await post(path, { ...request, phone: "+84 00090 123 4567" }, staff), 409, "EVENT_BOOKING_DUPLICATE");
     const audit = await db.auditLog.findFirstOrThrow({ where: { action: "BOOKING_CANCELLED", employeeId: operators[0].id } });
     assert.deepEqual(audit.entityKey, { id: legacy.id });
+  });
+
+  await context.test("staff booking requests require the authenticated session even after the same account signs in again", async () => {
+    const event = await fixture("Staff session binding");
+    const booking = await addBooking(event.id, { guests: 1, email: "session-binding@example.test" });
+    const path = staffBookings(event.id);
+    const expectedSessionId = staffSessions.get(staff.cookie);
+    const session = await fetch(base + "/api/v1/auth/session", { headers: staff });
+    assert.equal((await session.json()).sessionId, expectedSessionId);
+    const renewed = await login(operators[0].username);
+    assert.notEqual(staffSessions.get(renewed.cookie), expectedSessionId);
+    const bookingCodeValue = bookingCode(booking.id);
+    const emailCount = emails.length;
+    const auditCount = await db.auditLog.count({ where: { entityType: { in: ["EventBooking", "EventBookingDelivery"] } } });
+    const bodies = [
+      ["", { ...await intent(event.id), guestConfirmed: true }],
+      ["/lookup", { search: { by: "CODE", value: bookingCodeValue } }],
+      ["/cancel", { bookingCode: bookingCodeValue, reason: "Customer request" }],
+      ["/resend", { bookingCode: bookingCodeValue }],
+    ] as const;
+    const results = await Promise.all(bodies.map(([suffix, body]) =>
+      post(path + suffix, { ...body, expectedSessionId }, renewed)));
+    for (const result of results) {
+      error(result, 409, "STAFF_SESSION_CHANGED");
+      assert.equal(Object.hasOwn(result.body, "items"), false);
+    }
+    assert.equal(emails.length, emailCount);
+    assert.equal(await db.auditLog.count({ where: { entityType: { in: ["EventBooking", "EventBookingDelivery"] } } }), auditCount);
+    assert.equal(await db.eventBooking.count({ where: { specialEventId: event.id } }), 1);
+    assert.equal((await db.eventBooking.findUniqueOrThrow({ where: { id: booking.id } })).status, "HELD");
   });
 
   await context.test("changed terms and failed audit preserve the verified booking attempt", async () => {

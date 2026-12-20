@@ -55,23 +55,25 @@ export async function login(identifier: string, password: string) {
           : await hashPassword(password),
       },
     });
-    await tx.authSession.create({
+    const session = await tx.authSession.create({
       data: {
         employeeId: employee.id,
         tokenDigest: digest(token),
         expiresAt: new Date(now + absoluteMs),
       },
+      select: { id: true },
     });
     await audit(tx, { action: "LOGIN_SUCCESS", employeeId: employee.id });
-    return { token, staff: identity(employee) };
+    return { token, staff: { ...identity(employee), sessionId: session.id } };
   });
   if (!result) throw new ApiError(401, "INVALID_CREDENTIALS");
   return result;
 }
-export async function authorize(
+async function authorizeSession(
   tx: Transaction,
   token: string | undefined,
   permission?: string | readonly string[],
+  expectedSessionId?: string,
 ) {
   if (!token) throw new ApiError(401, "SESSION_REQUIRED");
   const where = { tokenDigest: digest(token) };
@@ -96,9 +98,26 @@ export async function authorize(
         ? staff.permissions.includes(permission)
         : permission.some((grant) => staff.permissions.includes(grant));
     if (!allowed) throw new ApiError(403, "FORBIDDEN");
-    await tx.authSession.update({ where, data: { updatedAt: new Date(now) } });
   }
+  if (expectedSessionId !== undefined && session.id !== expectedSessionId)
+    throw new ApiError(409, "STAFF_SESSION_CHANGED");
+  if (permission) await tx.authSession.update({ where, data: { updatedAt: new Date(now) } });
+  return { staff, sessionId: session.id };
+}
+
+export async function authorize(
+  tx: Transaction,
+  token: string | undefined,
+  permission?: string | readonly string[],
+  expectedSessionId?: string,
+) {
+  const { staff } = await authorizeSession(tx, token, permission, expectedSessionId);
   return staff;
+}
+
+export async function getStaffSession(tx: Transaction, token: string) {
+  const { staff, sessionId } = await authorizeSession(tx, token);
+  return { ...staff, sessionId };
 }
 /**
  * Any-of permission check: succeeds when the caller holds at least one listed grant.
