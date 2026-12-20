@@ -1,8 +1,11 @@
 import type { PrismaClient } from "../../src/generated/prisma/client.ts";
 import { hashPassword } from "../../src/modules/auth/auth-password.ts";
-import { seedOrder, seedOrderItem, seedCollection, linkRentalToOrder } from "./orders-fixture.ts";
-
-export { linkRentalToOrder, seedCollection, seedOrder, seedOrderItem };
+export {
+  linkRentalToOrder,
+  seedCollection,
+  seedOrder,
+  seedOrderItem,
+} from "./orders-fixture.ts";
 
 export const RENTALS_STAFF_PASSWORD = "rentals-test-Pass-123";
 

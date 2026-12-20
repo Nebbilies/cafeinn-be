@@ -210,9 +210,9 @@ test("move-options, move lifecycle, 2-hop minimum carryover, shift rules, overst
     vn("13:55:00"),
   );
   assert.equal(beforeStartOpts.currentCharge, 0);
-  const beforeStartCodes = beforeStartOpts.rooms.map((room) => room.code);
-  assert.ok(!beforeStartCodes.includes("MV01"), "excludes current room");
-  assert.ok(!beforeStartCodes.includes("MV09"), "excludes deleted room");
+  const beforeStartCodes = new Set(beforeStartOpts.rooms.map((room) => room.code));
+  assert.ok(!beforeStartCodes.has("MV01"), "excludes current room");
+  assert.ok(!beforeStartCodes.has("MV09"), "excludes deleted room");
 
   const opts = await readMoveOptions(salesSession.token, hop1.id, vn("14:20:00"));
   assert.equal(opts.currentCharge, 40_000, "20 min -> 30 min block at 80k/h, no minimum");
@@ -557,7 +557,10 @@ test("move-options, move lifecycle, 2-hop minimum carryover, shift rules, overst
     assert.equal(rejected[0].reason.reason, "ROOM_OCCUPIED");
   } finally {
     await blocker.rollback().catch(() => undefined);
-    await Promise.allSettled([moveA, moveB].filter(Boolean));
+    const pendingMoves = [moveA, moveB].filter(
+      (pending): pending is Promise<unknown> => pending !== undefined,
+    );
+    await Promise.allSettled(pendingMoves);
   }
 
   const activeInTarget = await db.roomRental.count({
@@ -611,7 +614,7 @@ test("move-options, move lifecycle, 2-hop minimum carryover, shift rules, overst
     );
   } finally {
     await blocker.rollback().catch(() => undefined);
-    await Promise.allSettled([moveC].filter(Boolean));
+    if (moveC !== undefined) await Promise.allSettled([moveC]);
   }
 
   const finalTarget2Active = await db.roomRental.count({

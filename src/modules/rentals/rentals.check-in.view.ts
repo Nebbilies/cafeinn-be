@@ -85,12 +85,11 @@ function viewForRow(
     return { checkInBlocker: null, canCheckIn: false, rental };
   }
   const hasSlotConflict =
-    state !== undefined &&
-    state.busyIntervals.some(
+    state?.busyIntervals.some(
       (busy) =>
         busy.bookingId !== row.id &&
         overlaps(busy, { startsAt: now, endsAt: row.expectedCheckoutAt }),
-    );
+    ) ?? false;
   const blocker = bookingCheckInBlocker({
     roomExists: state?.roomExists ?? false,
     roomServiceable: state?.roomServiceable ?? false,

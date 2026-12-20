@@ -90,7 +90,7 @@ test("checkout preview and idempotent charging across billing, transfer, shift, 
   const { sales, nonSales } = await seedRentalStaff(db);
   const { shift, menuItem } = await seedRentalCatalog(db, sales.id);
 
-  const roomFor = async (code: string) =>
+  const roomFor = (code: string) =>
     seedRentalRoom(db, { code, capacity: 4, hourlyRate: 80_000, minimumDurationMinutes: 60 });
 
   const roomBelowMin = await roomFor("CO01");
