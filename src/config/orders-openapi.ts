@@ -5,7 +5,6 @@ import {
   orderDto,
   orderEntryInput,
   orderEntryOutput,
-  orderItemEditInput,
   orderItemsInput,
   orderItemsOutput,
 } from "../modules/orders/orders.schema.ts";
@@ -55,13 +54,6 @@ const orderPathId = {
   schema: { type: "integer", minimum: 1, maximum: MAX_SIGNED_INT },
 } as const;
 
-const orderItemPathId = {
-  in: "path",
-  name: "itemId",
-  required: true,
-  schema: { type: "integer", minimum: 1, maximum: MAX_SIGNED_INT },
-} as const;
-
 const contextDescription =
   "Supply exactly one context. tableId looks up a dining table; rentalId follows the study-room transfer chain to its current stay.";
 
@@ -102,7 +94,7 @@ const orderEntryOperation = {
     },
     "400": {
       description:
-        "INVALID_INPUT. The body is not one valid service variant: DINE_IN with a positive diningTableId and no roomRentalId, STUDY_ROOM with a positive roomRentalId and no diningTableId, or TAKEAWAY with a required non-empty requestId and neither context identifier. Lines need positive 16-bit integer quantities and notes up to 255 characters.",
+        "INVALID_INPUT. The body is not one valid service variant: DINE_IN with a positive diningTableId and no roomRentalId, STUDY_ROOM with a positive roomRentalId and no diningTableId, or TAKEAWAY with a required non-empty requestId and neither context identifier. Request IDs must have no leading or trailing whitespace. Lines need positive 16-bit integer quantities and notes up to 255 characters.",
       content: errorContent,
     },
     "401": unauthorized,
@@ -131,7 +123,7 @@ const orderItemsOperation = {
   security,
   summary: "Append add-on items to an open order",
   description:
-    `Appends one add-on round to an existing order during an open cashier shift. The request locks the order row FOR UPDATE and refuses a missing order with ` +
+    `Appends one add-on round to an existing order during an open cashier shift. For a study-room order, the request first locks the current rental in its transfer chain and requires it to be in use. The request locks the order row FOR UPDATE and refuses a missing order with ` +
     `404 ORDER_NOT_FOUND, a PAID order with 409 ORDER_ALREADY_PAID, and a CANCELLED order with 409 ORDER_NOT_OPEN. ` +
     `A paid order is collected history: append by creating a new order for the same context through POST /api/v1/orders instead. ` +
     `Every requested line is validated and locked through the menu seam, so an item that is out of stock, discontinued, or deleted rolls the whole add-on ` +
@@ -160,70 +152,18 @@ const orderItemsOperation = {
     },
     "400": {
       description:
-        "INVALID_INPUT. The path identifier is not a positive 32-bit integer, or the body is not one non-empty lines array plus a requestId: each line needs a positive 16-bit integer quantity and notes up to 255 characters, and the requestId is 1 to 128 characters. Unknown keys are rejected.",
+        "INVALID_INPUT. The path identifier is not a positive 32-bit integer, or the body is not one non-empty lines array plus a requestId: each line needs a positive 16-bit integer quantity and notes up to 255 characters, and the requestId is 1 to 128 characters without leading or trailing whitespace. Unknown keys are rejected.",
       content: errorContent,
     },
     "401": unauthorized,
     "403": forbiddenWrite,
     "404": {
-      description: "ORDER_NOT_FOUND. No order has the requested identifier.",
+      description: "ORDER_NOT_FOUND when no order matches the identifier, or RENTAL_NOT_FOUND when its study-room rental is missing.",
       content: errorContent,
     },
     "409": {
       description:
-        "ORDER_ALREADY_PAID when the order is paid, so append by creating a new order through POST /api/v1/orders; ORDER_NOT_OPEN when the order is cancelled; SHIFT_NOT_OPEN when no cashier shift is open; MENU_ITEM_UNAVAILABLE when a requested item cannot be sold; or ORDER_REQUEST_CONFLICT when the requestId already holds a different payload on this order.",
-      content: errorContent,
-    },
-    "500": internalError,
-  },
-};
-
-const orderItemEditOperation = {
-  tags,
-  security,
-  summary: "Reduce quantity or edit notes on an unpaid open order line",
-  description:
-    `Corrects one line of an OPEN order during an open cashier shift. The request locks the order row first and the addressed line second, both FOR UPDATE, ` +
-    `in the same order the preparation queue takes them, so a concurrent preparation write waits instead of deadlocking. A missing order answers ` +
-    `404 ORDER_NOT_FOUND, a line that belongs to another order answers 404 ORDER_ITEM_NOT_FOUND, and any order that is PAID or CANCELLED answers ` +
-    `409 ORDER_CHANGE_NOT_ALLOWED. At least one of quantity or notes is required, and both may be supplied together. ` +
-    `A quantity may only fall: increasing it answers 409 ORDER_CHANGE_NOT_ALLOWED because an increase must go through POST /api/v1/orders/{id}/items ` +
-    `so the new round captures its own price snapshot and wait clock. A quantity may never fall below preparedQuantity + cancelledQuantity, and ` +
-    `quantity 0 removes a line that has no prepared or cancelled units; the order stays OPEN even when that was its last line. The endpoint never ` +
-    `changes cancelledQuantity and never records ITEM_CANCELLED, because cancellation belongs to the cancellation and refund flow. ` +
-    `Notes may be replaced or cleared with null only while the line has no prepared or cancelled units; editing notes on a line that already has ` +
-    `prepared or cancelled units answers 409 ORDER_CHANGE_NOT_ALLOWED. ` +
-    `The order total is recomputed from its items, assigned event surcharges, and room charges, and the edit is audited as ORDER_ITEMS_CHANGED with ` +
-    `the line's before and after quantity and notes, a deleted flag, and the acting employee. ` +
-    `A client requestId makes the write idempotent per order line: replaying the same requestId and payload acknowledges the earlier commit, returns the committed order's current view with 200, and ` +
-    `applies nothing again, while reusing that requestId on the same line with a different payload answers 409 ORDER_REQUEST_CONFLICT. The same ` +
-    `requestId on another line or another order is an independent request. Requires ${ORDERS_MANAGE_PERMISSION}.`,
-  parameters: [orderPathId, orderItemPathId],
-  requestBody: {
-    required: true,
-    content: jsonInputContent(orderItemEditInput),
-  },
-  responses: {
-    "200": {
-      description:
-        "The edit was applied, or an identical requestId acknowledged the earlier commit and returned the committed order's current view; the order reports its recomputed totals.",
-      content: jsonContent(orderItemsOutput),
-    },
-    "400": {
-      description:
-        "INVALID_INPUT. A path identifier is not a positive 32-bit integer, the body supplies neither quantity nor notes, or a field is invalid: quantity is a non-negative 16-bit integer, notes is at most 255 characters or null, the requestId is 1 to 128 characters, and unknown keys are rejected.",
-      content: errorContent,
-    },
-    "401": unauthorized,
-    "403": forbiddenWrite,
-    "404": {
-      description:
-        "ORDER_NOT_FOUND when no order has the requested identifier, or ORDER_ITEM_NOT_FOUND when the line does not belong to that order.",
-      content: errorContent,
-    },
-    "409": {
-      description:
-        "ORDER_CHANGE_NOT_ALLOWED when the order is PAID or CANCELLED, the quantity increases, the quantity would fall below preparedQuantity + cancelledQuantity, or notes change on a line with prepared or cancelled units; SHIFT_NOT_OPEN when no cashier shift is open; or ORDER_REQUEST_CONFLICT when the requestId already holds a different payload on this line.",
+        "ORDER_ALREADY_PAID when the order is paid, so append by creating a new order through POST /api/v1/orders; ORDER_NOT_OPEN when the order is cancelled; RENTAL_NOT_IN_USE when the study-room stay has ended; SHIFT_NOT_OPEN when no cashier shift is open; MENU_ITEM_UNAVAILABLE when a requested item cannot be sold; or ORDER_REQUEST_CONFLICT when the requestId already holds a different payload on this order.",
       content: errorContent,
     },
     "500": internalError,
@@ -270,9 +210,6 @@ export const orderPaths = {
   "/api/v1/orders/{id}/items": {
     post: orderItemsOperation,
   },
-  "/api/v1/orders/{id}/items/{itemId}": {
-    patch: orderItemEditOperation,
-  },
   "/api/v1/orders/{id}": {
     get: {
       tags,
@@ -281,8 +218,8 @@ export const orderPaths = {
       description:
         `Returns the addressed order with its service context, shift, monetary breakdown, assigned event surcharges, room-charge summaries, ` +
         `and lines ordered by ascending identifier. itemsAmount nets cancelled quantities, surchargeAmount sums the surcharges assigned to the order, ` +
-        `roomCharge sums the rentals whose charge order this is, totalAmount is their sum, paidAmount is net succeeded collections allocated through ` +
-        `any of those sources, and dueAmount is totalAmount - paidAmount floored at zero. Each line reports preparedQuantity, cancelledQuantity, ` +
+        `roomCharge sums the rentals whose charge order this is, totalAmount is their sum, paidAmount is the total succeeded collections allocated through ` +
+        `any of those sources, refundedAmount is the sum of completed refunds, and dueAmount is totalAmount - paidAmount floored at zero. Each line reports preparedQuantity, cancelledQuantity, ` +
         `remainingQuantity (quantity - preparedQuantity - cancelledQuantity), the derived status PENDING, PREPARED, or CANCELLED, and lineTotal ` +
         `(quantity - cancelledQuantity) * unitPrice. Orders without lines still report their surcharge and room-charge amounts with items: []. ` +
         `The read uses one RepeatableRead snapshot and writes nothing. Requires ${ORDERS_MANAGE_PERMISSION}.`,

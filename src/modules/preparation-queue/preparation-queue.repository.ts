@@ -6,8 +6,8 @@ import type { TimeWindow } from "../../common/utils/time-interval.ts";
 import {
   ORDER_CODE_MIN_DIGITS,
   ORDER_CODE_PREFIX,
-  PREPARATION_WAIT_THRESHOLD_SETTING_KEY,
-} from "./constants/preparation-queue.constants.ts";
+} from "../../common/constants/order-code.constants.ts";
+import { PREPARATION_WAIT_THRESHOLD_SETTING_KEY } from "./constants/preparation-queue.constants.ts";
 import type { PreparationQuery } from "./preparation-queue.schema.ts";
 
 export type PreparationQueueRow = {

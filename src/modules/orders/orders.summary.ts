@@ -1,5 +1,3 @@
-import { ORDER_CODE_MIN_DIGITS, ORDER_CODE_PREFIX } from "./orders.constants.ts";
-
 /** One succeeded collection allocation with the refunds already completed against it. */
 export type OrderAllocation = {
   amount: number;
@@ -24,14 +22,13 @@ export type OrderAmountSummary = {
   roomCharge: number;
   totalAmount: number;
   paidAmount: number;
+  refundedAmount: number;
   dueAmount: number;
 };
 
 /**
- * The authoritative three-source order breakdown: item lines net of cancelled
- * quantities, assigned event surcharges, and room rentals whose charge order is
- * this order. `paidAmount` is net succeeded collections allocated through any of
- * those sources, so `dueAmount` follows the same amount the order charges.
+ * Confirmed collections settle the order. Completed refunds are reported separately
+ * so that refunding a settled charge never makes it collectible again.
  */
 export function summarizeOrderAmounts(
   sources: OrderAmountSources,
@@ -49,29 +46,23 @@ export function summarizeOrderAmounts(
     (total, rental) => total + (rental.amount ?? 0),
     0,
   );
-  const netCollected = sources.paymentAllocations.reduce(
+  const paidAmount = sources.paymentAllocations.reduce(
+    (total, allocation) => total + allocation.amount,
+    0,
+  );
+  const refundedAmount = sources.paymentAllocations.reduce(
     (total, allocation) =>
-      total +
-      allocation.amount -
-      allocation.refundRequests.reduce(
-        (refunded, refund) => refunded + refund.amount,
-        0,
-      ),
+      total + allocation.refundRequests.reduce((sum, refund) => sum + refund.amount, 0),
     0,
   );
   const totalAmount = itemsAmount + surchargeAmount + roomCharge;
-  const paidAmount = Math.max(0, netCollected);
   return {
     itemsAmount,
     surchargeAmount,
     roomCharge,
     totalAmount,
     paidAmount,
+    refundedAmount,
     dueAmount: Math.max(0, totalAmount - paidAmount),
   };
-}
-
-/** Public order code, matching the preparation queue's `DH` plus zero-padded identifier. */
-export function formatOrderCode(orderId: number): string {
-  return ORDER_CODE_PREFIX + String(orderId).padStart(ORDER_CODE_MIN_DIGITS, "0");
 }

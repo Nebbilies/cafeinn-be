@@ -114,6 +114,15 @@ export async function findOrderDetail(
   return { order, paymentAllocations: await findOrderCollectedAllocations(tx, orderId) };
 }
 
+/** The rental reference is assigned at order creation, including for transferred stays. */
+export async function findOrderRentalId(tx: Transaction, orderId: number) {
+  const order = await tx.order.findUnique({
+    where: { id: orderId },
+    select: { roomRentalId: true },
+  });
+  return order?.roomRentalId ?? null;
+}
+
 /** Lock the order row and read its lifecycle state. */
 export async function lockOrderRow(
   tx: Transaction,
@@ -124,76 +133,6 @@ export async function lockOrderRow(
   >`SELECT id, status FROM orders WHERE id = ${orderId} FOR UPDATE`;
   if (row === undefined) return null;
   return { id: Number(row.id), status: row.status };
-}
-
-type OrderItemLockRow = {
-  id: number;
-  quantity: number | bigint;
-  preparedQuantity: number | bigint;
-  cancelledQuantity: number | bigint;
-  notes: string | null;
-};
-
-/** One line of one order as locked for an edit. */
-export type LockedOrderItem = {
-  id: number;
-  quantity: number;
-  preparedQuantity: number;
-  cancelledQuantity: number;
-  notes: string | null;
-};
-
-/**
- * Lock one line of one order FOR UPDATE after its order row is locked. The order
- * row is always locked first, matching the preparation queue's lock order, so an
- * edit and a preparation write serialize instead of deadlocking. A line that
- * belongs to another order is reported as missing.
- */
-export async function lockOrderItemRow(
-  tx: Transaction,
-  orderId: number,
-  orderItemId: number,
-): Promise<LockedOrderItem | null> {
-  const [row] = await tx.$queryRaw<OrderItemLockRow[]>`
-    SELECT id, quantity, prepared_quantity AS preparedQuantity,
-           cancelled_quantity AS cancelledQuantity, notes
-    FROM order_items WHERE id = ${orderItemId} AND order_id = ${orderId} FOR UPDATE`;
-  if (row === undefined) return null;
-  return {
-    id: Number(row.id),
-    quantity: Number(row.quantity),
-    preparedQuantity: Number(row.preparedQuantity),
-    cancelledQuantity: Number(row.cancelledQuantity),
-    notes: row.notes,
-  };
-}
-
-export function updateOrderItemLine(
-  tx: Transaction,
-  orderItemId: number,
-  data: { quantity?: number; notes?: string | null },
-) {
-  return tx.orderItem.update({
-    where: { id: orderItemId },
-    data,
-    select: { id: true },
-  });
-}
-
-export function deleteOrderItemRow(tx: Transaction, orderItemId: number) {
-  return tx.orderItem.delete({ where: { id: orderItemId }, select: { id: true } });
-}
-
-/** True when any cancellation request references this order line (FK ON DELETE RESTRICT). */
-export async function hasOrderItemCancellationRequest(
-  tx: Transaction,
-  orderItemId: number,
-): Promise<boolean> {
-  const row = await tx.itemCancellationRequest.findFirst({
-    where: { orderItemId },
-    select: { id: true },
-  });
-  return row !== null;
 }
 
 export function updateOrderTotal(

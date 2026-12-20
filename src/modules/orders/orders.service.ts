@@ -20,7 +20,6 @@ import {
   ORDER_ENTITY_TYPE,
   ORDER_ENTRY_SCOPE,
   ORDER_ITEM_ADD_SCOPE,
-  ORDER_ITEM_EDIT_SCOPE,
   ORDERS_MANAGE_PERMISSION,
 } from "./orders.constants.ts";
 import { presentOrder } from "./orders.presenter.ts";
@@ -32,25 +31,20 @@ import {
   createOrderItems,
   createRoomChargeOrder,
   createTakeawayOrder,
-  deleteOrderItemRow,
   findOpenOrderForDiningTable,
   findOpenOrderForRentalChain,
   findOrderDetail,
   findOrderEntryKey,
   findOrderItemSnapshots,
-  hasOrderItemCancellationRequest,
-  lockOrderItemRow,
+  findOrderRentalId,
   lockOrderRow,
-  updateOrderItemLine,
   updateOrderTotal,
-  type LockedOrderItem,
   type OrderItemSnapshot,
 } from "./orders.repository.ts";
 import type {
   DineInOrderEntry,
   OpenOrderQuery,
   OrderEntryInput,
-  OrderItemEditInput,
   OrderItemsInput,
   OrderLineInput,
   StudyRoomOrderEntry,
@@ -157,63 +151,21 @@ function isUniqueEntryConflict(error: unknown) {
   );
 }
 
-async function presentOrderById(tx: Transaction, orderId: number) {
-  const record = await findOrderDetail(tx, orderId);
-  if (record === null) throw new ApiError(404, "ORDER_NOT_FOUND");
-  return presentOrder(record);
-}
+type OrderRequestKey = { scope: string; requestId: string; fingerprint: string };
+type OrderReplay = { replayOrderId: number };
 
-async function presentEntryResult(
+/** Match a committed request key or reject a key bound to a different payload. */
+async function findCommittedReplay(
   tx: Transaction,
-  orderId: number,
-  created: boolean,
-) {
-  return { order: await presentOrderById(tx, orderId), created };
-}
-
-/**
- * The committed order of one request key, or null when none exists. A different
- * payload under an already-used key is a conflict, never a second write.
- */
-async function findCommittedKeyOrderId(
-  tx: Transaction,
-  scope: string,
-  requestId: string,
-  fingerprint: string,
-): Promise<number | null> {
-  const existing = await findOrderEntryKey(tx, scope, requestId);
+  key: OrderRequestKey | undefined,
+): Promise<OrderReplay | null> {
+  if (key === undefined) return null;
+  const existing = await findOrderEntryKey(tx, key.scope, key.requestId);
   if (existing === null) return null;
-  if (existing.orderId === null || existing.requestFingerprint !== fingerprint) {
+  if (existing.orderId === null || existing.requestFingerprint !== key.fingerprint) {
     throw new ApiError(409, "ORDER_REQUEST_CONFLICT");
   }
-  return existing.orderId;
-}
-
-/** The committed entry result of the same request key, or null when none exists. */
-async function findReplay(
-  tx: Transaction,
-  requestId: string,
-  fingerprint: string,
-) {
-  const orderId = await findCommittedKeyOrderId(
-    tx,
-    ORDER_ENTRY_SCOPE,
-    requestId,
-    fingerprint,
-  );
-  if (orderId === null) return null;
-  return presentEntryResult(tx, orderId, false);
-}
-
-/** The committed order of one request key, or null when the key has not been written. */
-async function presentCommittedReplay(
-  tx: Transaction,
-  scope: string,
-  requestId: string,
-  fingerprint: string,
-) {
-  const orderId = await findCommittedKeyOrderId(tx, scope, requestId, fingerprint);
-  return orderId === null ? null : presentOrderById(tx, orderId);
+  return { replayOrderId: existing.orderId };
 }
 
 function isShiftNotOpen(error: unknown) {
@@ -229,26 +181,18 @@ function isShiftNotOpen(error: unknown) {
  * closed still replay or report its fingerprint conflict instead of failing as
  * SHIFT_NOT_OPEN.
  */
-async function requireOpenShiftOrCommittedReplay<T>(
+async function requireOpenShiftOrCommittedReplay(
   tx: Transaction,
-  requestId: string | undefined,
-  scope: string,
-  fingerprint: string,
-  replayResult: (orderId: number) => Promise<T>,
-): Promise<{ shiftId: number } | { replay: T }> {
+  key: OrderRequestKey | undefined,
+): Promise<{ shiftId: number } | OrderReplay> {
   try {
     const shift = await requireOpenShift(tx);
     return { shiftId: shift.id };
   } catch (error) {
-    if (requestId === undefined || !isShiftNotOpen(error)) throw error;
-    const orderId = await findCommittedKeyOrderId(
-      tx,
-      scope,
-      requestId,
-      fingerprint,
-    );
-    if (orderId === null) throw error;
-    return { replay: await replayResult(orderId) };
+    if (!isShiftNotOpen(error)) throw error;
+    const replay = await findCommittedReplay(tx, key);
+    if (replay === null) throw error;
+    return replay;
   }
 }
 
@@ -533,20 +477,13 @@ async function createOrderEntry(
   token: string,
   input: OrderEntryInput,
   fingerprint: string,
+  key: OrderRequestKey | undefined,
 ) {
   const actor = await authorize(tx, token, ORDERS_MANAGE_PERMISSION);
-  if (input.requestId !== undefined) {
-    const replay = await findReplay(tx, input.requestId, fingerprint);
-    if (replay !== null) return replay;
-  }
-  const openShift = await requireOpenShiftOrCommittedReplay(
-    tx,
-    input.requestId,
-    ORDER_ENTRY_SCOPE,
-    fingerprint,
-    (orderId) => presentEntryResult(tx, orderId, false),
-  );
-  if ("replay" in openShift) return openShift.replay;
+  const replay = await findCommittedReplay(tx, key);
+  if (replay !== null) return replay;
+  const openShift = await requireOpenShiftOrCommittedReplay(tx, key);
+  if ("replayOrderId" in openShift) return openShift;
   if (input.serviceType === "DINE_IN") {
     return createDineInEntry(tx, actor.id, input, openShift.shiftId, fingerprint);
   }
@@ -562,53 +499,38 @@ async function createOrderEntry(
   return createTakeawayEntry(tx, actor.id, input, openShift.shiftId, fingerprint);
 }
 
-async function replayCommittedEntry(
-  tx: Transaction,
+/** Read a replay only after releasing the write transaction and its locks. */
+async function withRequestKeyReplay<T extends { order: ReturnType<typeof presentOrder> }>(
   token: string,
-  requestId: string,
-  fingerprint: string,
-) {
-  await authorize(tx, token, ORDERS_MANAGE_PERMISSION);
-  return findReplay(tx, requestId, fingerprint);
-}
-
-/**
- * Run one request-keyed write. Losing the unique-key race to a concurrent
- * identical submit replays the committed result instead of failing, and a key
- * that still has no committed result rethrows the original conflict.
- */
-async function withRequestKeyReplay<T>(
-  write: () => Promise<T>,
-  replay: () => Promise<T | null>,
+  key: OrderRequestKey | undefined,
+  write: () => Promise<T | OrderReplay>,
+  presentReplay: (order: T["order"]) => T,
 ): Promise<T> {
-  try {
-    return await write();
-  } catch (error) {
-    if (!isUniqueEntryConflict(error)) throw error;
-    const committed = await replay();
-    if (committed === null) throw error;
-    return committed;
-  }
+  const result = await write().catch(async (error: unknown) => {
+    if (key === undefined || !isUniqueEntryConflict(error)) throw error;
+    const replay = await transaction(async (tx) => {
+      await authorize(tx, token, ORDERS_MANAGE_PERMISSION);
+      return findCommittedReplay(tx, key);
+    });
+    if (replay === null) throw error;
+    return replay;
+  });
+  if (!("replayOrderId" in result)) return result;
+  const order = await readOrderDetail(token, result.replayOrderId);
+  return presentReplay(order);
 }
 
-/**
- * Counter order entry for every service context. A request key is claimed inside
- * the write transaction, so concurrent submissions serialize on the idempotency
- * unique key and a committed replay returns the original order without touching
- * its lines. Losing the unique-key race replays from a fresh transaction.
- */
+/** Enter a counter order or replay the order already committed for the request key. */
 export function createOrder(token: string, input: OrderEntryInput) {
   const fingerprint = orderEntryFingerprint(input);
-  const { requestId } = input;
+  const key = input.requestId === undefined
+    ? undefined
+    : { scope: ORDER_ENTRY_SCOPE, requestId: input.requestId, fingerprint };
   return withRequestKeyReplay(
-    () => transaction((tx) => createOrderEntry(tx, token, input, fingerprint)),
-    () =>
-      requestId === undefined
-        ? Promise.resolve(null)
-        : transaction(
-            (tx) => replayCommittedEntry(tx, token, requestId, fingerprint),
-            "RepeatableRead",
-          ),
+    token,
+    key,
+    () => transaction((tx) => createOrderEntry(tx, token, input, fingerprint, key)),
+    (order) => ({ order, created: false }),
   );
 }
 
@@ -625,79 +547,56 @@ function assertOrderOpenForAppend(status: OrderStatus) {
 }
 
 /**
- * Append one add-on round to an existing order. The order row is locked before
- * any line write, so concurrent add-ons serialize on that row and each add-on
- * sees the lines committed before it. The request key is claimed under that lock,
- * so a concurrent identical submit loses the unique-key insert, rolls back its
- * copy of the round, and replays the committed order instead of appending twice.
+ * Match entry and checkout lock order: rental first, then order. Defer rental
+ * refusals until the order lock so a committed replay or a closed-order error
+ * keeps its existing precedence.
  */
+async function lockAppendRental(tx: Transaction, orderId: number): Promise<ApiError | null> {
+  const rentalId = await findOrderRentalId(tx, orderId);
+  if (rentalId === null) return null;
+  try {
+    await lockActiveRental(tx, rentalId);
+    return null;
+  } catch (error) {
+    if (
+      error instanceof ApiError &&
+      (error.code === "RENTAL_NOT_FOUND" || error.code === "RENTAL_NOT_IN_USE")
+    ) {
+      return error;
+    }
+    throw error;
+  }
+}
+
 async function addItemsToOrder(
   tx: Transaction,
   token: string,
   orderId: number,
   input: OrderItemsInput,
-  scope: string,
-  fingerprint: string,
+  key: OrderRequestKey,
 ) {
   const actor = await authorize(tx, token, ORDERS_MANAGE_PERMISSION);
-  const replayedOrder = await presentCommittedReplay(
-    tx,
-    scope,
-    input.requestId,
-    fingerprint,
-  );
-  if (replayedOrder !== null) return { order: replayedOrder, replayed: true };
-  const openShift = await requireOpenShiftOrCommittedReplay(
-    tx,
-    input.requestId,
-    scope,
-    fingerprint,
-    async (orderId) => ({
-      order: await presentOrderById(tx, orderId),
-      replayed: true,
-    }),
-  );
-  if ("replay" in openShift) return openShift.replay;
+  const replay = await findCommittedReplay(tx, key);
+  if (replay !== null) return replay;
+  const openShift = await requireOpenShiftOrCommittedReplay(tx, key);
+  if ("replayOrderId" in openShift) return openShift;
+
+  const rentalError = await lockAppendRental(tx, orderId);
   const order = await lockOrderRow(tx, orderId);
   if (order === null) throw new ApiError(404, "ORDER_NOT_FOUND");
-  const lockedReplayOrder = await presentCommittedReplay(
-    tx,
-    scope,
-    input.requestId,
-    fingerprint,
-  );
-  if (lockedReplayOrder !== null) {
-    return { order: lockedReplayOrder, replayed: true };
-  }
+  const lockedReplay = await findCommittedReplay(tx, key);
+  if (lockedReplay !== null) return lockedReplay;
   assertOrderOpenForAppend(order.status);
+  if (rentalError !== null) throw rentalError;
   await createOrderEntryKey(tx, {
-    scope,
-    requestKey: input.requestId,
-    requestFingerprint: fingerprint,
+    scope: key.scope,
+    requestKey: key.requestId,
+    requestFingerprint: key.fingerprint,
     orderId,
   });
   const priceByItemId = await resolveEntryPrices(tx, input.lines);
   await addOrderLines(tx, actor.id, orderId, input.lines, priceByItemId);
   return { order: await persistAndPresentOrder(tx, orderId), replayed: false };
-}
-
-/** The committed order of one request key, or null when none exists. */
-async function replayCommittedOrder(
-  tx: Transaction,
-  token: string,
-  scope: string,
-  requestId: string,
-  fingerprint: string,
-) {
-  await authorize(tx, token, ORDERS_MANAGE_PERMISSION);
-  const orderId = await findCommittedKeyOrderId(
-    tx,
-    scope,
-    requestId,
-    fingerprint,
-  );
-  if (orderId === null) return null;
-  return { order: await presentOrderById(tx, orderId) };
 }
 
 /**
@@ -713,242 +612,15 @@ export function appendOrderItems(
   orderId: number,
   input: OrderItemsInput,
 ) {
-  const scope = `${ORDER_ITEM_ADD_SCOPE}:${orderId}`;
-  const fingerprint = orderItemsFingerprint(orderId, input.lines);
-  return withRequestKeyReplay(
-    () =>
-      transaction((tx) =>
-        addItemsToOrder(tx, token, orderId, input, scope, fingerprint),
-      ),
-    () =>
-      transaction(async (tx) => {
-        const committed = await replayCommittedOrder(
-          tx,
-          token,
-          scope,
-          input.requestId,
-          fingerprint,
-        );
-        return committed === null ? null : { ...committed, replayed: true };
-      }, "RepeatableRead"),
-  );
-}
-
-/** Only an OPEN order accepts a direct line edit; closed orders are history. */
-function assertOrderOpenForEdit(status: OrderStatus) {
-  if (status !== "OPEN") {
-    throw new ApiError(
-      409,
-      "ORDER_CHANGE_NOT_ALLOWED",
-      "Only an OPEN order accepts line edits.",
-    );
-  }
-}
-
-/** The fields one edit replaces, after every rule has been evaluated. */
-type OrderLineEditPlan = {
-  quantity?: number;
-  notes?: string | null;
-  remove: boolean;
-};
-
-/**
- * Decide what one edit changes. Notes belong to units that have not reached the
- * kitchen, and a quantity may fall only to the prepared and cancelled floor, so
- * an edit never hides work already done or money already adjusted. An increase
- * is refused because it needs the add-on round's fresh price snapshot and wait
- * clock.
- */
-function planOrderLineEdit(
-  item: LockedOrderItem,
-  input: OrderItemEditInput,
-): OrderLineEditPlan {
-  const committed = item.preparedQuantity + item.cancelledQuantity;
-  if (input.notes !== undefined && committed > 0) {
-    throw new ApiError(
-      409,
-      "ORDER_CHANGE_NOT_ALLOWED",
-      "Notes can change only while the line has no prepared or cancelled units.",
-    );
-  }
-  if (input.quantity === undefined) {
-    return { notes: input.notes, remove: false };
-  }
-  if (input.quantity > item.quantity) {
-    throw new ApiError(
-      409,
-      "ORDER_CHANGE_NOT_ALLOWED",
-      "Add units through POST /api/v1/orders/:id/items so the new round gets its own price snapshot and wait clock.",
-    );
-  }
-  if (input.quantity < committed) {
-    throw new ApiError(
-      409,
-      "ORDER_CHANGE_NOT_ALLOWED",
-      "A line cannot fall below its prepared and cancelled quantities.",
-    );
-  }
-  return {
-    quantity: input.quantity,
-    notes: input.notes,
-    remove: input.quantity === 0,
+  const key = {
+    scope: `${ORDER_ITEM_ADD_SCOPE}:${orderId}`,
+    requestId: input.requestId,
+    fingerprint: orderItemsFingerprint(orderId, input.lines),
   };
-}
-
-type AuditedOrderLine = { quantity: number; notes: string | null };
-
-/**
- * Apply one planned edit and audit that single line before and after it. A
- * removed line still reports its pre-edit values, and `deleted` separates a
- * removal from a reduction that keeps the line.
- */
-async function applyOrderLineEdit(
-  tx: Transaction,
-  employeeId: number,
-  orderId: number,
-  item: LockedOrderItem,
-  plan: OrderLineEditPlan,
-) {
-  const before: AuditedOrderLine = { quantity: item.quantity, notes: item.notes };
-  let after: AuditedOrderLine | null = {
-    quantity: plan.quantity ?? item.quantity,
-    notes: plan.notes === undefined ? item.notes : plan.notes,
-  };
-  if (plan.remove) {
-    if (await hasOrderItemCancellationRequest(tx, item.id)) {
-      throw new ApiError(409, "ORDER_CHANGE_NOT_ALLOWED");
-    }
-    await deleteOrderItemRow(tx, item.id);
-    after = null;
-  } else if (plan.quantity !== undefined || plan.notes !== undefined) {
-    await updateOrderItemLine(tx, item.id, {
-      ...(plan.quantity === undefined ? {} : { quantity: plan.quantity }),
-      ...(plan.notes === undefined ? {} : { notes: plan.notes }),
-    });
-  }
-  await audit(tx, {
-    action: "ORDER_ITEMS_CHANGED",
-    entityType: ORDER_ENTITY_TYPE,
-    entityKey: { id: orderId },
-    employeeId,
-    details: {
-      orderId,
-      orderItemId: item.id,
-      beforeLine: before,
-      afterLine: after,
-      deleted: plan.remove,
-    },
-  });
-}
-
-/**
- * Edit one line under the order row lock, then the line row lock, matching the
- * preparation queue's lock order. The request key is claimed under those locks,
- * so a concurrent identical submit loses the unique-key insert, rolls back its
- * copy of the edit, and replays the committed order.
- */
-async function editOrderLine(
-  tx: Transaction,
-  token: string,
-  orderId: number,
-  orderItemId: number,
-  input: OrderItemEditInput,
-  scope: string,
-  fingerprint: string,
-) {
-  const actor = await authorize(tx, token, ORDERS_MANAGE_PERMISSION);
-  const replayedOrder = await presentCommittedReplay(
-    tx,
-    scope,
-    input.requestId,
-    fingerprint,
-  );
-  if (replayedOrder !== null) return { order: replayedOrder };
-  const openShift = await requireOpenShiftOrCommittedReplay(
-    tx,
-    input.requestId,
-    scope,
-    fingerprint,
-    async (orderId) => ({ order: await presentOrderById(tx, orderId) }),
-  );
-  if ("replay" in openShift) return openShift.replay;
-  const order = await lockOrderRow(tx, orderId);
-  if (order === null) throw new ApiError(404, "ORDER_NOT_FOUND");
-  const lockedReplayOrder = await presentCommittedReplay(
-    tx,
-    scope,
-    input.requestId,
-    fingerprint,
-  );
-  if (lockedReplayOrder !== null) return { order: lockedReplayOrder };
-  assertOrderOpenForEdit(order.status);
-  const item = await lockOrderItemRow(tx, orderId, orderItemId);
-  if (item === null) throw new ApiError(404, "ORDER_ITEM_NOT_FOUND");
-  const plan = planOrderLineEdit(item, input);
-  await createOrderEntryKey(tx, {
-    scope,
-    requestKey: input.requestId,
-    requestFingerprint: fingerprint,
-    orderId,
-  });
-  await applyOrderLineEdit(tx, actor.id, orderId, item, plan);
-  return { order: await persistAndPresentOrder(tx, orderId) };
-}
-
-/**
- * A line edit belongs to exactly one line of one order, and an absent field is a
- * different request from an explicit null note, so both distinctions enter the
- * fingerprint.
- */
-function orderItemEditFingerprint(
-  orderId: number,
-  orderItemId: number,
-  input: OrderItemEditInput,
-): string {
-  return requestFingerprint({
-    orderId,
-    orderItemId,
-    quantity: input.quantity ?? null,
-    hasNotes: input.notes !== undefined,
-    notes: input.notes ?? null,
-  });
-}
-
-/**
- * Reduce an open order line's unprepared quantity or edit its note. Setting the
- * quantity to zero removes an entirely unprepared line while the order stays
- * OPEN, even when it was the last line. Units already prepared or cancelled are
- * never removed, `cancelledQuantity` is never modified, and a PAID or CANCELLED
- * order is never edited. Every accepted edit recomputes the three-source total
- * and is audited as ORDER_ITEMS_CHANGED with before/after values and the acting
- * employee.
- */
-export function editOrderItem(
-  token: string,
-  orderId: number,
-  orderItemId: number,
-  input: OrderItemEditInput,
-) {
-  const scope = `${ORDER_ITEM_EDIT_SCOPE}:${orderId}:${orderItemId}`;
-  const fingerprint = orderItemEditFingerprint(orderId, orderItemId, input);
   return withRequestKeyReplay(
-    () =>
-      transaction((tx) =>
-        editOrderLine(
-          tx,
-          token,
-          orderId,
-          orderItemId,
-          input,
-          scope,
-          fingerprint,
-        ),
-      ),
-    () =>
-      transaction(
-        (tx) =>
-          replayCommittedOrder(tx, token, scope, input.requestId, fingerprint),
-        "RepeatableRead",
-      ),
+    token,
+    key,
+    () => transaction((tx) => addItemsToOrder(tx, token, orderId, input, key)),
+    (order) => ({ order, replayed: true }),
   );
 }

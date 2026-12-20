@@ -1,5 +1,6 @@
+import { formatOrderCode } from "../../common/utils/order-code.ts";
 import type { OrderDetailRecord } from "./orders.repository.ts";
-import { formatOrderCode, summarizeOrderAmounts } from "./orders.summary.ts";
+import { summarizeOrderAmounts } from "./orders.summary.ts";
 
 /**
  * The state of one line, derived from its counts: a fully cancelled line is

@@ -53,9 +53,10 @@ export function isRowLockOn(
   if (!/\bFOR\s+UPDATE\b/i.test(rendered) || !rendered.includes(table)) {
     return false;
   }
-  const bound = values[0] as { values?: unknown[] } | undefined;
-  const ids = Array.isArray(bound?.values) ? bound.values : [values[0]];
-  return ids.includes(id);
+  return values.some((value) => {
+    const parameters = (value as { values?: unknown } | null)?.values;
+    return value === id || (Array.isArray(parameters) && parameters.includes(id));
+  });
 }
 
 /**

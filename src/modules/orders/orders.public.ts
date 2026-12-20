@@ -20,8 +20,8 @@ import {
   type OrderAmountSummary,
 } from "./orders.summary.ts";
 
+export { formatOrderCode } from "../../common/utils/order-code.ts";
 export {
-  formatOrderCode,
   summarizeOrderAmounts,
   type OrderAllocation,
   type OrderAmountSources,

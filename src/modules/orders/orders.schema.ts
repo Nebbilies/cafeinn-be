@@ -18,9 +18,8 @@ const orderStatus = z.enum(["OPEN", "PAID", "CANCELLED"]);
 
 const orderResourceId = positiveIntId.transform(Number);
 
-/** Path identifier of an order or of one of its lines. */
+/** Path identifier of an order. */
 export const orderId = orderResourceId;
-export const orderItemId = orderResourceId;
 
 const contextId = positiveIntId.transform(Number).optional();
 
@@ -79,6 +78,7 @@ export const orderDto = z.strictObject({
   roomCharge: money,
   totalAmount: money,
   paidAmount: money,
+  refundedAmount: money,
   dueAmount: money,
   surcharges: z.array(orderSurchargeDto),
   roomCharges: z.array(orderRoomChargeDto),
@@ -97,7 +97,11 @@ export const orderLineInput = z.strictObject({
   notes: z.string().max(MAX_ORDER_NOTE_LENGTH).nullable().optional(),
 });
 
-const requestKeyValue = z.string().min(1).max(MAX_ORDER_REQUEST_KEY_LENGTH);
+const requestKeyValue = z.string()
+  .min(1)
+  .max(MAX_ORDER_REQUEST_KEY_LENGTH)
+  .refine((value) => value === value.trim())
+  .describe("Client request ID without leading or trailing whitespace.");
 const requestKey = requestKeyValue.optional();
 
 const orderEntryLines = z
@@ -169,25 +173,9 @@ export const orderItemsInput = z.strictObject({
 
 export const orderItemsOutput = z.strictObject({ order: orderDto });
 
-/**
- * A line edit replaces only the fields it supplies on one existing line, so at
- * least one of `quantity` or `notes` must be present. `quantity: 0` removes an
- * entirely unprepared line, while `notes: null` clears the note. The client
- * request key is mandatory: it is what separates a double submit from a second
- * edit.
- */
-export const orderItemEditInput = z
-  .strictObject({
-    quantity: z.int().min(0).max(MAX_UNSIGNED_SMALLINT).optional(),
-    notes: z.string().max(MAX_ORDER_NOTE_LENGTH).nullable().optional(),
-    requestId: requestKeyValue,
-  })
-  .refine((input) => input.quantity !== undefined || input.notes !== undefined);
-
 export type OrderEntryInput = z.infer<typeof orderEntryInput>;
 export type OrderLineInput = z.infer<typeof orderLineInput>;
 export type OrderItemsInput = z.infer<typeof orderItemsInput>;
-export type OrderItemEditInput = z.infer<typeof orderItemEditInput>;
 export type DineInOrderEntry = z.infer<typeof dineInOrderEntry>;
 export type StudyRoomOrderEntry = z.infer<typeof studyRoomOrderEntry>;
 export type TakeawayOrderEntry = z.infer<typeof takeawayOrderEntry>;
