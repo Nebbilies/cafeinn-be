@@ -5,18 +5,20 @@ import { MAX_SIGNED_INT } from "../src/common/constants/database-limits.constant
 import { RENTALS_MANAGE_PERMISSION } from "../src/modules/rentals/rentals.constants.ts";
 import { MOVE_TARGET_REASONS } from "../src/modules/rentals/rentals.move.schema.ts";
 import {
+  assertOperationResponses,
   expectForeignOriginRejected,
   expectInvalidBodies,
   expectInvalidIds,
   expectStaffSessionRequired,
+  fetchOpenApiDocument,
+  INVALID_RESOURCE_IDS,
   openApiStaffOnlyOperations,
   sortedKeys,
+  TEST_STAFF_COOKIE,
 } from "./support/http-contract.ts";
 import { serve } from "./support/http-fixture.ts";
 
 const rentalsPath = "/api/v1/room-rentals";
-const cookie = "cafeinn_session=" + "a".repeat(64);
-const badIds = ["0", "-1", "abc", "1.5", String(MAX_SIGNED_INT + 1)];
 
 test("move routes require a staff session and reject foreign write origins before auth", async (context) => {
   const base = await serve(createApp(), context);
@@ -31,7 +33,7 @@ test("move routes reject invalid IDs and invalid bodies with 400 INVALID_INPUT",
   const base = await serve(createApp(), context);
   await expectInvalidIds(
     base,
-    badIds,
+    INVALID_RESOURCE_IDS,
     [
       { path: (id) => `${rentalsPath}/${id}/move-options`, method: "GET" },
       {
@@ -40,7 +42,7 @@ test("move routes reject invalid IDs and invalid bodies with 400 INVALID_INPUT",
         body: { roomId: 2 },
       },
     ],
-    { cookie },
+    { cookie: TEST_STAFF_COOKIE },
   );
   await expectInvalidBodies(
     base,
@@ -57,51 +59,13 @@ test("move routes reject invalid IDs and invalid bodies with 400 INVALID_INPUT",
       { roomId: 2, reason: "x".repeat(256) },
       { roomId: 2, extra: true },
     ],
-    cookie,
+    TEST_STAFF_COOKIE,
   );
 });
 
-type OpenApiOperation = {
-  description?: string;
-  requestBody?: {
-    required?: boolean;
-    content?: {
-      "application/json"?: {
-        schema?: {
-          required?: string[];
-          properties?: Record<string, unknown>;
-        };
-      };
-    };
-  };
-  responses: Record<
-    string,
-    {
-      description?: string;
-      content?: {
-        "application/json"?: {
-          schema?: {
-            properties?: Record<
-              string,
-              {
-                items?: { properties?: Record<string, { enum?: string[] }> };
-                properties?: Record<string, { enum?: string[] }>;
-              }
-            >;
-          };
-        };
-      };
-    }
-  >;
-};
-
 test("OpenAPI documents move-options and move endpoints with staff security and error codes", async (context) => {
   const base = await serve(createApp(), context);
-  const response = await fetch(`${base}/api-docs.json`);
-  assert.equal(response.status, 200);
-  const document = (await response.json()) as {
-    paths: Record<string, { get?: OpenApiOperation; post?: OpenApiOperation }>;
-  };
+  const document = await fetchOpenApiDocument(base);
 
   const optionsOp = openApiStaffOnlyOperations(
     document,
@@ -110,9 +74,11 @@ test("OpenAPI documents move-options and move endpoints with staff security and 
   ).get;
   assert.ok(optionsOp);
   assert.match(optionsOp.description ?? "", new RegExp(RENTALS_MANAGE_PERMISSION));
-  for (const status of ["200", "400", "401", "403", "404", "409", "500"]) {
-    assert.ok(optionsOp.responses[status], `move-options ${status}`);
-  }
+  assertOperationResponses(
+    optionsOp,
+    ["200", "400", "401", "403", "404", "409", "500"],
+    "move-options",
+  );
   const optionsSchema =
     optionsOp.responses["200"]?.content?.["application/json"]?.schema;
   assert.ok(optionsSchema?.properties);
@@ -130,9 +96,7 @@ test("OpenAPI documents move-options and move endpoints with staff security and 
     "name",
     "reason",
   ]);
-  const reasonEnum = optionRoomProps.reason as
-    | { enum?: string[]; anyOf?: { enum?: string[] }[] }
-    | undefined;
+  const reasonEnum = optionRoomProps.reason;
   const values =
     reasonEnum?.enum ?? reasonEnum?.anyOf?.find((entry) => entry.enum)?.enum;
   assert.deepEqual(values, [...MOVE_TARGET_REASONS]);
@@ -144,9 +108,11 @@ test("OpenAPI documents move-options and move endpoints with staff security and 
   ).post;
   assert.ok(moveOp);
   assert.match(moveOp.description ?? "", new RegExp(RENTALS_MANAGE_PERMISSION));
-  for (const status of ["200", "400", "401", "403", "404", "409", "500"]) {
-    assert.ok(moveOp.responses[status], `move ${status}`);
-  }
+  assertOperationResponses(
+    moveOp,
+    ["200", "400", "401", "403", "404", "409", "500"],
+    "move",
+  );
   const bodySchema =
     moveOp.requestBody?.content?.["application/json"]?.schema;
   assert.equal(moveOp.requestBody?.required, true);

@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createApp } from "../src/app.ts";
-import { MAX_SIGNED_INT } from "../src/common/constants/database-limits.constants.ts";
 import { BOOKING_STAFF_ACTIONS } from "../src/modules/bookings/bookings.constants.ts";
 import {
   BOOKING_CHECK_IN_BLOCKERS,
@@ -9,20 +8,22 @@ import {
 } from "../src/modules/rentals/rentals.constants.ts";
 import { walkInCheckIn } from "../src/modules/rentals/rentals.check-in.schema.ts";
 import {
+  assertOperationResponses,
   expectForeignOriginRejected,
   expectInvalidBodies,
   expectInvalidIds,
   expectStaffSessionRequired,
+  fetchOpenApiDocument,
+  INVALID_RESOURCE_IDS,
   openApiStaffOnlyOperations,
   ROOM_RENTAL_PROPERTY_NAMES,
   sortedKeys,
+  TEST_STAFF_COOKIE,
 } from "./support/http-contract.ts";
 import { serve } from "./support/http-fixture.ts";
 
 const bookingsPath = "/api/v1/bookings";
 const rentalsPath = "/api/v1/room-rentals";
-const cookie = "cafeinn_session=" + "b".repeat(64);
-const badIds = ["0", "-1", "abc", "1.5", String(MAX_SIGNED_INT + 1)];
 
 const walkInBody = {
   roomId: 1,
@@ -34,36 +35,6 @@ const walkInBody = {
 
 function checkInPath(id: string | number) {
   return `${bookingsPath}/${id}/check-in`;
-}
-
-type SchemaNode = {
-  enum?: (string | null)[];
-  type?: string;
-  nullable?: boolean;
-  properties?: Record<string, SchemaNode>;
-  items?: SchemaNode;
-  required?: string[];
-  maxLength?: number;
-  minLength?: number;
-};
-
-type DocumentedOperation = {
-  description?: string;
-  security?: unknown;
-  requestBody?: { required?: boolean; content: { "application/json"?: { schema: SchemaNode } } };
-  parameters?: { name: string }[];
-  responses: Record<
-    string,
-    { description?: string; content?: { "application/json"?: { schema: SchemaNode } } }
-  >;
-};
-
-async function openApiDocument(base: string) {
-  const response = await fetch(`${base}/api-docs.json`);
-  assert.equal(response.status, 200);
-  return (await response.json()) as {
-    paths: Record<string, Record<string, DocumentedOperation>>;
-  };
 }
 
 test("check-in routes require a staff session", async (context) => {
@@ -86,9 +57,9 @@ test("booked check-in rejects invalid identifiers and bodies before storage acce
   const base = await serve(createApp(), context);
   await expectInvalidIds(
     base,
-    badIds,
+    INVALID_RESOURCE_IDS,
     [{ path: checkInPath, method: "POST", body: { guestCount: 2 } }],
-    { cookie },
+    { cookie: TEST_STAFF_COOKIE },
   );
   await expectInvalidBodies(
     base,
@@ -101,7 +72,7 @@ test("booked check-in rejects invalid identifiers and bodies before storage acce
       { guestCount: "2" },
       { guestCount: 2, extra: true },
     ],
-    cookie,
+    TEST_STAFF_COOKIE,
   );
 });
 
@@ -129,13 +100,13 @@ test("walk-in check-in rejects invalid bodies before storage access", async (con
       { ...walkInBody, expectedCheckoutAt: "2026-12-20 11:00" },
       { ...walkInBody, extra: true },
     ],
-    cookie,
+    TEST_STAFF_COOKIE,
   );
 });
 
 test("OpenAPI documents the booked check-in endpoint and its refusals", async (context) => {
   const base = await serve(createApp(), context);
-  const document = await openApiDocument(base);
+  const document = await fetchOpenApiDocument(base);
   const operations = openApiStaffOnlyOperations(
     document,
     "/api/v1/bookings/{bookingId}/check-in",
@@ -148,13 +119,15 @@ test("OpenAPI documents the booked check-in endpoint and its refusals", async (c
   assert.match(operation.description ?? "", /sales\.manage/);
 
   const requestSchema =
-    operation.requestBody?.content["application/json"]?.schema;
+    operation.requestBody?.content?.["application/json"]?.schema;
   assert.ok(requestSchema?.properties);
   assert.deepEqual(sortedKeys(requestSchema.properties), ["guestCount"]);
 
-  for (const status of ["201", "400", "401", "403", "404", "409", "422", "500"]) {
-    assert.ok(operation.responses[status], status);
-  }
+  assertOperationResponses(
+    operation,
+    ["201", "400", "401", "403", "404", "409", "422", "500"],
+    "booked check-in",
+  );
   const result = operation.responses["201"]?.content?.["application/json"]?.schema;
   assert.ok(result?.properties);
   assert.deepEqual(sortedKeys(result.properties), [...ROOM_RENTAL_PROPERTY_NAMES]);
@@ -174,7 +147,7 @@ test("OpenAPI documents the booked check-in endpoint and its refusals", async (c
 
 test("OpenAPI documents the walk-in endpoint, its body, and its refusals", async (context) => {
   const base = await serve(createApp(), context);
-  const document = await openApiDocument(base);
+  const document = await fetchOpenApiDocument(base);
   const operations = openApiStaffOnlyOperations(document, rentalsPath, ["post"]);
   const operation = operations.post;
   assert.ok(operation);
@@ -183,7 +156,7 @@ test("OpenAPI documents the walk-in endpoint, its body, and its refusals", async
   assert.match(operation.description ?? "", /ORIGIN_REJECTED/);
 
   const requestSchema =
-    operation.requestBody?.content["application/json"]?.schema;
+    operation.requestBody?.content?.["application/json"]?.schema;
   assert.ok(requestSchema?.properties);
   assert.deepEqual(sortedKeys(requestSchema.properties), [
     "contactName",
@@ -211,10 +184,10 @@ test("OpenAPI documents the walk-in endpoint, its body, and its refusals", async
 
 test("OpenAPI extends the staff booking view and keeps guest views neutral", async (context) => {
   const base = await serve(createApp(), context);
-  const document = await openApiDocument(base);
+  const document = await fetchOpenApiDocument(base);
 
   const calendar = openApiStaffOnlyOperations(document, bookingsPath, ["get"]);
-  const calendarItem = (calendar.get as DocumentedOperation).responses["200"]
+  const calendarItem = calendar.get?.responses["200"]
     ?.content?.["application/json"]?.schema?.properties?.items?.items
     ?.properties;
   assert.ok(calendarItem);
