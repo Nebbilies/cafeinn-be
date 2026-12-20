@@ -55,7 +55,8 @@ export async function login(identifier: string, password: string) {
           : await hashPassword(password),
       },
     });
-    await tx.authSession.create({
+    const session = await tx.authSession.create({
+      select: { id: true },
       data: {
         employeeId: employee.id,
         tokenDigest: digest(token),
@@ -63,7 +64,7 @@ export async function login(identifier: string, password: string) {
       },
     });
     await audit(tx, { action: "LOGIN_SUCCESS", employeeId: employee.id });
-    return { token, staff: identity(employee) };
+    return { token, staff: { ...identity(employee), sessionId: session.id } };
   });
   if (!result) throw new ApiError(401, "INVALID_CREDENTIALS");
   return result;
@@ -72,6 +73,7 @@ export async function authorize(
   tx: Transaction,
   token: string | undefined,
   permission?: string | readonly string[],
+  expectedSessionId?: string,
 ) {
   if (!token) throw new ApiError(401, "SESSION_REQUIRED");
   const where = { tokenDigest: digest(token) };
@@ -89,7 +91,9 @@ export async function authorize(
     session.updatedAt.getTime() + idleMs <= now
   )
     throw new ApiError(401, "SESSION_REQUIRED");
-  const staff = identity(session.employee);
+  if (expectedSessionId !== undefined && expectedSessionId !== session.id)
+    throw new ApiError(409, "STAFF_SESSION_CHANGED");
+  const staff = { ...identity(session.employee), sessionId: session.id };
   if (permission) {
     const allowed =
       typeof permission === "string"

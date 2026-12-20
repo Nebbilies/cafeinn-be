@@ -198,7 +198,7 @@ async function recordAdmission(
   input: Admission,
   fingerprint: string,
 ) {
-  const actor = await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
+  const actor = await authorize(tx, token, EVENTS_MANAGE_PERMISSION, input.expectedSessionId);
   const program = await lockProgramContext(tx, programId);
   const prior = await verifiedReplay(
     tx,

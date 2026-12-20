@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createApp } from "../src/app.ts";
+import { disconnectDatabase, getPrisma } from "../src/database/prisma.ts";
+import type { Transaction } from "../src/database/transaction.ts";
 import { MAX_UNSIGNED_INT } from "../src/common/constants/database-limits.constants.ts";
 import {
   admissionBlock, applyArrival, seatAvailability,
@@ -38,6 +40,37 @@ test("surcharge calculation accepts free admission and rejects amounts beyond th
   assert.throws(() => surchargeAmount(MAX_UNSIGNED_INT, 2), { code: "EVENT_SURCHARGE_OUT_OF_RANGE" });
 });
 
+test("admissions compare the reviewed session inside the transaction before accessing event data", async (context) => {
+  const sessionId = crypto.randomUUID();
+  const employee = { id: 2, status: "ACTIVE", fullName: "Reception", employeeRoles: [
+    { role: { name: "Staff", rolePermissions: [{ permission: { code: "events.manage" } }] } },
+  ] };
+  const tx = {
+    $queryRaw: async () => [{ id: employee.id }],
+    authSession: { findUnique: async () => ({ id: sessionId, employee, expiresAt: new Date(Date.now() + 60_000), updatedAt: new Date() }) },
+  };
+  const db = getPrisma("mysql://test:test@127.0.0.1:3306/unused");
+  Object.defineProperty(db, "$transaction", { configurable: true,
+    value: (work: (tx: Transaction) => unknown) => work(tx as unknown as Transaction) });
+  context.after(disconnectDatabase);
+  const base = await serve(createApp(), context);
+  const headers = { cookie: "cafeinn_session=" + "a".repeat(64), "content-type": "application/json" };
+  assert.equal((await (await fetch(base + "/api/v1/auth/session", { headers })).json()).sessionId, sessionId);
+  const common = { expectedSessionId: crypto.randomUUID(), operationId: crypto.randomUUID(), guestCount: 1,
+    guestConfirmed: true, expectedSurchargePerPerson: 100 };
+  for (const [path, fields] of [
+    ["bookings", { bookingCode: "SK-000123", bookingContact: { type: "PHONE", value: "0901234567" }, expectedArrivedGuestCount: 0 }],
+    ["walk-ins", { source: "WALK_IN", contactName: "Test guest", phone: "0901234567" }],
+    ["1/batches", { source: "WALK_IN", expectedArrivedGuestCount: 1 }],
+  ] as const) {
+    const response = await fetch(base + "/api/v1/programs/1/admissions/" + path, {
+      method: "POST", headers, body: JSON.stringify({ ...common, ...fields }),
+    });
+    assert.equal(response.status, 409, path);
+    assert.equal((await response.json()).error.code, "STAFF_SESSION_CHANGED");
+  }
+});
+
 test("admission routes validate authenticated inputs and describe replay and capacity errors in Swagger", async (context) => {
   const base = await serve(createApp(), context);
   const prefix = "/api/v1/programs/12/admissions";
@@ -47,6 +80,7 @@ test("admission routes validate authenticated inputs and describe replay and cap
   await expectForeignOriginRejected(base, writes);
   const mockCookie = "cafeinn_session=" + "a".repeat(64);
   const validBatch = {
+    expectedSessionId: crypto.randomUUID(),
     operationId: "550e8400-e29b-41d4-a716-446655440000",
     bookingCode: "SK-000123", guestCount: 1,
     bookingContact: { type: "PHONE", value: "0901234567" },
@@ -61,6 +95,7 @@ test("admission routes validate authenticated inputs and describe replay and cap
     { ...validBatch, operationId: "reused-key" },
   ], mockCookie);
   const directBatch = {
+    expectedSessionId: validBatch.expectedSessionId,
     operationId: validBatch.operationId, source: "WALK_IN", guestCount: 1,
     expectedArrivedGuestCount: 2, guestConfirmed: true, expectedSurchargePerPerson: 25000,
   };
@@ -77,6 +112,11 @@ test("admission routes validate authenticated inputs and describe replay and cap
     ["get", ""], ["get", "/context"], ["get", "/{attendanceId}"], ["post", "/bookings"], ["post", "/walk-ins"], ["post", "/{attendanceId}/batches"],
   ]) {
     openApiStaffOnlyOperations(document, path + suffix, [method]);
+    if (method === "post") {
+      const endpoint = document.paths[path + suffix].post;
+      assert.ok(endpoint.requestBody.content["application/json"].schema.required.includes("expectedSessionId"));
+      assert.match(endpoint.responses["409"].description, /STAFF_SESSION_CHANGED/);
+    }
   }
   const booking = document.paths[path + "/bookings"].post;
   assert.ok(booking.requestBody.content["application/json"].schema.required.includes("expectedArrivedGuestCount"));

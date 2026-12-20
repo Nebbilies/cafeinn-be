@@ -130,7 +130,7 @@ export function lookupOwnBookings(email: string, page: Pagination) {
 
 export function lookupStaffBookings(token: string, programId: number, input: StaffLookup) {
   return transaction(async (tx) => {
-    await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
+    await authorize(tx, token, EVENTS_MANAGE_PERMISSION, input.expectedSessionId);
     await requireProgramExists(tx, programId);
     const { by, value } = input.search;
     let condition: Parameters<typeof findBookingPage>[1];

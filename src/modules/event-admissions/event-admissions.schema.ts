@@ -7,6 +7,7 @@ import { bookingCodeInput, bookingEmail, bookingPhone } from "../event-reservati
 const count = z.int().min(0).max(MAX_UNSIGNED_SMALLINT);
 const money = z.int().min(0).max(MAX_UNSIGNED_INT);
 const fields = {
+  expectedSessionId: z.uuid(),
   operationId: z.uuid().transform((value) => value.toLowerCase()),
   guestCount: count.min(1),
   guestConfirmed: z.boolean(),

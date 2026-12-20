@@ -34,6 +34,7 @@ function staff(request: Request) {
 const bookingErrors = createErrorHandler({
   INVALID_INPUT: "Check the event, booking reference, and submitted fields.",
   SESSION_REQUIRED: "Sign in as staff to manage event bookings.",
+  STAFF_SESSION_CHANGED: "The staff login changed. Review the booking lookup again.",
   FORBIDDEN: "Your staff account does not have permission to manage event bookings.",
   PROGRAM_NOT_FOUND: "The program was not found.",
   AREA_NOT_FOUND: "The event venue was not found.",

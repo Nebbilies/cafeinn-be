@@ -328,6 +328,7 @@ export const eventReservationPaths = {
       {
         ...staff,
         input: staffLookup,
+        conflict: "STAFF_SESSION_CHANGED when the supplied expectedSessionId differs from the current login.",
         example: {
           search: { by: "CODE", value: referenceExample.bookingCode },
           page: 1,

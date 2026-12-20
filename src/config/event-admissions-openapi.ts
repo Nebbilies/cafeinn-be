@@ -111,6 +111,7 @@ function writeOperation(
     description: [
       "Requires events.manage. The special event must be published and accepting guests.",
       description,
+      "Send the sessionId from the login that reviewed the arrival as expectedSessionId, including on retries.",
       "Set guestConfirmed after disclosing the surcharge. Send the displayed unit price as expectedSurchargePerPerson.",
       "Generate one operationId for each submission and reuse it unchanged after timeouts. A matching retry from the original operator returns the original receipt, including its seat counts.",
       "diningTableId records an optional table in the event area. Each check-in records one surcharge, including a zero charge for free events. The POS links the order and collects payment separately.",
@@ -124,7 +125,7 @@ function writeOperation(
         "PROGRAM_NOT_FOUND, EVENT_ADMISSION_EVENT_NOT_FOUND, EVENT_BOOKING_NOT_FOUND, EVENT_ATTENDANCE_NOT_FOUND, AREA_NOT_FOUND or TABLE_NOT_FOUND",
       ),
       409: failure(
-        "EVENT_ADMISSION_CLOSED, EVENT_ADMISSION_UPDATING, BOOKING_ALREADY_ARRIVED, BOOKING_HOLD_UNAVAILABLE, BOOKING_ARRIVALS_CHANGED, BOOKING_HOLD_EXCEEDED, EVENT_ATTENDANCE_BOOKING_LINKED, EVENT_ATTENDANCE_ARRIVALS_CHANGED, EVENT_CAPACITY_EXCEEDED, DIRECT_ADMISSION_ACTIVE_BOOKING, DIRECT_ADMISSION_CONFIRM_NEW_GUESTS, EVENT_SURCHARGE_CHANGED, ADMISSION_OPERATION_CONFLICT or EVENT_ADMISSION_CONFLICT. Capacity errors include error.maxGuestCount.",
+        "STAFF_SESSION_CHANGED, EVENT_ADMISSION_CLOSED, EVENT_ADMISSION_UPDATING, BOOKING_ALREADY_ARRIVED, BOOKING_HOLD_UNAVAILABLE, BOOKING_ARRIVALS_CHANGED, BOOKING_HOLD_EXCEEDED, EVENT_ATTENDANCE_BOOKING_LINKED, EVENT_ATTENDANCE_ARRIVALS_CHANGED, EVENT_CAPACITY_EXCEEDED, DIRECT_ADMISSION_ACTIVE_BOOKING, DIRECT_ADMISSION_CONFIRM_NEW_GUESTS, EVENT_SURCHARGE_CHANGED, ADMISSION_OPERATION_CONFLICT or EVENT_ADMISSION_CONFLICT. Capacity errors include error.maxGuestCount.",
       ),
       413: failure("REQUEST_TOO_LARGE"),
       422: failure(

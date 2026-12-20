@@ -38,6 +38,7 @@ export const bookingReference = z.strictObject({ bookingCode: bookingCodeInput }
 export const staffCancellation = bookingReference.extend({ reason: z.string().trim().min(1).max(255) });
 export const guestLookup = z.strictObject(paginationParameters).refine(validPageOffset, { path: ["page"] });
 export const staffLookup = z.strictObject({
+  expectedSessionId: z.uuid().optional(),
   search: z.discriminatedUnion("by", [
     z.strictObject({ by: z.literal("CODE"), value: bookingCodeInput }),
     z.strictObject({ by: z.literal("EMAIL"), value: bookingEmail }),
