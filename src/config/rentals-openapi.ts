@@ -1,6 +1,9 @@
 import { z } from "zod";
 import { MAX_SIGNED_INT } from "../common/constants/database-limits.constants.ts";
-import { RENTALS_MANAGE_PERMISSION } from "../modules/rentals/rentals.constants.ts";
+import {
+  RENTAL_READY_BLOCKERS,
+  RENTALS_MANAGE_PERMISSION,
+} from "../modules/rentals/rentals.constants.ts";
 import { walkInCheckIn } from "../modules/rentals/rentals.check-in.schema.ts";
 import { checkoutPreviewDto } from "../modules/rentals/rentals.checkout.schema.ts";
 import { roomRentalExtension } from "../modules/rentals/rentals.extend.schema.ts";
@@ -18,6 +21,12 @@ export const roomRentalOutput = roomRentalDto;
 const moveTargetErrorResponse = z.object({
   error: errorResponse.shape.error.extend({
     reason: z.enum(MOVE_TARGET_REASONS).optional(),
+  }),
+});
+
+const roomNotReadyErrorResponse = z.object({
+  error: errorResponse.shape.error.extend({
+    readyBlockers: z.array(z.enum(RENTAL_READY_BLOCKERS)),
   }),
 });
 
@@ -99,6 +108,18 @@ const checkOutErrorDescriptions: Readonly<Record<number, string>> = {
     "The checkout instant is not later than the rental's check-in (CHECKOUT_FAILED), no " +
     "cashier shift is open when a new room-charge order must be created (SHIFT_NOT_OPEN), or " +
     "the transfer chain kept changing past the bounded lock attempts (RENTAL_TRANSFER_CHANGED).",
+  500: "Internal server error (INTERNAL_ERROR).",
+};
+
+const roomReadyErrorDescriptions: Readonly<Record<number, string>> = {
+  400: "Invalid rental identifier (INVALID_INPUT).",
+  401: "Authentication session required or expired (SESSION_REQUIRED).",
+  403: `Foreign write origin (ORIGIN_REJECTED), or missing ${RENTALS_MANAGE_PERMISSION} permission (FORBIDDEN).`,
+  404: "Study-room rental not found (RENTAL_NOT_FOUND).",
+  409:
+    "The rental is still in use, or the checked-out stay has readiness blockers " +
+    "(ROOM_NOT_READY_TO_CONFIRM with error.readyBlockers), or the transfer chain " +
+    "changed repeatedly during locking (RENTAL_TRANSFER_CHANGED).",
   500: "Internal server error (INTERNAL_ERROR).",
 };
 
@@ -277,6 +298,35 @@ export const rentalPaths = {
           content: jsonContent(roomRentalOutput),
         },
         ...errorResponses([400, 401, 403, 404, 409, 500], checkOutErrorDescriptions),
+      },
+    },
+  },
+  "/api/v1/room-rentals/{id}/ready": {
+    post: {
+      tags: ["Rentals"],
+      summary: "Confirm a checked-out study-room stay as ready",
+      description:
+        `Idempotently confirms that a checked-out or transferred study-room stay is ready for the next guest. ` +
+        `Locks the rental transfer chain in one transaction. A rental that is already \`COMPLETED\` returns \`200\` with no extra audit row. ` +
+        `An \`IN_USE\` rental, or a \`CHECKED_OUT\` rental ended by checkout whose \`readyBlockers\` are non-empty ` +
+        `(\`ORDER_UNPAID\` when no non-cancelled chain order exists or any order has an unpaid due amount; \`ITEMS_PENDING\` when any item has \`quantity > preparedQuantity + cancelledQuantity\`), ` +
+        `is refused with \`409 ROOM_NOT_READY_TO_CONFIRM\` carrying \`error.readyBlockers\`. A rental ended by transfer (\`endReason: MOVED\`) never has order blockers, ` +
+        `so the vacated source room can be confirmed immediately while the order stays attached to the active destination rental. ` +
+        `On success stamps \`readyConfirmedAt\` to the server time, writes \`ROOM_READY_CONFIRMED\`, and returns the \`COMPLETED\` \`RoomRental\`; ` +
+        `the \`AWAITING_READY\` schedule block disappears and the room accepts the next check-in. ` +
+        `Requires ${RENTALS_MANAGE_PERMISSION}. A foreign origin is rejected with 403 ORIGIN_REJECTED.`,
+      security: [{ staffCookie: [] }],
+      parameters: [rentalIdParameter],
+      responses: {
+        "200": {
+          description: "The confirmed COMPLETED study-room rental detail.",
+          content: jsonContent(roomRentalOutput),
+        },
+        ...errorResponses([400, 401, 403, 404, 500], roomReadyErrorDescriptions),
+        "409": {
+          description: roomReadyErrorDescriptions[409],
+          content: jsonContent(roomNotReadyErrorResponse),
+        },
       },
     },
   },

@@ -16,6 +16,10 @@ import {
   readMoveOptions,
 } from "./rentals.move.service.ts";
 import { rentalId } from "./rentals.schema.ts";
+import {
+  confirmRoomReady,
+  RoomNotReadyToConfirmError,
+} from "./rentals.ready.service.ts";
 import { readRoomRentalDetail } from "./rentals.service.ts";
 
 const rentalErrors = createErrorHandler({
@@ -83,6 +87,26 @@ rentalRoutes.post("/:id/check-out", async (req, res) => {
   res.json(
     await checkOutRoomRental(requireToken(req), rentalId.parse(req.params.id)),
   );
+});
+
+rentalRoutes.post("/:id/ready", async (req, res) => {
+  const token = requireToken(req);
+  const id = rentalId.parse(req.params.id);
+  try {
+    res.json(await confirmRoomReady(token, id));
+  } catch (error) {
+    if (error instanceof RoomNotReadyToConfirmError) {
+      res.status(error.status).json({
+        error: {
+          code: error.code,
+          message: error.message,
+          readyBlockers: error.readyBlockers,
+        },
+      });
+      return;
+    }
+    throw error;
+  }
 });
 
 rentalRoutes.get("/:id", async (req, res) => {
