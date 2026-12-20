@@ -172,6 +172,8 @@ test("event booking routes enforce origin, guest access, strict input, staff ses
     const item = docs.paths[path].post.responses["200"].content["application/json"].schema.properties.items.items;
     assert.ok(item.required.includes("deliveryStatus"));
     assert.ok(item.properties.deliveryStatus.nullable);
+    assert.ok(item.required.includes("cancelledByEvent"));
+    assert.equal(item.properties.cancelledByEvent.type, "boolean");
   }
   assert.deepEqual(guestOperation.security, [{ eventBookingBearer: [] }]);
   assert.ok(staffOperation.responses["201"].content["application/json"].schema);

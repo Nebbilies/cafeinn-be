@@ -2,7 +2,7 @@ import { bookingCode } from "./utils/booking-identity.ts";
 import { arrivedGuestCount, cancellationBlock, effectiveBookingStatus, holdsPlaces } from "./event-reservations.policy.ts";
 import type { BookingRow } from "./event-reservations.repository.ts";
 
-export function bookingView(row: BookingRow, now: Date, staff = false) {
+export function bookingView(row: BookingRow, now: Date, staff = false, cancelledByEvent = false) {
   const { program, cancellationDeadline, surchargePerPerson } = row.specialEvent;
   const arrived = arrivedGuestCount(row);
   const status = effectiveBookingStatus(row, program, now, arrived);
@@ -24,14 +24,15 @@ export function bookingView(row: BookingRow, now: Date, staff = false) {
     holdUntil: row.holdUntil.toISOString(),
     cancellationDeadline: cancellationDeadline.toISOString(),
     createdAt: row.createdAt.toISOString(),
+    cancelledByEvent,
     canCancel: reason === null,
     cancellationReason: reason,
   };
 }
 
-export function staffBookingView(row: BookingRow, now: Date) {
+export function staffBookingView(row: BookingRow, now: Date, cancelledByEvent = false) {
   return {
-    ...bookingView(row, now, true),
+    ...bookingView(row, now, true, cancelledByEvent),
     bookingId: row.id,
     contactName: row.contactName,
     email: row.email,
