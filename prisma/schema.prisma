@@ -863,6 +863,7 @@ model Order {
   eventSurcharges    EventSurcharge[]    @relation("EventSurcharge_orderId")
   roomRentals        RoomRental[]        @relation("RoomRental_roomChargeOrderId")
   paymentAllocations PaymentAllocation[] @relation("PaymentAllocation_orderId")
+  idempotencyKeys    OrderIdempotencyKey[] @relation("OrderIdempotencyKey_orderId")
 
   @@index([createdInShiftId, status])
   @@index([diningTableId, status])
@@ -890,6 +891,23 @@ model OrderItem {
   @@index([orderId])
   @@index([menuItemId])
   @@map("order_items")
+}
+
+/// Committed result of one client request, unique per operation scope.
+/// Duplicate submits resolve against the unique key instead of locking `CashierShift`.
+model OrderIdempotencyKey {
+  id                 Int      @id @default(autoincrement()) @db.Int
+  scope              String   @db.VarChar(64)
+  requestKey         String   @map("request_key") @db.VarChar(128)
+  requestFingerprint String   @map("request_fingerprint") @db.VarChar(64)
+  orderId            Int?     @map("order_id") @db.Int
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamp(3)
+
+  order Order? @relation("OrderIdempotencyKey_orderId", fields: [orderId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([scope, requestKey])
+  @@index([orderId])
+  @@map("order_idempotency_keys")
 }
 
 /// Source ERD: GIAO_DICH

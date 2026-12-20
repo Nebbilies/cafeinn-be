@@ -52,6 +52,7 @@ import {
 } from "./modules/bookings/bookings.online.routes.ts";
 import { ROOM_BOOKING_BODY_LIMIT_BYTES } from "./modules/bookings/bookings.online.constants.ts";
 import { preparationRoutes } from "./modules/preparation-queue/preparation-queue.routes.ts";
+import { orderRoutes } from "./modules/orders/orders.routes.ts";
 import { shiftRoutes } from "./modules/shifts/shifts.routes.ts";
 import {
   admissionErrorHandler,
@@ -239,6 +240,7 @@ export function createApp({
       "/api/v1/public/rooms",
       "/api/v1/bookings",
       "/api/v1/preparation-queue",
+      "/api/v1/orders",
       "/api/v1/shifts",
     ],
     trustedWrites(new Set([staffOrigin])),
@@ -289,6 +291,7 @@ export function createApp({
   app.use("/api/v1/public/rooms", publicRoomRoutes);
   app.use("/api/v1/bookings", bookingRoutes());
   app.use("/api/v1/preparation-queue", preparationRoutes);
+  app.use("/api/v1/orders", orderRoutes);
   app.use("/api/v1/shifts", shiftRoutes);
   app.use((_request, response) => {
     response

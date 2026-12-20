@@ -1,0 +1,164 @@
+import { Prisma } from "../../generated/prisma/client.ts";
+import type { Transaction } from "../../database/transaction.ts";
+
+export const rentalContextFields = {
+  id: true,
+  roomId: true,
+  roomBookingId: true,
+  roomChargeOrderId: true,
+  checkedInAt: true,
+  expectedCheckoutAt: true,
+  checkedOutAt: true,
+  hourlyRate: true,
+  minimumDurationMinutes: true,
+  roundingMinutes: true,
+  amount: true,
+} as const;
+
+export type RentalContext = Prisma.RoomRentalGetPayload<{
+  select: typeof rentalContextFields;
+}>;
+
+type RawRentalContextRow = {
+  id: number | bigint;
+  roomId: number | bigint;
+  roomBookingId: number | bigint | null;
+  roomChargeOrderId: number | bigint | null;
+  checkedInAt: Date;
+  expectedCheckoutAt: Date;
+  checkedOutAt: Date | null;
+  hourlyRate: number | bigint;
+  minimumDurationMinutes: number | bigint;
+  roundingMinutes: number | bigint;
+  amount: number | bigint | null;
+};
+
+function nullableNumber(value: number | bigint | null): number | null {
+  return value === null ? null : Number(value);
+}
+
+function toRentalContext(row: RawRentalContextRow): RentalContext {
+  return {
+    id: Number(row.id),
+    roomId: Number(row.roomId),
+    roomBookingId: nullableNumber(row.roomBookingId),
+    roomChargeOrderId: nullableNumber(row.roomChargeOrderId),
+    checkedInAt: row.checkedInAt,
+    expectedCheckoutAt: row.expectedCheckoutAt,
+    checkedOutAt: row.checkedOutAt,
+    hourlyRate: Number(row.hourlyRate),
+    minimumDurationMinutes: Number(row.minimumDurationMinutes),
+    roundingMinutes: Number(row.roundingMinutes),
+    amount: nullableNumber(row.amount),
+  };
+}
+
+/**
+ * Shared `moves` and `rental_edges` CTE clauses for room-transfer resolution.
+ * One unambiguous successor whose check-in equals the predecessor's check-out
+ * forms an edge; ambiguous or hand-edited movement rows add no edge.
+ */
+export const RENTAL_TRANSFER_EDGES_CTE = Prisma.sql`
+    moves AS (
+      SELECT COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(details, '$.from_rental_id')), 'null'),
+                      JSON_UNQUOTE(JSON_EXTRACT(details, '$.oldRentalId'))) AS from_id,
+             COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(details, '$.to_rental_id')), 'null'),
+                      JSON_UNQUOTE(JSON_EXTRACT(details, '$.newRentalId'))) AS to_id
+      FROM audit_logs
+      WHERE action = 'ROOM_MOVED' AND entity_type = 'RoomRental'
+    ),
+    rental_edges AS (
+      SELECT source.id AS source_id, MIN(destination.id) AS destination_id
+      FROM moves
+      JOIN room_rentals source ON CAST(source.id AS CHAR) = moves.from_id
+      JOIN room_rentals destination ON CAST(destination.id AS CHAR) = moves.to_id
+      WHERE destination.id > source.id AND source.checked_out_at = destination.checked_in_at
+      GROUP BY source.id
+      HAVING COUNT(DISTINCT destination.id) = 1
+    )`;
+
+function rentalChainCte(rentalId: number) {
+  return Prisma.sql`
+    WITH RECURSIVE ${RENTAL_TRANSFER_EDGES_CTE},
+    ancestors AS (
+      SELECT rental.id AS rental_id
+      FROM room_rentals rental WHERE rental.id = ${rentalId}
+      UNION ALL
+      SELECT edges.source_id
+      FROM ancestors JOIN rental_edges edges ON edges.destination_id = ancestors.rental_id
+    ),
+    chain AS (
+      SELECT rental_id FROM ancestors
+      UNION ALL
+      SELECT edges.destination_id
+      FROM chain JOIN rental_edges edges ON edges.source_id = chain.rental_id
+    )
+    SELECT DISTINCT CAST(rental_id AS SIGNED) AS rentalId FROM chain ORDER BY rentalId`;
+}
+
+/** Rentals in one transfer chain, ordered from the oldest stay to the current one. */
+export async function readRentalChain(
+  tx: Transaction,
+  rentalId: number,
+): Promise<number[]> {
+  const rows = await tx.$queryRaw<
+    { rentalId: bigint }[]
+  >`${rentalChainCte(rentalId)}`;
+  return rows.map((row) => Number(row.rentalId));
+}
+
+const RENTAL_CONTEXT_COLUMNS = Prisma.sql`
+  id, room_id AS roomId, room_booking_id AS roomBookingId,
+  room_charge_order_id AS roomChargeOrderId, checked_in_at AS checkedInAt,
+  expected_checkout_at AS expectedCheckoutAt, checked_out_at AS checkedOutAt,
+  hourly_rate AS hourlyRate, minimum_duration_minutes AS minimumDurationMinutes,
+  rounding_minutes AS roundingMinutes, amount`;
+
+/**
+ * Lock one rental row with a transaction-scoped InnoDB lock and read its
+ * context. InnoDB releases the lock on commit, rollback, or connection loss, so
+ * no session-scoped named lock is involved.
+ */
+export async function lockRentalRow(
+  tx: Transaction,
+  rentalId: number,
+): Promise<RentalContext | null> {
+  const rows = await tx.$queryRaw<RawRentalContextRow[]>`
+    SELECT ${RENTAL_CONTEXT_COLUMNS}
+    FROM room_rentals WHERE id = ${rentalId} FOR UPDATE`;
+  const [row] = rows;
+  return row === undefined ? null : toRentalContext(row);
+}
+
+/**
+ * Batch-lock a deduplicated set of rental rows in ascending ID order so callers
+ * that lock both an earlier rental and the current stay never deadlock.
+ */
+export async function lockRentalRowsOrdered(
+  tx: Transaction,
+  rentalIds: readonly number[],
+): Promise<Map<number, RentalContext>> {
+  const ordered = [...new Set(rentalIds)].sort((a, b) => a - b);
+  if (ordered.length === 0) return new Map();
+  const rows = await tx.$queryRaw<RawRentalContextRow[]>`
+    SELECT ${RENTAL_CONTEXT_COLUMNS}
+    FROM room_rentals WHERE id IN (${Prisma.join(ordered)}) ORDER BY id ASC FOR UPDATE`;
+  const entries: [number, RentalContext][] = rows.map((row) => {
+    const rental = toRentalContext(row);
+    return [rental.id, rental];
+  });
+  return new Map(entries);
+}
+
+/** Attach the order that owns one rental's room charge. Callers hold the rental lock. */
+export function linkRentalChargeOrder(
+  tx: Transaction,
+  rentalId: number,
+  orderId: number,
+) {
+  return tx.roomRental.update({
+    where: { id: rentalId },
+    data: { roomChargeOrderId: orderId },
+    select: { id: true },
+  });
+}

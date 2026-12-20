@@ -142,6 +142,42 @@ export const auditShiftCashMovementDetails = auditSafeDetails.extend(shiftCashMo
 export const auditFailureDetails = auditSafeDetails.extend(failureFields);
 export const auditCheckInDetails = auditSafeDetails.extend(checkInFields);
 
+const auditOrderLine = z.object({
+  id: z.int().positive(),
+  menuItemId: z.int().positive(),
+  quantity: z.int().nonnegative(),
+  preparedQuantity: z.int().nonnegative(),
+  cancelledQuantity: z.int().nonnegative(),
+  unitPrice: z.int().nonnegative(),
+  notes: z.string().max(255).nullable(),
+});
+const orderEntryFields = {
+  orderId: relatedId.optional(),
+  createdInShiftId: relatedId.optional(),
+  serviceType: z.enum(["DINE_IN", "STUDY_ROOM", "TAKEAWAY"]).optional(),
+  diningTableId: relatedId.nullable().optional(),
+  roomRentalId: relatedId.nullable().optional(),
+  beforeLines: z.array(auditOrderLine).optional(),
+  afterLines: z.array(auditOrderLine).optional(),
+  addedLines: z.array(auditOrderLine).optional(),
+};
+/** One line's editable state, audited before and after an unpaid line edit. */
+const auditOrderLineChange = z.object({
+  quantity: z.int().nonnegative(),
+  notes: z.string().max(255).nullable(),
+});
+const orderLineEditFields = {
+  orderItemId: relatedId.optional(),
+  beforeLine: auditOrderLineChange.optional(),
+  afterLine: auditOrderLineChange.nullable().optional(),
+  deleted: z.boolean().optional(),
+};
+export const auditOrderCreatedDetails = auditSafeDetails.extend(orderEntryFields);
+export const auditOrderItemsChangedDetails = auditSafeDetails.extend({
+  ...orderEntryFields,
+  ...orderLineEditFields,
+});
+
 export const auditRelatedRecords = z.strictObject({
   orderIds: z.array(relatedId), transactionIds: z.array(relatedId), shiftIds: z.array(relatedId),
 });
@@ -167,6 +203,8 @@ export const auditDetailOutput = auditOutput.extend({
     ...roomExtensionFields, ...roomMoveFields, ...cashierFields, ...failureFields, ...checkInFields,
     ...shiftCashMovementFields,
     ...tableReleasedFields,
+    ...orderEntryFields,
+    ...orderLineEditFields,
     before: detailState.optional(), after: detailState.optional(),
   }).nullable(),
   related: auditRelatedRecords,
