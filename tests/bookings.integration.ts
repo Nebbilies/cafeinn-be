@@ -237,6 +237,9 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
   assert.match(created.body.bookingCode, /^DP\d{3,}$/);
   assert.equal(created.body.status, 'HELD');
   assert.equal(created.body.channel, 'STAFF_ASSISTED');
+  assert.deepEqual(created.body.allowedActions, ['CANCEL']);
+  assert.equal(created.body.checkInBlocker, 'TOO_EARLY');
+  assert.equal(created.body.rental, null);
   assert.equal(created.body.roomId, roomA.id);
   assert.equal(created.body.roomCode, 'R201');
   assert.equal(created.body.roomName, 'Room R201');

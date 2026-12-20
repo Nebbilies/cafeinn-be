@@ -51,10 +51,12 @@ export function createStaffAssistedBooking(
       interval,
       employeeId: actor.id,
     });
-    return roomBookingView(created, {
+    const clock: BookingViewClock = {
       now: new Date(),
       holdGraceMinutes: created.policy.holdGraceMinutes,
-    });
+    };
+    const checkInViews = await readBookingCheckInViews(tx, [created.booking], clock);
+    return roomBookingView(created, { ...clock, checkInViews });
   });
 }
 
