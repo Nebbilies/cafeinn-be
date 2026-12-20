@@ -1025,6 +1025,7 @@ test('study-room directory, pricing seam, booking maintenance seam, and maintena
       guestCount: 2,
       checkedInAt: atFutureUtc('08:00:00'),
       checkedOutAt: atFutureUtc('08:30:00'),
+      readyConfirmedAt: atFutureUtc('08:35:00'),
       expectedCheckoutAt: winStart,
       roomChargeOrderId: paidOrder.id,
       hourlyRate: 120_000,
@@ -1658,6 +1659,7 @@ test('study-room availability and interval conflict seam on isolated MySQL', asy
     checkedInAt: Date;
     expectedCheckoutAt: Date;
     checkedOutAt?: Date;
+    readyConfirmedAt?: Date;
     roomBookingId?: number;
     contactName?: string;
     phone?: string;
@@ -1764,6 +1766,7 @@ test('study-room availability and interval conflict seam on isolated MySQL', asy
     roomBookingId: closedBooking.id,
     checkedInAt: vn('09:00:00'),
     checkedOutAt: vn('09:30:00'),
+    readyConfirmedAt: vn('09:35:00'),
     expectedCheckoutAt: vn('13:00:00'),
   });
   assert.deepEqual(busyCells(await availability(checkedOutRoom.id, window('09:00:00', '13:00:00'))), []);
@@ -1818,6 +1821,7 @@ test('study-room availability and interval conflict seam on isolated MySQL', asy
     phone: '0900000209',
     checkedInAt: vn('09:00:00'),
     checkedOutAt: vn('09:30:00'),
+    readyConfirmedAt: vn('09:35:00'),
     expectedCheckoutAt: vn('13:00:00'),
   });
   assert.deepEqual(busyCells(await availability(completedRoom.id)), []);
@@ -2553,6 +2557,7 @@ test('public study-room availability calendar on isolated MySQL', async (context
       guestCount: 2,
       checkedInAt: at('13:00:00'),
       checkedOutAt: at('13:30:00'),
+      readyConfirmedAt: at('13:35:00'),
       expectedCheckoutAt: at('14:00:00'),
       hourlyRate: 120_000,
       minimumDurationMinutes: 60,
@@ -2828,6 +2833,7 @@ test('public study-room availability calendar on isolated MySQL', async (context
       guestCount: 2,
       checkedInAt: at('15:00:00'),
       checkedOutAt: at('15:30:00'),
+      readyConfirmedAt: at('15:35:00'),
       expectedCheckoutAt: at('17:00:00'),
       hourlyRate: 120_000,
       minimumDurationMinutes: 60,

@@ -65,7 +65,7 @@ export type OrderDetailRecord = {
  * it, or to a room rental it charges. Mirrors `v_payment_allocation_orders`
  * without repeating the full order total alongside its separate sources.
  */
-function findOrderCollectedAllocations(tx: Transaction, orderId: number) {
+export function findOrderCollectedAllocations(tx: Transaction, orderId: number) {
   return tx.paymentAllocation.findMany({
     where: {
       transaction: { kind: "COLLECTION", status: "SUCCEEDED" },
@@ -76,6 +76,44 @@ function findOrderCollectedAllocations(tx: Transaction, orderId: number) {
       ],
     },
     select: collectedAllocationFields,
+  });
+}
+
+const rentalChainOrderFields = {
+  id: true,
+  status: true,
+  orderItems: {
+    select: {
+      quantity: true,
+      preparedQuantity: true,
+      cancelledQuantity: true,
+      unitPrice: true,
+    },
+  },
+  eventSurcharges: { select: { amount: true } },
+  roomRentals: { select: { amount: true } },
+} as const;
+
+export type RentalChainOrderRecord = Prisma.OrderGetPayload<{
+  select: typeof rentalChainOrderFields;
+}>;
+
+/** Every order serving any rental in a transfer chain, ordered oldest first. */
+export function findOrdersForRentalChain(
+  tx: Transaction,
+  rentalIds: readonly number[],
+): Promise<RentalChainOrderRecord[]> {
+  if (rentalIds.length === 0) return Promise.resolve([]);
+  const ids = [...rentalIds];
+  return tx.order.findMany({
+    where: {
+      OR: [
+        { roomRentalId: { in: ids } },
+        { roomRentals: { some: { id: { in: ids } } } },
+      ],
+    },
+    orderBy: { id: "asc" },
+    select: rentalChainOrderFields,
   });
 }
 

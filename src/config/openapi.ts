@@ -17,6 +17,7 @@ import { roomPaths } from "./rooms-openapi.ts";
 import { bookingPaths, roomBookingSecuritySchemes } from "./bookings-openapi.ts";
 import { preparationPaths } from "./preparation-queue-openapi.ts";
 import { orderPaths } from "./orders-openapi.ts";
+import { rentalPaths } from "./rentals-openapi.ts";
 import { shiftPaths } from "./shifts-openapi.ts";
 
 export const openApiDocument = {
@@ -55,6 +56,10 @@ export const openApiDocument = {
       description:
         "Study-room bookings created by staff on a guest's behalf or online by a verified customer, and the internal booking calendar.",
     },
+    {
+      name: "Rentals",
+      description: "Study-room rental detail and lifecycle operations.",
+    },
     { name: "Shifts", description: "Cashier shift custody, handover, and drawer reconciliation." },
     {
       name: "Orders",
@@ -87,6 +92,7 @@ export const openApiDocument = {
     ...tablePaths,
     ...roomPaths,
     ...bookingPaths,
+    ...rentalPaths,
     ...preparationPaths,
     ...orderPaths,
     ...shiftPaths,

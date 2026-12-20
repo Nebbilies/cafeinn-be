@@ -9,6 +9,7 @@ export const rentalContextFields = {
   checkedInAt: true,
   expectedCheckoutAt: true,
   checkedOutAt: true,
+  readyConfirmedAt: true,
   hourlyRate: true,
   minimumDurationMinutes: true,
   roundingMinutes: true,
@@ -27,6 +28,7 @@ type RawRentalContextRow = {
   checkedInAt: Date;
   expectedCheckoutAt: Date;
   checkedOutAt: Date | null;
+  readyConfirmedAt: Date | null;
   hourlyRate: number | bigint;
   minimumDurationMinutes: number | bigint;
   roundingMinutes: number | bigint;
@@ -46,6 +48,7 @@ function toRentalContext(row: RawRentalContextRow): RentalContext {
     checkedInAt: row.checkedInAt,
     expectedCheckoutAt: row.expectedCheckoutAt,
     checkedOutAt: row.checkedOutAt,
+    readyConfirmedAt: row.readyConfirmedAt,
     hourlyRate: Number(row.hourlyRate),
     minimumDurationMinutes: Number(row.minimumDurationMinutes),
     roundingMinutes: Number(row.roundingMinutes),
@@ -111,6 +114,7 @@ const RENTAL_CONTEXT_COLUMNS = Prisma.sql`
   id, room_id AS roomId, room_booking_id AS roomBookingId,
   room_charge_order_id AS roomChargeOrderId, checked_in_at AS checkedInAt,
   expected_checkout_at AS expectedCheckoutAt, checked_out_at AS checkedOutAt,
+  ready_confirmed_at AS readyConfirmedAt,
   hourly_rate AS hourlyRate, minimum_duration_minutes AS minimumDurationMinutes,
   rounding_minutes AS roundingMinutes, amount`;
 
@@ -161,4 +165,58 @@ export function linkRentalChargeOrder(
     data: { roomChargeOrderId: orderId },
     select: { id: true },
   });
+}
+
+const rentalDetailSelect = {
+  id: true,
+  roomId: true,
+  roomBookingId: true,
+  roomChargeOrderId: true,
+  contactName: true,
+  phone: true,
+  guestCount: true,
+  checkedInAt: true,
+  expectedCheckoutAt: true,
+  checkedOutAt: true,
+  readyConfirmedAt: true,
+  hourlyRate: true,
+  minimumDurationMinutes: true,
+  roundingMinutes: true,
+  amount: true,
+  room: { select: { id: true, code: true, name: true } },
+  roomBooking: { select: { id: true, contactName: true, phone: true } },
+} as const;
+
+export type RentalDetailRow = Prisma.RoomRentalGetPayload<{
+  select: typeof rentalDetailSelect;
+}>;
+
+export type RentalDetailChain = {
+  rental: RentalDetailRow;
+  chainIds: number[];
+  movedFromRentalId: number | null;
+  movedToRentalId: number | null;
+};
+
+/**
+ * Loads one rental with its room, optional booking reference, and resolved
+ * transfer chain neighbors (`movedFromRentalId`, `movedToRentalId`).
+ */
+export async function findRentalDetailWithChain(
+  tx: Transaction,
+  rentalId: number,
+): Promise<RentalDetailChain | null> {
+  const rental = await tx.roomRental.findUnique({
+    where: { id: rentalId },
+    select: rentalDetailSelect,
+  });
+  if (rental === null) return null;
+  const chainIds = await readRentalChain(tx, rentalId);
+  const index = chainIds.indexOf(rentalId);
+  const movedFromRentalId = index > 0 ? (chainIds[index - 1] ?? null) : null;
+  const movedToRentalId =
+    index >= 0 && index < chainIds.length - 1
+      ? (chainIds[index + 1] ?? null)
+      : null;
+  return { rental, chainIds, movedFromRentalId, movedToRentalId };
 }

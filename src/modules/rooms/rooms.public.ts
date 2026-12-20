@@ -9,6 +9,8 @@ import {
 import {
   findRoundingSettingValues,
   findStudyRoomById,
+  hasActiveRoomRental,
+  hasUnreadyRoomRental,
   listRoomBusyIntervalRows,
   listServiceableStudyRooms,
   lockStudyRooms,
@@ -19,13 +21,18 @@ import { parseRoundingMinutesSetting } from './rooms.schema.ts';
 export {
   addVietnamDays,
   estimateRoomPrice,
+  nextHalfHourBoundary,
   roomClockMinutes,
   roomWindowInterval,
   ROOM_CLOSING_MINUTES,
+  ROOM_DAY_END_TIME,
   ROOM_OPENING_MINUTES,
+  ROOM_SLOT_MINUTES,
   ROOM_SLOT_TIME_PATTERN,
   type RoomEstimate,
 } from './rooms-calendar.ts';
+
+export { hasActiveRoomRental, hasUnreadyRoomRental };
 
 export type RoomContext = {
   id: number;

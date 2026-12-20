@@ -7,10 +7,13 @@ import {
   attachRoomChargeOrder,
   lockRentalWithChain,
 } from "../rentals/rentals.public.ts";
+import { requireOpenShift } from "../shifts/shifts.public.ts";
 import { ORDER_ENTITY_TYPE } from "./orders.constants.ts";
 import {
   createRoomChargeOrder,
   findOpenOrderForRentalChain,
+  findOrderCollectedAllocations,
+  findOrdersForRentalChain,
   lockOrderRow,
   readOrderAmountSources,
   updateOrderTotal,
@@ -109,9 +112,53 @@ async function attachOpenChainOrder(
   return recalculateLockedOrder(tx, order.id, order.status);
 }
 
+export type RentalChainOrderSummary = OrderAmountSummary & {
+  id: number;
+  status: OrderStatus;
+  items: {
+    quantity: number;
+    preparedQuantity: number;
+    cancelledQuantity: number;
+  }[];
+};
+
+/**
+ * Authoritative order summaries and item preparation counts for every order
+ * serving a rental transfer chain, ordered oldest first.
+ */
+export async function readRentalChainOrders(
+  tx: Transaction,
+  rentalIds: readonly number[],
+): Promise<RentalChainOrderSummary[]> {
+  const orders = await findOrdersForRentalChain(tx, rentalIds);
+  const summaries: RentalChainOrderSummary[] = [];
+  for (const order of orders) {
+    // Sequential reads share one interactive Prisma transaction connection.
+    const paymentAllocations = await findOrderCollectedAllocations(tx, order.id); // NOSONAR
+    const summary = summarizeOrderAmounts({
+      orderItems: order.orderItems,
+      eventSurcharges: order.eventSurcharges,
+      roomRentals: order.roomRentals,
+      paymentAllocations,
+    });
+    summaries.push({
+      id: order.id,
+      status: order.status,
+      ...summary,
+      items: order.orderItems.map((item) => ({
+        quantity: item.quantity,
+        preparedQuantity: item.preparedQuantity,
+        cancelledQuantity: item.cancelledQuantity,
+      })),
+    });
+  }
+  return summaries;
+}
+
 export type OpenRoomChargeOrderInput = {
   rentalId: number;
-  createdInShiftId: number;
+  /** Optional: when omitted, an open cashier shift is required only if a new order must be created. */
+  createdInShiftId?: number;
   createdByEmployeeId: number;
 };
 
@@ -122,9 +169,10 @@ export type OpenRoomChargeOrderInput = {
  * charge orders for one stay.
  *
  * Reuses an open order already serving the chain, opens a room-only `OPEN` order
- * when none exists, and leaves a collected charge order untouched. The caller
- * must require an open cashier shift; a checkout flow calls this before stamping
- * the checked-out instant.
+ * when none exists, and leaves a collected charge order untouched. Reusing an
+ * existing open order succeeds even across a shift boundary; creating a new
+ * order requires either `createdInShiftId` or an open cashier shift
+ * (`409 SHIFT_NOT_OPEN`).
  */
 export async function openOrReuseRoomChargeOrder(
   tx: Transaction,
@@ -144,8 +192,10 @@ export async function openOrReuseRoomChargeOrder(
     if (reused !== null) return reused;
   }
 
+  const createdInShiftId =
+    input.createdInShiftId ?? (await requireOpenShift(tx)).id;
   const created = await createRoomChargeOrder(tx, {
-    createdInShiftId: input.createdInShiftId,
+    createdInShiftId,
     roomRentalId: currentId,
   });
   await attachRoomChargeOrder(tx, rental.id, created.id);
@@ -158,7 +208,7 @@ export async function openOrReuseRoomChargeOrder(
       orderId: created.id,
       serviceType: "STUDY_ROOM",
       roomRentalId: currentId,
-      createdInShiftId: input.createdInShiftId,
+      createdInShiftId,
     },
   });
   return recalculateLockedOrder(tx, created.id, "OPEN");

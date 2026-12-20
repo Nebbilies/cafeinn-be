@@ -78,6 +78,7 @@ function demoRental(
     guestCount: 2,
     checkedInAt: at(day, hour + segment),
     checkedOutAt: open ? null : at(day, hour + checkoutHour),
+    readyConfirmedAt: open ? null : at(day, hour + checkoutHour),
     expectedCheckoutAt: at(day, hour + fullDuration),
     hourlyRate: rate,
     minimumDurationMinutes: 60,
