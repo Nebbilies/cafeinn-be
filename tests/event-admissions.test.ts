@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { createApp } from "../src/app.ts";
+import { disconnectDatabase, getPrisma } from "../src/database/prisma.ts";
+import type { Transaction } from "../src/database/transaction.ts";
 import { MAX_UNSIGNED_INT } from "../src/common/constants/database-limits.constants.ts";
 import {
   admissionBlock, applyArrival, seatAvailability,
@@ -38,6 +40,86 @@ test("surcharge calculation accepts free admission and rejects amounts beyond th
   assert.throws(() => surchargeAmount(MAX_UNSIGNED_INT, 2), { code: "EVENT_SURCHARGE_OUT_OF_RANGE" });
 });
 
+function receptionSession() {
+  const sessionId = crypto.randomUUID();
+  const employee = { id: 2, status: "ACTIVE", fullName: "Reception", employeeRoles: [
+    { role: { name: "Staff", rolePermissions: [{ permission: { code: "events.manage" } }] } },
+  ] };
+  const tx = {
+    $queryRaw: async () => [{ id: employee.id }],
+    authSession: { findUnique: async () => ({ id: sessionId, employee, expiresAt: new Date(Date.now() + 60_000), updatedAt: new Date() }), update: async () => ({}) },
+  };
+  return { employee, sessionId, tx };
+}
+
+function serveAdmissions(context: TestContext, tx: object) {
+  const db = getPrisma("mysql://test:test@127.0.0.1:3306/unused");
+  Object.defineProperty(db, "$transaction", { configurable: true,
+    value: (work: (tx: Transaction) => unknown) => work(tx as unknown as Transaction) });
+  context.after(disconnectDatabase);
+  return serve(createApp(), context);
+}
+
+test("admissions compare the reviewed session inside the transaction before accessing event data", async (context) => {
+  const { sessionId, tx } = receptionSession();
+  const base = await serveAdmissions(context, tx);
+  const headers = { cookie: "cafeinn_session=" + "a".repeat(64), "content-type": "application/json" };
+  assert.equal((await (await fetch(base + "/api/v1/auth/session", { headers })).json()).sessionId, sessionId);
+  const common = { expectedSessionId: crypto.randomUUID(), operationId: crypto.randomUUID(), guestCount: 1,
+    guestConfirmed: true, expectedSurchargePerPerson: 100 };
+  for (const [path, fields] of [
+    ["bookings", { bookingCode: "SK-000123", bookingContact: { type: "PHONE", value: "0901234567" }, expectedArrivedGuestCount: 0 }],
+    ["walk-ins", { source: "WALK_IN", contactName: "Test guest", phone: "0901234567" }],
+    ["1/batches", { source: "WALK_IN", expectedArrivedGuestCount: 1 }],
+  ] as const) {
+    const response = await fetch(base + "/api/v1/programs/1/admissions/" + path, {
+      method: "POST", headers, body: JSON.stringify({ ...common, ...fields }),
+    });
+    assert.equal(response.status, 409, path);
+    assert.equal((await response.json()).error.code, "STAFF_SESSION_CHANGED");
+  }
+});
+
+test("authorized handoff finds an exact committed receipt without exposing the original request", async (context) => {
+  const { employee, tx } = receptionSession();
+  const createdAt = new Date().toISOString();
+  const receipt = { attendanceId: 3, checkInId: 4, surchargeId: 5, guestCount: 2, unitPrice: 10, amount: 20,
+    bookingCode: null, bookingStatus: null, bookingArrivedGuestCount: null, bookingHeldGuestCount: null,
+    arrived: 2, held: 0, remaining: 18, createdAt };
+  const operations = [receipt, { ...receipt, checkInId: 6, surchargeId: 7, arrived: 4, remaining: 16 }].map(snapshot => ({
+    employeeId: employee.id + 1, entityKey: { id: snapshot.checkInId }, details: {
+      operationId: crypto.randomUUID(), receipt: snapshot, source: "WALK_IN", diningTableId: null, fingerprint: "private",
+    },
+  }));
+  const operationId = operations[1].details.operationId;
+  const eventCheckIns = [4, 6, 8].map(id => ({ id, guestCount: 2, createdAt, eventSurcharge: null }));
+  const base = await serveAdmissions(context, { ...tx,
+    program: { findUnique: async () => ({ kind: "SPECIAL", specialEvent: {} }) },
+    eventAttendance: { findFirst: async ({ where }: { where: { id: number; specialEventId: number } }) => {
+      assert.deepEqual(where, { id: 3, specialEventId: 1 });
+      return { id: 3, createdAt, eventCheckIns };
+    } },
+    auditLog: {
+      findFirst: async ({ where }: { where: { AND: { details: { equals: unknown } }[] } }) =>
+        where.AND[0].details.equals === 1 && operations.find(op => op.details.operationId === where.AND[1].details.equals) || null,
+      findMany: async () => operations,
+    },
+  });
+  const headers = { cookie: "cafeinn_session=" + "a".repeat(64) };
+  const prefix = base + "/api/v1/programs/1/admissions";
+  const search = "?search=" + operationId.toUpperCase();
+  const page = await (await fetch(prefix + search, { headers })).json();
+  assert.deepEqual(page.items.map((item: { attendanceId: number }) => item.attendanceId), [3]);
+  const detail = await (await fetch(prefix + "/3", { headers })).json();
+  assert.deepEqual(detail.checkIns.map((batch: { operation: unknown }) => batch.operation),
+    [...operations.map(({ details }) => ({ operationId: details.operationId, receipt: details.receipt })), null]);
+  const otherEvent = await (await fetch(base + "/api/v1/programs/2/admissions" + search, { headers })).json();
+  assert.deepEqual(otherEvent.items, []);
+  employee.employeeRoles[0].role.rolePermissions[0].permission.code = "tables.manage";
+  assert.equal((await fetch(prefix + search, { headers })).status, 403);
+  assert.equal((await fetch(prefix + "/3", { headers })).status, 403);
+});
+
 test("admission routes validate authenticated inputs and describe replay and capacity errors in Swagger", async (context) => {
   const base = await serve(createApp(), context);
   const prefix = "/api/v1/programs/12/admissions";
@@ -47,8 +129,8 @@ test("admission routes validate authenticated inputs and describe replay and cap
   await expectForeignOriginRejected(base, writes);
   const mockCookie = "cafeinn_session=" + "a".repeat(64);
   const validBatch = {
+    expectedSessionId: crypto.randomUUID(),
     operationId: "550e8400-e29b-41d4-a716-446655440000",
-    expectedSessionId: "6b268a77-f793-4034-b99c-035dcb1ca025",
     bookingCode: "SK-000123", guestCount: 1,
     bookingContact: { type: "PHONE", value: "0901234567" },
     expectedArrivedGuestCount: 0, guestConfirmed: true, expectedSurchargePerPerson: 25000,
@@ -63,7 +145,8 @@ test("admission routes validate authenticated inputs and describe replay and cap
     { ...validBatch, operationId: "reused-key" },
   ], mockCookie);
   const directBatch = {
-    operationId: validBatch.operationId, expectedSessionId: validBatch.expectedSessionId, source: "WALK_IN", guestCount: 1,
+    expectedSessionId: validBatch.expectedSessionId,
+    operationId: validBatch.operationId, source: "WALK_IN", guestCount: 1,
     expectedArrivedGuestCount: 2, guestConfirmed: true, expectedSurchargePerPerson: 25000,
   };
   await expectInvalidBodies(base, "POST", prefix + "/1/batches", [
@@ -85,13 +168,16 @@ test("admission routes validate authenticated inputs and describe replay and cap
     ["get", ""], ["get", "/context"], ["get", "/tables"], ["get", "/{attendanceId}"], ["post", "/bookings"], ["post", "/walk-ins"], ["post", "/{attendanceId}/batches"],
   ]) {
     openApiStaffOnlyOperations(document, path + suffix, [method]);
+    if (method === "post") {
+      const endpoint = document.paths[path + suffix].post;
+      assert.ok(endpoint.requestBody.content["application/json"].schema.required.includes("expectedSessionId"));
+      assert.match(endpoint.responses["409"].description, /STAFF_SESSION_CHANGED/);
+    }
   }
   const booking = document.paths[path + "/bookings"].post;
-  for (const suffix of ["/bookings", "/walk-ins", "/{attendanceId}/batches"]) {
-    const write = document.paths[path + suffix].post;
-    assert.ok(write.requestBody.content["application/json"].schema.required.includes("expectedSessionId"));
-    assert.match(write.responses["409"].description, /STAFF_SESSION_CHANGED/);
-  }
+  const batch = document.paths[path + "/{attendanceId}"].get.responses["200"].content["application/json"].schema.properties.checkIns.items;
+  assert.ok(batch.properties.operation);
+  assert.match(document.paths[path].get.description, /operation ID/i);
   assert.ok(booking.requestBody.content["application/json"].schema.required.includes("expectedArrivedGuestCount"));
   assert.ok(booking.requestBody.content["application/json"].schema.required.includes("bookingContact"));
   assert.match(booking.responses["422"].description, /BOOKING_CONTACT_MISMATCH/);

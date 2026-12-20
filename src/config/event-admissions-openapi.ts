@@ -11,6 +11,7 @@ import {
   bookedAdmission,
   directAdmission,
   directAdmissionBatch,
+  recordedOperation,
 } from "../modules/event-admissions/event-admissions.schema.ts";
 
 function schema(value: z.ZodType, io: "input" | "output" = "output") {
@@ -51,6 +52,7 @@ const detail = summary.extend({
       guestCount: nonnegative,
       createdAt: instant,
       metadata: batchMetadata.extend({ employeeId: id.nullable() }).nullable(),
+      operation: recordedOperation.nullable(),
       surcharge: z
         .object({
           id,
@@ -118,6 +120,7 @@ function writeOperation(
     description: [
       "Requires events.manage. The special event must be published and accepting guests.",
       description,
+      "Send the sessionId from the login that reviewed the arrival as expectedSessionId, including on retries.",
       "Set guestConfirmed after disclosing the surcharge. Send the displayed unit price as expectedSurchargePerPerson.",
       "Send the sessionId of the reviewed staff session as expectedSessionId. The authenticated cookie session must match.",
       "Generate one operationId for each submission and reuse it unchanged after timeouts. A matching retry from the original operator returns the original receipt, including its seat counts.",
@@ -208,7 +211,7 @@ export const eventAdmissionPaths = {
       operationId: "listEventAdmissions",
       summary: "List event attendances",
       description:
-        "Requires events.manage. Search by attendance ID (for example #123), exact booking code, name, or phone. Results are ordered by newest attendance and descending ID.",
+        "Requires events.manage. Search by exact operation ID for a recorded receipt, attendance ID (for example #123), exact booking code, name, or phone. Results are ordered by newest attendance and descending ID.",
       parameters: listParameters,
       responses: {
         ...errors,
@@ -222,7 +225,7 @@ export const eventAdmissionPaths = {
       operationId: "getEventAttendance",
       summary: "Get attendance with check-in batches and surcharge sources",
       description:
-        "Requires events.manage. Batches are ordered oldest first. Historical records can have missing audit metadata or surcharge. Collected amounts include successful collection allocations for the surcharge. Refunds do not reopen the amount due.",
+        "Requires events.manage. Batches are ordered oldest first. Each audited operation includes its original receipt and operation ID. Historical records can have missing operation, metadata or surcharge. Collected amounts include successful collection allocations for the surcharge. Refunds do not reopen the amount due.",
       parameters: [...parameters, parameter("attendanceId", "path", id)],
       responses: {
         ...errors,

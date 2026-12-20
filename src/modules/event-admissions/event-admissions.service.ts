@@ -45,7 +45,9 @@ import {
   setArrivalStatus,
 } from "./event-admissions.repository.ts";
 import {
+  admissionOperationId,
   batchMetadata,
+  recordedOperation,
   replayDetails,
   type Admission,
   type AdmissionQuery,
@@ -391,6 +393,17 @@ export function listAdmissions(
   return transaction(async (tx) => {
     await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
     requireSpecial(await requireProgramExists(tx, programId));
+    const reference = admissionOperationId.safeParse(query.search);
+    if (reference.success) {
+      const audit = await existingAdmission(tx, programId, reference.data);
+      const operation = recordedOperation.safeParse(audit?.details);
+      if (!operation.success) return pageResult([], query, 0);
+      const { receipt } = operation.data;
+      const attendance = await attendanceDetail(tx, programId, receipt.attendanceId);
+      if (!attendance?.eventCheckIns.some(batch => batch.id === receipt.checkInId))
+        return pageResult([], query, 0);
+      return pageResult(query.page === 1 ? [summary(attendance)] : [], query, 1);
+    }
     const { total, rows } = await attendancePage(tx, programId, query);
     return pageResult(rows.map(summary), query, total);
   }, "RepeatableRead");
@@ -406,16 +419,15 @@ export function getAdmission({ token, programId }: Actor, id: number) {
       number,
       ReturnType<typeof batchMetadata.parse> & { employeeId: number | null }
     >();
+    const operations = new Map<number, ReturnType<typeof recordedOperation.parse>>();
     for (const entry of await checkInAudit(tx, id)) {
       const key = entry.entityKey;
+      if (!key || typeof key !== "object" || !("id" in key) || typeof key.id !== "number") continue;
+      const operation = recordedOperation.safeParse(entry.details);
+      if (operation.success && operation.data.receipt.checkInId === key.id && operation.data.receipt.attendanceId === id)
+        operations.set(key.id, operation.data);
       const parsed = batchMetadata.safeParse(entry.details);
-      if (
-        key &&
-        typeof key === "object" &&
-        "id" in key &&
-        typeof key.id === "number" &&
-        parsed.success
-      )
+      if (parsed.success)
         metadata.set(key.id, { ...parsed.data, employeeId: entry.employeeId });
     }
     const surchargeIds = row.eventCheckIns.flatMap(({ eventSurcharge }) => eventSurcharge ? [eventSurcharge.id] : []);
@@ -432,6 +444,7 @@ export function getAdmission({ token, programId }: Actor, id: number) {
             guestCount,
             createdAt,
             metadata: metadata.get(id) ?? null,
+            operation: operations.get(id) ?? null,
             surcharge: eventSurcharge && {
               id: eventSurcharge.id,
               unitPrice: eventSurcharge.unitPrice,
