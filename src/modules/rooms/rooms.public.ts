@@ -9,8 +9,6 @@ import {
 import {
   findRoundingSettingValues,
   findStudyRoomById,
-  hasActiveRoomRental,
-  hasUnreadyRoomRental,
   listRoomBusyIntervalRows,
   listServiceableStudyRooms,
   lockStudyRooms,
@@ -32,7 +30,10 @@ export {
   type RoomEstimate,
 } from './rooms-calendar.ts';
 
-export { hasActiveRoomRental, hasUnreadyRoomRental };
+export {
+  hasActiveRoomRental,
+  hasUnreadyRoomRental,
+} from './rooms.repository.ts';
 
 export type RoomContext = {
   id: number;
