@@ -77,8 +77,8 @@ export function billRental(input: {
   endReason: RentalEndReason;
 }): RentalBilling {
   const elapsedMs = input.checkedOutAt.getTime() - input.checkedInAt.getTime();
-  // Reject non-positive intervals and NaN timestamps alike.
-  if (!(elapsedMs > 0)) {
+  // Reject non-positive intervals and NaN timestamps alike (<= 0 misses NaN).
+  if (!(elapsedMs > 0)) { // NOSONAR
     throw new ApiError(409, "CHECKOUT_FAILED", "Checkout must be later than check-in.");
   }
   const actualMinutes = Math.floor(elapsedMs / MILLISECONDS_PER_MINUTE);

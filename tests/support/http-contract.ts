@@ -1,4 +1,69 @@
 import assert from 'node:assert/strict';
+import { z } from 'zod';
+import { MAX_SIGNED_INT } from '../../src/common/constants/database-limits.constants.ts';
+
+export const TEST_STAFF_COOKIE = 'cafeinn_session=' + 'a'.repeat(64);
+export const INVALID_RESOURCE_IDS = ['0', '-1', 'abc', '1.5', String(MAX_SIGNED_INT + 1)] as const;
+
+export type OpenApiSchema = {
+  enum?: (string | null)[];
+  type?: string;
+  nullable?: boolean;
+  properties?: Record<string, OpenApiSchema>;
+  items?: OpenApiSchema;
+  required?: string[];
+  anyOf?: OpenApiSchema[];
+};
+
+export type OpenApiOperation = {
+  description?: string;
+  security?: unknown;
+  requestBody?: {
+    required?: boolean;
+    content?: { 'application/json'?: { schema?: OpenApiSchema } };
+  };
+  parameters?: { name: string }[];
+  responses: Record<
+    string,
+    { description?: string; content?: { 'application/json'?: { schema?: OpenApiSchema } } }
+  >;
+};
+
+export async function fetchOpenApiDocument(base: string) {
+  const response = await fetch(`${base}/api-docs.json`);
+  assert.equal(response.status, 200);
+  return (await response.json()) as {
+    paths: Record<string, Partial<Record<'get' | 'post' | 'patch' | 'delete', OpenApiOperation>>>;
+  };
+}
+
+export function assertOperationResponses(
+  operation: OpenApiOperation,
+  statuses: readonly string[],
+  label: string,
+) {
+  for (const status of statuses) {
+    assert.ok(operation.responses[status], `${label} ${status}`);
+  }
+}
+
+export function assertZodSchemaMatches(
+  actual: OpenApiSchema | undefined,
+  schema: z.ZodType,
+) {
+  const expected = z.toJSONSchema(schema, {
+    target: 'openapi-3.0',
+    io: 'output',
+  }) as OpenApiSchema;
+  assert.deepEqual(
+    sortedKeys(actual?.properties ?? {}),
+    sortedKeys(expected.properties ?? {}),
+  );
+  assert.deepEqual(
+    [...(actual?.required ?? [])].sort((left, right) => left.localeCompare(right)),
+    [...(expected.required ?? [])].sort((left, right) => left.localeCompare(right)),
+  );
+}
 
 export type StaffRequestCase = readonly [method: string, path: string, body?: unknown];
 

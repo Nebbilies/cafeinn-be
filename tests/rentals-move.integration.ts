@@ -6,6 +6,8 @@ import { ApiError } from "../src/common/api-error.ts";
 import { formatOrderCode } from "../src/common/utils/order-code.ts";
 import { createDatabaseOptions } from "../src/database/connection-options.ts";
 import { hashPassword } from "../src/modules/auth/auth-password.ts";
+import { MILLISECONDS_PER_DAY } from "../src/common/constants/time.constants.ts";
+import { vietnamDate } from "../src/common/utils/time-interval.ts";
 import { rentalClosingInstant } from "../src/modules/rentals/rentals.billing.ts";
 import {
   moveRoomRental,
@@ -239,16 +241,27 @@ test("move-options, move lifecycle, 2-hop minimum carryover, shift rules, overst
   assert.equal(sameRoomRes.status, 400);
   assert.equal(sameRoomRes.body.error.code, "INVALID_INPUT");
 
+  // Use a rental dated tomorrow in Vietnam time so the real server clock is always before its closing instant.
+  const tomorrowVn = vietnamDate(new Date(Date.now() + MILLISECONDS_PER_DAY));
+  const blockedHttpSource = await seedRentalRecord(db, {
+    roomId: roomP3.id,
+    contactName: "Blocked HTTP Guest",
+    phone: "0900002009",
+    guestCount: 2,
+    checkedInAt: vn("08:00:00", tomorrowVn),
+    expectedCheckoutAt: vn("10:00:00", tomorrowVn),
+  });
   const blockedHttp = await requestJson(
     base,
     "POST",
-    `/api/v1/room-rentals/${hop1.id}/move`,
+    `/api/v1/room-rentals/${blockedHttpSource.id}/move`,
     salesSession.cookie,
     { roomId: roomOcc.id },
   );
   assert.equal(blockedHttp.status, 409);
   assert.equal(blockedHttp.body.error.code, "MOVE_TARGET_UNAVAILABLE");
   assert.equal(blockedHttp.body.error.reason, "ROOM_OCCUPIED");
+  await db.roomRental.delete({ where: { id: blockedHttpSource.id } });
 
   await assert.rejects(
     () => moveRoomRental(salesSession.token, hop1.id, { roomId: roomMaint.id }, vn("14:20:00")),

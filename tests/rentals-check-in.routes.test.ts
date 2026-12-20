@@ -7,6 +7,7 @@ import {
   BOOKING_CHECK_IN_BLOCKERS,
   ROOM_RENTAL_STATUSES,
 } from "../src/modules/rentals/rentals.constants.ts";
+import { walkInCheckIn } from "../src/modules/rentals/rentals.check-in.schema.ts";
 import {
   expectForeignOriginRejected,
   expectInvalidBodies,
@@ -102,6 +103,14 @@ test("booked check-in rejects invalid identifiers and bodies before storage acce
     ],
     cookie,
   );
+});
+
+test("walk-in check-in accepts ISO timestamps with explicit timezone offsets", () => {
+  const parsed = walkInCheckIn.parse({
+    ...walkInBody,
+    expectedCheckoutAt: "2026-12-20T18:00:00+07:00",
+  });
+  assert.equal(parsed.expectedCheckoutAt, "2026-12-20T18:00:00+07:00");
 });
 
 test("walk-in check-in rejects invalid bodies before storage access", async (context) => {

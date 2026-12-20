@@ -21,7 +21,7 @@ export type BookingCheckInInput = z.output<typeof bookingCheckIn>;
  */
 export const walkInCheckIn = z.strictObject({
   roomId: resourceIdValue,
-  expectedCheckoutAt: z.iso.datetime(),
+  expectedCheckoutAt: z.iso.datetime({ offset: true }),
   contactName: z.string().trim().min(1).max(MAX_BOOKING_CONTACT_NAME_LENGTH),
   phone: z
     .string()

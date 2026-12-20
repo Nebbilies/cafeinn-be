@@ -11,6 +11,7 @@ import { withClosedShift } from "./support/orders-fixture.ts";
 import {
   RENTALS_STAFF_PASSWORD,
   linkRentalToOrder,
+  seedCollection,
   seedOrder,
   seedOrderItem,
   seedRentalCatalog,
@@ -30,6 +31,9 @@ const { checkOutRoomRental, readCheckoutPreview } = await import(
 );
 const { moveRoomRental } = await import(
   "../src/modules/rentals/rentals.move.service.ts"
+);
+const { confirmRoomReady } = await import(
+  "../src/modules/rentals/rentals.ready.service.ts"
 );
 
 function vn(time: string, date = "2026-12-20"): Date {
@@ -493,4 +497,132 @@ test("checkout preview and idempotent charging across billing, transfer, shift, 
   );
   assert.equal(httpPreviewAgain.status, 409);
   assert.equal(httpPreviewAgain.body.error.code, "RENTAL_NOT_IN_USE");
+
+  // 11. Paying the first order after transfer leaves the destination rental unlinked so checkout opens a fresh order.
+  const roomEarlyPayFrom = await roomFor("CP01");
+  const roomEarlyPayTo = await roomFor("CP02");
+  const firstRental = await seedRentalRecord(db, {
+    roomId: roomEarlyPayFrom.id,
+    contactName: "Early Pay Guest",
+    phone: "0900008001",
+    guestCount: 2,
+    checkedInAt: vn("14:00:00"),
+    expectedCheckoutAt: vn("16:00:00"),
+    hourlyRate: 80_000,
+    minimumDurationMinutes: 60,
+    roundingMinutes: 15,
+  });
+  const earlyPayMoved = await moveRoomRental(
+    salesSession.token,
+    firstRental.id,
+    { roomId: roomEarlyPayTo.id },
+    vn("14:20:00"),
+  );
+  const firstOrderId = earlyPayMoved.to.order?.id;
+  assert.ok(firstOrderId);
+  await seedOrderItem(db, {
+    orderId: firstOrderId,
+    menuItemId: menuItem.id,
+    quantity: 1,
+    preparedQuantity: 1,
+    cancelledQuantity: 0,
+    unitPrice: 20_000,
+  });
+  await db.order.update({
+    where: { id: firstOrderId },
+    data: { status: "PAID", totalAmount: 60_000 },
+  });
+  await seedCollection(db, {
+    shiftId: shift.id,
+    amount: 60_000,
+    allocations: [{ orderId: firstOrderId, amount: 60_000 }],
+  });
+
+  // Preview prices only the destination segment (carried minimum = 30 min -> 40,000), ignoring the paid order.
+  const earlyPayPreview = await readCheckoutPreview(
+    salesSession.token,
+    earlyPayMoved.to.id,
+    vn("14:40:00"),
+  );
+  assert.deepEqual(earlyPayPreview, {
+    at: vn("14:40:00").toISOString(),
+    actualMinutes: 20,
+    billableMinutes: 30,
+    roomCharge: 40_000,
+    itemsAmount: 0,
+    total: 40_000,
+  });
+
+  // Check-out opens a fresh OPEN order for the destination segment and leaves the paid order untouched.
+  const earlyPayOut = await checkOutRoomRental(
+    salesSession.token,
+    earlyPayMoved.to.id,
+    vn("14:40:00"),
+  );
+  assert.equal(earlyPayOut.status, "CHECKED_OUT");
+  assert.equal(earlyPayOut.endReason, "CHECKED_OUT");
+  assert.deepEqual(earlyPayOut.readyBlockers, ["ORDER_UNPAID"]);
+  assert.ok(earlyPayOut.order);
+  const secondOrderId = earlyPayOut.order.id;
+  assert.notEqual(secondOrderId, firstOrderId);
+  assert.equal(earlyPayOut.order.status, "OPEN");
+  assert.equal(earlyPayOut.order.roomCharge, 40_000);
+  assert.equal(earlyPayOut.order.itemsAmount, 0);
+  assert.equal(earlyPayOut.order.total, 40_000);
+
+  const paidOrderAfter = await db.order.findUniqueOrThrow({ where: { id: firstOrderId } });
+  assert.equal(paidOrderAfter.status, "PAID");
+  assert.equal(paidOrderAfter.totalAmount, 60_000);
+  const secondOrderAfter = await db.order.findUniqueOrThrow({ where: { id: secondOrderId } });
+  assert.equal(secondOrderAfter.status, "OPEN");
+  assert.equal(secondOrderAfter.totalAmount, 40_000);
+
+  // Settling the second order unblocks and completes room readiness.
+  await db.order.update({ where: { id: secondOrderId }, data: { status: "PAID" } });
+  await seedCollection(db, {
+    shiftId: shift.id,
+    amount: 40_000,
+    allocations: [{ orderId: secondOrderId, amount: 40_000 }],
+  });
+  const ready = await confirmRoomReady(salesSession.token, earlyPayMoved.to.id, vn("14:45:00"));
+  assert.equal(ready.status, "COMPLETED");
+  assert.deepEqual(ready.readyBlockers, []);
+
+  // A rental explicitly linked to a closed order also ignores that closed order in checkout-preview.
+  const roomClosedLink = await roomFor("CP03");
+  const closedLinkRental = await seedRentalRecord(db, {
+    roomId: roomClosedLink.id,
+    contactName: "Closed Link Preview",
+    phone: "0900008002",
+    checkedInAt: vn("14:00:00"),
+    expectedCheckoutAt: vn("16:00:00"),
+  });
+  const closedOrder = await seedOrder(db, {
+    shiftId: shift.id,
+    roomRentalId: closedLinkRental.id,
+    status: "PAID",
+    totalAmount: 20_000,
+  });
+  await seedOrderItem(db, {
+    orderId: closedOrder.id,
+    menuItemId: menuItem.id,
+    quantity: 1,
+    preparedQuantity: 1,
+    cancelledQuantity: 0,
+    unitPrice: 20_000,
+  });
+  await linkRentalToOrder(db, closedLinkRental.id, closedOrder.id);
+  const closedLinkPreview = await readCheckoutPreview(
+    salesSession.token,
+    closedLinkRental.id,
+    vn("14:40:00"),
+  );
+  assert.deepEqual(closedLinkPreview, {
+    at: vn("14:40:00").toISOString(),
+    actualMinutes: 40,
+    billableMinutes: 60,
+    roomCharge: 80_000,
+    itemsAmount: 0,
+    total: 80_000,
+  });
 });

@@ -203,19 +203,28 @@ async function resolveMoveTargetBlocker(
       deletedAt: true,
     },
   });
-  if (targetRoom?.deletedAt !== null || targetRoom.status !== "ACTIVE") {
-    return "ROOM_UNAVAILABLE";
+  if (targetRoom === null) {
+    return evaluateMoveTargetReason(null, {
+      guestCount,
+      hasActiveRental: false,
+      hasUnreadyRental: false,
+      hasSlotConflict: false,
+    });
   }
-  if (await hasActiveRoomRental(tx, targetRoom.id)) return "ROOM_OCCUPIED";
-  if (await hasUnreadyRoomRental(tx, targetRoom.id)) return "ROOM_NOT_READY";
-  if (guestCount > targetRoom.capacity) return "CAPACITY_EXCEEDED";
+  const hasActiveRental = await hasActiveRoomRental(tx, targetRoom.id);
+  const hasUnreadyRental = await hasUnreadyRoomRental(tx, targetRoom.id);
   const hasSlotConflict = await hasRoomIntervalConflict(
     tx,
     targetRoom.id,
     interval,
     interval.start,
   );
-  return hasSlotConflict ? "SLOT_CONFLICT" : null;
+  return evaluateMoveTargetReason(targetRoom, {
+    guestCount,
+    hasActiveRental,
+    hasUnreadyRental,
+    hasSlotConflict,
+  });
 }
 
 /**
@@ -302,7 +311,8 @@ export function moveRoomRental(
       data: {
         roomId: input.roomId,
         roomBookingId: rental.roomBookingId,
-        roomChargeOrderId: order.orderId,
+        // Leave the destination stay unlinked until charged so paying the earlier order does not strand this segment.
+        roomChargeOrderId: null,
         contactName: sourceDetails.contactName,
         phone: sourceDetails.phone,
         guestCount: sourceDetails.guestCount,

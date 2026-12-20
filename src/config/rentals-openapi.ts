@@ -26,7 +26,7 @@ const moveTargetErrorResponse = z.object({
 
 const roomNotReadyErrorResponse = z.object({
   error: errorResponse.shape.error.extend({
-    readyBlockers: z.array(z.enum(RENTAL_READY_BLOCKERS)),
+    readyBlockers: z.array(z.enum(RENTAL_READY_BLOCKERS)).optional(),
   }),
 });
 
@@ -311,7 +311,7 @@ export const rentalPaths = {
         `An \`IN_USE\` rental, or a \`CHECKED_OUT\` rental ended by checkout whose \`readyBlockers\` are non-empty ` +
         `(\`ORDER_UNPAID\` when no non-cancelled chain order exists or any order has an unpaid due amount; \`ITEMS_PENDING\` when any item has \`quantity > preparedQuantity + cancelledQuantity\`), ` +
         `is refused with \`409 ROOM_NOT_READY_TO_CONFIRM\` carrying \`error.readyBlockers\`. A rental ended by transfer (\`endReason: MOVED\`) never has order blockers, ` +
-        `so the vacated source room can be confirmed immediately while the order stays attached to the active destination rental. ` +
+        `so the vacated source room can be confirmed immediately while the destination rental stays active on the transfer chain. ` +
         `On success stamps \`readyConfirmedAt\` to the server time, writes \`ROOM_READY_CONFIRMED\`, and returns the \`COMPLETED\` \`RoomRental\`; ` +
         `the \`AWAITING_READY\` schedule block disappears and the room accepts the next check-in. ` +
         `Requires ${RENTALS_MANAGE_PERMISSION}. A foreign origin is rejected with 403 ORIGIN_REJECTED.`,

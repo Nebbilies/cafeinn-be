@@ -28,9 +28,10 @@ const checkoutRentalFields = {
 } as const;
 
 /**
- * The order check-out will charge: the rental's own linked order when it has one,
- * otherwise the oldest open order already serving the transfer chain. `null` means
- * check-out opens a fresh room-only order.
+ * The open order check-out will charge: the rental's own linked order when it is
+ * still open, otherwise (when unlinked) the oldest open order already serving the
+ * transfer chain. `null` means no open order is reused, so closed orders are never
+ * folded into the preview.
  */
 function resolveReusableOrder(
   roomChargeOrderId: number | null,
@@ -38,7 +39,7 @@ function resolveReusableOrder(
 ): RentalChainOrderSummary | null {
   if (roomChargeOrderId !== null) {
     const linked = chainOrders.find((order) => order.id === roomChargeOrderId);
-    if (linked !== undefined) return linked;
+    return linked?.status === "OPEN" ? linked : null;
   }
   return chainOrders.find((order) => order.status === "OPEN") ?? null;
 }

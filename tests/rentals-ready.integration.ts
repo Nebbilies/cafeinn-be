@@ -317,7 +317,8 @@ test("manual room readiness confirmation on isolated MySQL", async (context) => 
     where: { id: moved.to.id },
   });
   assert.equal(destinationAfter.checkedOutAt, null);
-  assert.equal(destinationAfter.roomChargeOrderId, sharedOrderId);
+  // Destination stays unlinked until charged on move or checkout so closing the earlier order cannot strand its charge.
+  assert.equal(destinationAfter.roomChargeOrderId, null);
   const destinationView = await transaction((tx) =>
     loadRoomRentalDto(tx, moved.to.id, vn("14:26:00")),
   );
