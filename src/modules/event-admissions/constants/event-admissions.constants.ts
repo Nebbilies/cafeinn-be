@@ -6,6 +6,7 @@ export const ADMISSION_WRITES_PER_MINUTE = 60;
 export const ADMISSION_WRITE_ATTEMPTS = 3;
 
 export const ADMISSION_ERROR_MESSAGES = {
+  STAFF_SESSION_CHANGED: "The staff session changed. Review the arrival again.",
   INVALID_INPUT: "Check the event, confirmation, and submitted fields.",
   SESSION_REQUIRED: "Sign in as staff to record event arrivals.",
   FORBIDDEN:

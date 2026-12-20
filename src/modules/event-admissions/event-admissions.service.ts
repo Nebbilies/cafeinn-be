@@ -20,6 +20,7 @@ import {
 } from "../programs/programs.public.ts";
 import {
   assertTableServiceable,
+  listActiveTableOptions,
   lockTableContext,
 } from "../tables/tables.public.ts";
 import { ADMISSION_WRITE_ATTEMPTS } from "./constants/event-admissions.constants.ts";
@@ -125,6 +126,16 @@ export function getAdmissionContext({ token, programId }: Actor) {
   }, "RepeatableRead");
 }
 
+export function listAdmissionTables({ token, programId }: Actor, query: AdmissionQuery) {
+  return transaction(async (tx) => {
+    await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
+    const program = await requireProgramExists(tx, programId);
+    requireSpecial(program);
+    await requireProgramArea(tx, program.areaId);
+    return listActiveTableOptions(tx, program.areaId, query);
+  }, "RepeatableRead");
+}
+
 async function resolveBooking(
   tx: Transaction,
   program: Program,
@@ -198,7 +209,7 @@ async function recordAdmission(
   input: Admission,
   fingerprint: string,
 ) {
-  const actor = await authorize(tx, token, EVENTS_MANAGE_PERMISSION);
+  const actor = await authorize(tx, token, EVENTS_MANAGE_PERMISSION, input.expectedSessionId);
   const program = await lockProgramContext(tx, programId);
   const prior = await verifiedReplay(
     tx,

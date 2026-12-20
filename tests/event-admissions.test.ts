@@ -42,17 +42,19 @@ test("admission routes validate authenticated inputs and describe replay and cap
   const base = await serve(createApp(), context);
   const prefix = "/api/v1/programs/12/admissions";
   const writes = ["bookings", "walk-ins", "1/batches"].map((name) => ["POST", prefix + "/" + name] as const);
-  await expectStaffSessionRequired(base, [...writes, ...["", "/context", "/1"].map((suffix) =>
+  await expectStaffSessionRequired(base, [...writes, ...["", "/context", "/tables", "/1"].map((suffix) =>
     ["GET", prefix + suffix] as const)]);
   await expectForeignOriginRejected(base, writes);
   const mockCookie = "cafeinn_session=" + "a".repeat(64);
   const validBatch = {
     operationId: "550e8400-e29b-41d4-a716-446655440000",
+    expectedSessionId: "6b268a77-f793-4034-b99c-035dcb1ca025",
     bookingCode: "SK-000123", guestCount: 1,
     bookingContact: { type: "PHONE", value: "0901234567" },
     expectedArrivedGuestCount: 0, guestConfirmed: true, expectedSurchargePerPerson: 25000,
   };
   await expectInvalidBodies(base, "POST", prefix + "/bookings", [
+    { ...validBatch, expectedSessionId: undefined },
     { ...validBatch, guestCount: 0 },
     { ...validBatch, bookingContact: undefined },
     { ...validBatch, bookingContact: { type: "EMAIL", value: "invalid" } },
@@ -61,24 +63,35 @@ test("admission routes validate authenticated inputs and describe replay and cap
     { ...validBatch, operationId: "reused-key" },
   ], mockCookie);
   const directBatch = {
-    operationId: validBatch.operationId, source: "WALK_IN", guestCount: 1,
+    operationId: validBatch.operationId, expectedSessionId: validBatch.expectedSessionId, source: "WALK_IN", guestCount: 1,
     expectedArrivedGuestCount: 2, guestConfirmed: true, expectedSurchargePerPerson: 25000,
   };
   await expectInvalidBodies(base, "POST", prefix + "/1/batches", [
+    { ...directBatch, expectedSessionId: undefined },
     { ...directBatch, expectedArrivedGuestCount: undefined },
     { ...directBatch, source: "BOOKING" },
     { ...directBatch, phone: "0901234567" },
   ], mockCookie);
+  await expectInvalidBodies(base, "POST", prefix + "/walk-ins", [
+    { ...directBatch, expectedArrivedGuestCount: undefined, expectedSessionId: undefined,
+      contactName: "Example Guest", phone: "0901234567" },
+  ], mockCookie);
   await expectInvalidQueries(base, prefix, ["page=0", "pageSize=51", "search=", "sort=phone"], mockCookie);
+  await expectInvalidQueries(base, prefix + "/tables", ["page=0", "areaId=3"], mockCookie);
 
   const document = await (await fetch(base + "/api-docs.json")).json();
   const path = "/api/v1/programs/{programId}/admissions";
   for (const [method, suffix] of [
-    ["get", ""], ["get", "/context"], ["get", "/{attendanceId}"], ["post", "/bookings"], ["post", "/walk-ins"], ["post", "/{attendanceId}/batches"],
+    ["get", ""], ["get", "/context"], ["get", "/tables"], ["get", "/{attendanceId}"], ["post", "/bookings"], ["post", "/walk-ins"], ["post", "/{attendanceId}/batches"],
   ]) {
     openApiStaffOnlyOperations(document, path + suffix, [method]);
   }
   const booking = document.paths[path + "/bookings"].post;
+  for (const suffix of ["/bookings", "/walk-ins", "/{attendanceId}/batches"]) {
+    const write = document.paths[path + suffix].post;
+    assert.ok(write.requestBody.content["application/json"].schema.required.includes("expectedSessionId"));
+    assert.match(write.responses["409"].description, /STAFF_SESSION_CHANGED/);
+  }
   assert.ok(booking.requestBody.content["application/json"].schema.required.includes("expectedArrivedGuestCount"));
   assert.ok(booking.requestBody.content["application/json"].schema.required.includes("bookingContact"));
   assert.match(booking.responses["422"].description, /BOOKING_CONTACT_MISMATCH/);

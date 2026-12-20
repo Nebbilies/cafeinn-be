@@ -20,6 +20,7 @@ import {
   appendDirectBatch,
   getAdmission,
   getAdmissionContext,
+  listAdmissionTables,
   listAdmissions,
 } from "./event-admissions.service.ts";
 
@@ -59,6 +60,9 @@ export function eventAdmissionRoutes() {
   const limit = rateLimit(ADMISSION_WRITES_PER_MINUTE);
   router.get("/context", async (req, res) => {
     res.json(await getAdmissionContext(actor(req)));
+  });
+  router.get("/tables", async (req, res) => {
+    res.json(await listAdmissionTables(actor(req), admissionQuery.parse(req.query)));
   });
   router.post("/bookings", limit, async (req, res) => {
     const receipt = await admitBooking(

@@ -8,6 +8,7 @@ const count = z.int().min(0).max(MAX_UNSIGNED_SMALLINT);
 const money = z.int().min(0).max(MAX_UNSIGNED_INT);
 const fields = {
   operationId: z.uuid().transform((value) => value.toLowerCase()),
+  expectedSessionId: z.uuid(),
   guestCount: count.min(1),
   guestConfirmed: z.boolean(),
   expectedSurchargePerPerson: money,
@@ -40,8 +41,9 @@ export const directAdmissionBatch = z.strictObject({
   source: directSource,
   expectedArrivedGuestCount: count,
 });
+export const admissionSearch = z.string().trim().min(1).max(100);
 export const admissionQuery = paginationQuery.safeExtend({
-  search: z.string().trim().min(1).max(100).optional(),
+  search: admissionSearch.optional(),
 }).strict();
 
 export const batchMetadata = z.object({

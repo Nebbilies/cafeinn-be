@@ -504,8 +504,9 @@ test('OpenAPI documents dining-table paths, schemas, parameters, security, and e
 });
 
 test('tables public order-creation seam locks table context, validates serviceability, occupies idempotently without audit, and exposes no release operation', async () => {
-  assert.deepEqual(Object.keys(tablesPublic).sort(), [
+  assert.deepEqual(Object.keys(tablesPublic).sort((left, right) => left.localeCompare(right)), [
     'assertTableServiceable',
+    'listActiveTableOptions',
     'lockAreas',
     'lockTableContext',
     'occupyTable',
