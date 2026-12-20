@@ -66,8 +66,6 @@ const roomReference = relatedId.optional();
 const roomMoveFields = {
   oldRentalId: roomReference,
   newRentalId: roomReference,
-  oldRoomId: roomReference,
-  newRoomId: roomReference,
   orderId: roomReference,
   from_rental_id: roomReference,
   to_rental_id: roomReference,

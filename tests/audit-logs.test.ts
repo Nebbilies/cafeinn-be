@@ -56,13 +56,13 @@ test('room audit details expose only the fields approved for each action', () =>
     oldExpectedCheckout: '2026-12-06T12:00:00.000Z',
     newExpectedCheckout: '2026-12-06T13:00:00.000Z',
   };
-  const move = { oldRentalId: 6, newRentalId: 7, oldRoomId: 2, newRoomId: 3, orderId: 111, reason: 'Quiet room' };
+  const move = { oldRentalId: 6, newRentalId: 7, orderId: 111 };
   const details = { ...extension, ...move, email: 'hidden@example.test', token: 'hidden' };
-  assert.deepEqual(auditDetail({ ...row, action: 'ROOM_EXTENDED', details }).details, { ...extension, reason: 'Quiet room' });
+  assert.deepEqual(auditDetail({ ...row, action: 'ROOM_EXTENDED', details }).details, extension);
   assert.deepEqual(auditDetail({ ...row, action: 'ROOM_MOVED', details }).details, move);
   assert.equal(auditDetail({ ...row, action: 'RECORD_UPDATED', details }).details, null);
 
-  const catalogueMove = { from_rental_id: 6, to_rental_id: 7, from_room_id: 2, to_room_id: 3, order_id: 111 };
+  const catalogueMove = { from_rental_id: 6, to_rental_id: 7, from_room_id: 2, to_room_id: 3, order_id: 111, reason: 'Quiet room' };
   const catalogueExtension = { previous_expected_checkout_at: extension.oldExpectedCheckout, expected_checkout_at: extension.newExpectedCheckout };
   assert.deepEqual(auditDetail({ ...row, action: 'ROOM_MOVED', details: catalogueMove }).details, catalogueMove);
   assert.deepEqual(auditDetail({ ...row, action: 'ROOM_EXTENDED', details: catalogueExtension }).details, catalogueExtension);
