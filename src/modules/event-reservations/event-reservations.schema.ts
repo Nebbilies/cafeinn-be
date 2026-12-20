@@ -30,14 +30,18 @@ const challengeFields = {
 };
 export const managementConfirmation = z.strictObject({ email: bookingEmail, ...challengeFields });
 export const onlineCreation = onlineBookingIntent.extend(challengeFields);
+const staffSession = { expectedSessionId: z.uuid() };
 export const staffCreation = bookingIntent.extend({
   email: bookingEmail.optional(),
   guestConfirmed: z.literal(true),
+  ...staffSession,
 });
 export const bookingReference = z.strictObject({ bookingCode: bookingCodeInput });
-export const staffCancellation = bookingReference.extend({ reason: z.string().trim().min(1).max(255) });
+export const staffBookingReference = bookingReference.extend(staffSession);
+export const staffCancellation = staffBookingReference.extend({ reason: z.string().trim().min(1).max(255) });
 export const guestLookup = z.strictObject(paginationParameters).refine(validPageOffset, { path: ["page"] });
 export const staffLookup = z.strictObject({
+  ...staffSession,
   search: z.discriminatedUnion("by", [
     z.strictObject({ by: z.literal("CODE"), value: bookingCodeInput }),
     z.strictObject({ by: z.literal("EMAIL"), value: bookingEmail }),

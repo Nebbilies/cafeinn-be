@@ -144,6 +144,18 @@ test("event booking routes enforce origin, guest access, strict input, staff ses
   const guestCreate = "/api/v1/public/programs/12/bookings";
   const staffCases = ["", "/lookup", "/cancel", "/resend"].map((suffix) => ["POST", staff + suffix] as const);
   await expectStaffSessionRequired(base, staffCases, "Sign in as staff to manage event bookings.");
+  const bookingCode = "SK-000001";
+  const staffBodies = [
+    { contactName: "Guest", phone: "0901234567", guestCount: 1, termsToken: "a".repeat(64), guestConfirmed: true },
+    { search: { by: "CODE", value: bookingCode } },
+    { bookingCode, reason: "Customer request" },
+    { bookingCode },
+  ];
+  await Promise.all(staffCases.map(([, path], index) => {
+    const body = staffBodies[index];
+    return expectInvalidBodies(base, "POST", path, [body, { ...body, expectedSessionId: "invalid" }],
+      "cafeinn_session=" + "a".repeat(64));
+  }));
   await expectForeignOriginRejected(base, [
     ...staffCases, ["POST", guestCreate], ["POST", publicRoot + "/verification/request"],
     ["POST", publicRoot + "/lookup"], ["POST", publicRoot + "/cancel"], ["POST", publicRoot + "/resend"],
@@ -162,6 +174,13 @@ test("event booking routes enforce origin, guest access, strict input, staff ses
 
   const docs = await (await fetch(base + "/api-docs.json")).json();
   const staffOperation = openApiStaffOnlyOperations(docs, "/api/v1/programs/{programId}/bookings", ["post"]).post;
+  for (const suffix of ["", "/lookup", "/cancel", "/resend"]) {
+    const operation = docs.paths["/api/v1/programs/{programId}/bookings" + suffix].post;
+    const input = operation.requestBody.content["application/json"].schema;
+    assert.ok(input.required.includes("expectedSessionId"), suffix);
+    assert.equal(input.properties.expectedSessionId.format, "uuid", suffix);
+    assert.match(operation.responses["409"].description, /STAFF_SESSION_CHANGED/, suffix);
+  }
   const guestOperation = docs.paths[publicRoot + "/cancel"].post;
   const onlineReceipt = docs.paths["/api/v1/public/programs/{programId}/bookings"].post
     .responses["201"].content["application/json"].schema;
