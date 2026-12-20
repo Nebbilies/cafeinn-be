@@ -379,13 +379,9 @@ test("move-options, move lifecycle, 2-hop minimum carryover, shift rules, overst
   assert.deepEqual(moveAudit.details, {
     from_rental_id: hop1.id,
     to_rental_id: hop1Move.to.id,
-    oldRentalId: hop1.id,
-    newRentalId: hop1Move.to.id,
     from_room_id: roomP1.id,
     to_room_id: roomP2.id,
-    oldRoomId: roomP1.id,
-    newRoomId: roomP2.id,
-    orderId: sharedOrderId,
+    order_id: sharedOrderId,
     reason: "AC issue",
   });
 

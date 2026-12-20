@@ -333,13 +333,9 @@ export function moveRoomRental(
       details: {
         from_rental_id: rental.id,
         to_rental_id: nextRental.id,
-        oldRentalId: rental.id,
-        newRentalId: nextRental.id,
         from_room_id: rental.roomId,
         to_room_id: input.roomId,
-        oldRoomId: rental.roomId,
-        newRoomId: input.roomId,
-        orderId: order.orderId,
+        order_id: order.orderId,
         ...(input.reason === undefined ? {} : { reason: input.reason }),
       },
     });

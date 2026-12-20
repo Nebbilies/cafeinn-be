@@ -154,11 +154,9 @@ export function seedRoomMovedAudit(
       details: {
         from_rental_id: input.fromRentalId,
         to_rental_id: input.toRentalId,
-        oldRentalId: input.fromRentalId,
-        newRentalId: input.toRentalId,
         from_room_id: input.fromRoomId,
         to_room_id: input.toRoomId,
-        orderId: input.orderId ?? null,
+        order_id: input.orderId ?? null,
       },
     },
   });
