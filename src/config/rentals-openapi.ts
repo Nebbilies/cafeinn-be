@@ -1,6 +1,7 @@
 import { MAX_SIGNED_INT } from "../common/constants/database-limits.constants.ts";
 import { RENTALS_MANAGE_PERMISSION } from "../modules/rentals/rentals.constants.ts";
 import { walkInCheckIn } from "../modules/rentals/rentals.check-in.schema.ts";
+import { roomRentalExtension } from "../modules/rentals/rentals.extend.schema.ts";
 import { roomRentalDto } from "../modules/rentals/rentals.schema.ts";
 import { errorResponses, jsonContent } from "./openapi-helpers.ts";
 
@@ -29,6 +30,22 @@ const walkInErrorDescriptions: Readonly<Record<number, string>> = {
   404: "Study room not found or already soft-deleted (ROOM_NOT_FOUND).",
   409: "No open cashier shift (SHIFT_NOT_OPEN), an active rental still in the room (ROOM_OCCUPIED), a checked-out stay not yet confirmed ready (ROOM_NOT_READY), a guest count above room capacity (ROOM_CAPACITY_EXCEEDED), or an overlapping booking or rental (SLOT_CONFLICT).",
   422: "Study room is not ACTIVE, for example in maintenance (ROOM_UNAVAILABLE).",
+  500: "Internal server error (INTERNAL_ERROR).",
+};
+
+const rentalExtensionErrorDescriptions: Readonly<Record<number, string>> = {
+  400:
+    "Invalid rental identifier or request body (INVALID_INPUT), or the expected checkout is " +
+    "not strictly after now, not on a 30-minute grid boundary, or after 23:00 Asia/Ho_Chi_Minh " +
+    "on the rental's check-in date (INVALID_EXTENSION).",
+  401: "Authentication session required or expired (SESSION_REQUIRED).",
+  403:
+    `Missing ${RENTALS_MANAGE_PERMISSION} permission (FORBIDDEN), or an untrusted request ` +
+    "origin was rejected before authentication (ORIGIN_REJECTED).",
+  404: "Study-room rental not found (RENTAL_NOT_FOUND).",
+  409:
+    "The rental is already checked out or completed (RENTAL_NOT_IN_USE), or the new interval " +
+    "overlaps a held booking or another rental on the room (SLOT_CONFLICT).",
   500: "Internal server error (INTERNAL_ERROR).",
 };
 
@@ -78,6 +95,33 @@ export const rentalPaths = {
           content: jsonContent(roomRentalOutput),
         },
         ...errorResponses([400, 401, 403, 404, 500], rentalDetailErrorDescriptions),
+      },
+    },
+  },
+  "/api/v1/room-rentals/{id}/extend": {
+    post: {
+      tags: ["Rentals"],
+      summary: "Adjust an active study-room rental's expected checkout",
+      description:
+        "Extends or shortens an `IN_USE` study-room rental's `expectedCheckoutAt` in 30-minute " +
+        "grid steps. The target must be strictly after the server time and no later than 23:00 " +
+        "(`Asia/Ho_Chi_Minh`) on the rental's check-in date. Re-checks `[now, expectedCheckoutAt)` " +
+        "under row locks against effective `HELD` bookings and other active or unready rentals on " +
+        "the same room, excluding this rental; touching boundaries are allowed. Preserves " +
+        "`checkedInAt`, the check-in price snapshot, and order totals, and writes a `ROOM_EXTENDED` " +
+        `audit entry with the old and new expected checkout and optional trimmed reason. Requires ${RENTALS_MANAGE_PERMISSION}.`,
+      security: [{ staffCookie: [] }],
+      parameters: [rentalIdParameter],
+      requestBody: {
+        required: true,
+        content: jsonContent(roomRentalExtension, "input"),
+      },
+      responses: {
+        "200": {
+          description: "Updated study-room rental detail.",
+          content: jsonContent(roomRentalOutput),
+        },
+        ...errorResponses([400, 401, 403, 404, 409, 500], rentalExtensionErrorDescriptions),
       },
     },
   },

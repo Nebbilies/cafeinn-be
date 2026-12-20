@@ -3,6 +3,8 @@ import { createErrorHandler } from "../../common/middleware/error-handler.ts";
 import { requireToken } from "../auth/auth-cookie.ts";
 import { walkInCheckIn } from "./rentals.check-in.schema.ts";
 import { startWalkInRental } from "./rentals.check-in.service.ts";
+import { roomRentalExtension } from "./rentals.extend.schema.ts";
+import { extendActiveRental } from "./rentals.extend.service.ts";
 import { rentalId } from "./rentals.schema.ts";
 import { readRoomRentalDetail } from "./rentals.service.ts";
 
@@ -32,6 +34,16 @@ rentalRoutes.post("/", async (req, res) => {
 rentalRoutes.get("/:id", async (req, res) => {
   res.json(
     await readRoomRentalDetail(requireToken(req), rentalId.parse(req.params.id)),
+  );
+});
+
+rentalRoutes.post("/:id/extend", async (req, res) => {
+  res.json(
+    await extendActiveRental(
+      requireToken(req),
+      rentalId.parse(req.params.id),
+      roomRentalExtension.parse(req.body),
+    ),
   );
 });
 

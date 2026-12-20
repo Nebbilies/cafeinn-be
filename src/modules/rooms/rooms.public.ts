@@ -250,6 +250,7 @@ export async function findRoomAvailability(
 /**
  * Reports whether one room has any effective busy interval intersecting `[interval.start, interval.end)`.
  * The caller locks the room first, so availability and booking writes share this half-open predicate.
+ * `excludeRentalId` keeps that rental's own busy interval out of the check, for in-place extension.
  */
 export async function hasRoomIntervalConflict(
   tx: Transaction,
@@ -257,9 +258,11 @@ export async function hasRoomIntervalConflict(
   interval: TimeWindow,
   now: Date = new Date(),
   holdGraceMinutes?: number,
+  excludeRentalId?: number,
 ): Promise<boolean> {
   const rows = await listRoomBusyIntervalRows(tx, [roomId], interval, now, holdGraceMinutes);
-  return rows.length > 0;
+  if (excludeRentalId === undefined) return rows.length > 0;
+  return rows.some((row) => row.rentalId !== excludeRentalId);
 }
 
 /**
