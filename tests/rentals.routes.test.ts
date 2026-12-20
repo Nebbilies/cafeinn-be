@@ -15,6 +15,8 @@ import {
   expectInvalidIds,
   expectStaffSessionRequired,
   openApiStaffOnlyOperations,
+  ROOM_RENTAL_ORDER_PROPERTY_NAMES,
+  ROOM_RENTAL_PROPERTY_NAMES,
   sortedKeys,
 } from "./support/http-contract.ts";
 import { serve } from "./support/http-fixture.ts";
@@ -85,29 +87,7 @@ test("OpenAPI documents GET /api/v1/room-rentals/{id} with RoomRental DTO and st
   const schema =
     operation.responses["200"]?.content?.["application/json"]?.schema;
   assert.ok(schema?.properties);
-  assert.deepEqual(sortedKeys(schema.properties), [
-    "allowedActions",
-    "billing",
-    "booking",
-    "checkedInAt",
-    "checkedOutAt",
-    "checkInType",
-    "contactName",
-    "endReason",
-    "estimatedAmount",
-    "expectedCheckoutAt",
-    "guestCount",
-    "id",
-    "movedFromRentalId",
-    "movedToRentalId",
-    "order",
-    "overstay",
-    "phone",
-    "readyBlockers",
-    "room",
-    "snapshot",
-    "status",
-  ]);
+  assert.deepEqual(sortedKeys(schema.properties), [...ROOM_RENTAL_PROPERTY_NAMES]);
   assert.deepEqual(schema.properties.checkInType?.enum, [...RENTAL_CHECK_IN_TYPES]);
   assert.deepEqual(schema.properties.status?.enum, [...ROOM_RENTAL_STATUSES]);
   assert.deepEqual(schema.properties.endReason?.enum, [...RENTAL_END_REASONS]);
@@ -124,13 +104,7 @@ test("OpenAPI documents GET /api/v1/room-rentals/{id} with RoomRental DTO and st
       : rawOrder.anyOf?.find((variant) => variant.type === "object");
   assert.ok(orderSchema?.properties, "order schema properties");
   assert.deepEqual(sortedKeys(orderSchema.properties), [
-    "code",
-    "id",
-    "itemsAmount",
-    "paidAmount",
-    "roomCharge",
-    "status",
-    "total",
+    ...ROOM_RENTAL_ORDER_PROPERTY_NAMES,
   ]);
   assert.deepEqual(orderSchema.properties.status?.enum, [...RENTAL_ORDER_STATUSES]);
 });

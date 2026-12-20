@@ -183,6 +183,42 @@ export function sortedKeys(value: object) {
   return Object.keys(value).sort((left, right) => left.localeCompare(right));
 }
 
+/** Sorted property names of the `RoomRental` DTO, shared by the rental route suites. */
+export const ROOM_RENTAL_PROPERTY_NAMES = [
+  "allowedActions",
+  "billing",
+  "booking",
+  "checkedInAt",
+  "checkedOutAt",
+  "checkInType",
+  "contactName",
+  "endReason",
+  "estimatedAmount",
+  "expectedCheckoutAt",
+  "guestCount",
+  "id",
+  "movedFromRentalId",
+  "movedToRentalId",
+  "order",
+  "overstay",
+  "phone",
+  "readyBlockers",
+  "room",
+  "snapshot",
+  "status",
+] as const;
+
+/** Sorted property names of the rental's linked order summary. */
+export const ROOM_RENTAL_ORDER_PROPERTY_NAMES = [
+  "code",
+  "id",
+  "itemsAmount",
+  "paidAmount",
+  "roomCharge",
+  "status",
+  "total",
+] as const;
+
 export function openApiParameters(operation: {
   parameters: readonly { name: string; schema: Record<string, unknown> }[];
 }): Record<string, Record<string, unknown>> {

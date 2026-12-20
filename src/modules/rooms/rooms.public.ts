@@ -261,3 +261,81 @@ export async function hasRoomIntervalConflict(
   const rows = await listRoomBusyIntervalRows(tx, [roomId], interval, now, holdGraceMinutes);
   return rows.length > 0;
 }
+
+/**
+ * Half-open conflict check for a booking that is itself about to occupy the room: its own
+ * effective hold is not a conflict, every other booking or rental interval is.
+ */
+export async function hasRoomIntervalConflictExcludingBooking(
+  tx: Transaction,
+  roomId: number,
+  interval: TimeWindow,
+  excludeBookingId: number,
+  now: Date = new Date(),
+  holdGraceMinutes?: number,
+): Promise<boolean> {
+  const rows = await listRoomBusyIntervalRows(tx, [roomId], interval, now, holdGraceMinutes);
+  return rows.some(
+    (row) => !(row.kind === 'BOOKING' && row.bookingId === excludeBookingId),
+  );
+}
+
+/** Storage-backed conditions that decide whether a held booking may check in now. */
+export type RoomCheckInState = {
+  roomExists: boolean;
+  roomServiceable: boolean;
+  hasActiveRental: boolean;
+  hasUnreadyRental: boolean;
+  /** Effective busy intervals of the room intersecting the queried interval. */
+  busyIntervals: RoomBusyIntervalRow[];
+};
+
+/**
+ * Reads the serviceability, current-stay, and busy-interval state of several rooms in one pass
+ * inside the caller transaction, without writing or locking. Rooms without a stored row are
+ * reported as missing instead of being silently dropped.
+ */
+export async function readRoomCheckInStates(
+  tx: Transaction,
+  roomIds: readonly number[],
+  interval: TimeWindow,
+  now: Date = new Date(),
+  holdGraceMinutes?: number,
+): Promise<Map<number, RoomCheckInState>> {
+  const ids = [...new Set(roomIds)];
+  const states = new Map<number, RoomCheckInState>();
+  if (ids.length === 0) return states;
+
+  const rooms = await tx.studyRoom.findMany({
+    where: { id: { in: ids } },
+    select: { id: true, status: true, deletedAt: true },
+  });
+  const rentals = await tx.roomRental.findMany({
+    where: {
+      roomId: { in: ids },
+      OR: [{ checkedOutAt: null }, { readyConfirmedAt: null }],
+    },
+    select: { roomId: true, checkedOutAt: true },
+  });
+  const busyRows = await listRoomBusyIntervalRows(
+    tx,
+    ids,
+    interval,
+    now,
+    holdGraceMinutes,
+  );
+
+  for (const id of ids) {
+    const room = rooms.find((row) => row.id === id);
+    const roomRentals = rentals.filter((row) => row.roomId === id);
+    states.set(id, {
+      roomExists: room !== undefined,
+      roomServiceable:
+        room !== undefined && room.deletedAt === null && room.status === 'ACTIVE',
+      hasActiveRental: roomRentals.some((row) => row.checkedOutAt === null),
+      hasUnreadyRental: roomRentals.some((row) => row.checkedOutAt !== null),
+      busyIntervals: busyRows.filter((row) => row.roomId === id),
+    });
+  }
+  return states;
+}

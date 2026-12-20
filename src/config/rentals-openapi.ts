@@ -1,5 +1,6 @@
 import { MAX_SIGNED_INT } from "../common/constants/database-limits.constants.ts";
 import { RENTALS_MANAGE_PERMISSION } from "../modules/rentals/rentals.constants.ts";
+import { walkInCheckIn } from "../modules/rentals/rentals.check-in.schema.ts";
 import { roomRentalDto } from "../modules/rentals/rentals.schema.ts";
 import { errorResponses, jsonContent } from "./openapi-helpers.ts";
 
@@ -21,7 +22,44 @@ const rentalDetailErrorDescriptions: Readonly<Record<number, string>> = {
   500: "Internal server error (INTERNAL_ERROR).",
 };
 
+const walkInErrorDescriptions: Readonly<Record<number, string>> = {
+  400: "Invalid body (INVALID_INPUT), or an expected checkout that is not strictly after now, not on the 30-minute grid, or outside today's 07:00-23:00 opening hours (INVALID_TIME_RANGE).",
+  401: "Authentication session required or expired (SESSION_REQUIRED).",
+  403: `Foreign origin (ORIGIN_REJECTED), or missing ${RENTALS_MANAGE_PERMISSION} permission (FORBIDDEN).`,
+  404: "Study room not found or already soft-deleted (ROOM_NOT_FOUND).",
+  409: "No open cashier shift (SHIFT_NOT_OPEN), an active rental still in the room (ROOM_OCCUPIED), a checked-out stay not yet confirmed ready (ROOM_NOT_READY), a guest count above room capacity (ROOM_CAPACITY_EXCEEDED), or an overlapping booking or rental (SLOT_CONFLICT).",
+  422: "Study room is not ACTIVE, for example in maintenance (ROOM_UNAVAILABLE).",
+  500: "Internal server error (INTERNAL_ERROR).",
+};
+
 export const rentalPaths = {
+  "/api/v1/room-rentals": {
+    post: {
+      tags: ["Rentals"],
+      summary: "Start a walk-in study-room rental",
+      description:
+        `Starts a study-room stay without a booking. The server records its own check-in instant and snapshots the room's ` +
+        `\`hourlyRate\`, \`minimumDurationMinutes\`, and effective rounding step; later room or policy edits never change this stay. ` +
+        `The contact name and phone are required, the guest count must fit the room capacity, and \`expectedCheckoutAt\` must be ` +
+        `strictly after now, on the 30-minute grid, and no later than today's 23:00 Asia/Ho_Chi_Minh closing time while the cafe is open. ` +
+        `The room must be \`ACTIVE\` with no active or unready stay and a free schedule over \`[now, expectedCheckoutAt)\`; the same-guest ` +
+        `booking rule does not apply. Requires an open cashier shift and ${RENTALS_MANAGE_PERMISSION}. No order is created at check-in; ` +
+        `ordering, transfer, and checkout open the room-charge order later. A foreign origin is rejected with 403 ORIGIN_REJECTED.`,
+      security: [{ staffCookie: [] }],
+      requestBody: {
+        required: true,
+        content: jsonContent(walkInCheckIn, "input"),
+      },
+      responses: {
+        "201": {
+          description:
+            "The created IN_USE rental with its snapshot and server-computed check-in instant.",
+          content: jsonContent(roomRentalOutput),
+        },
+        ...errorResponses([400, 401, 403, 404, 409, 422, 500], walkInErrorDescriptions),
+      },
+    },
+  },
   "/api/v1/room-rentals/{id}": {
     get: {
       tags: ["Rentals"],

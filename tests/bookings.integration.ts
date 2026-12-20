@@ -1044,9 +1044,10 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
     phone: '84900000060',
     contactName: 'Inside Grace Guest',
   });
+  // The hold is inside its window on a free room, so check-in is offered as well.
   assert.deepEqual(
     (await readBooking(salesSession.cookie, insideGraceHold.id)).body.allowedActions,
-    ['CANCEL'],
+    ['CHECK_IN', 'CANCEL'],
   );
   const earlyNoShow = await markStaffNoShow(salesSession.cookie, insideGraceHold.id);
   assert.equal(earlyNoShow.status, 409);
@@ -1129,9 +1130,10 @@ test('staff assisted study-room booking on isolated MySQL', async (context) => {
     update: { value: '120' },
   });
   try {
+    // With a 120-minute grace the start is back inside the check-in window, so CHECK_IN returns.
     assert.deepEqual(
       (await readBooking(salesSession.cookie, configuredHold.id)).body.allowedActions,
-      ['CANCEL'],
+      ['CHECK_IN', 'CANCEL'],
     );
     const graceRefused = await markStaffNoShow(salesSession.cookie, configuredHold.id);
     assert.equal(graceRefused.status, 409);

@@ -35,3 +35,19 @@ export const RENTAL_ALLOWED_ACTIONS = [
   "CONFIRM_READY",
 ] as const;
 export type RentalAllowedAction = (typeof RENTAL_ALLOWED_ACTIONS)[number];
+
+/** Minutes before the booked start when a held booking may already be checked in. */
+export const CHECK_IN_EARLY_MINUTES = 15;
+
+/**
+ * Why a `HELD` booking cannot be checked in now, in the order the server reports them:
+ * the check-in window first, then the room state, then the schedule.
+ */
+export const BOOKING_CHECK_IN_BLOCKERS = [
+  "TOO_EARLY",
+  "ROOM_UNAVAILABLE",
+  "ROOM_OCCUPIED",
+  "ROOM_NOT_READY",
+  "SLOT_CONFLICT",
+] as const;
+export type BookingCheckInBlocker = (typeof BOOKING_CHECK_IN_BLOCKERS)[number];

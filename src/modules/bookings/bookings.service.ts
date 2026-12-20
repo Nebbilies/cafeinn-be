@@ -3,6 +3,7 @@ import { pageResult } from '../../common/pagination.ts';
 import { transaction, type Transaction } from '../../database/transaction.ts';
 import { authorizeAnyOf } from '../auth/auth.service.ts';
 import { roomWindowInterval } from '../rooms/rooms.public.ts';
+import { readBookingCheckInViews } from '../rentals/rentals.check-in.view.ts';
 import { BOOKING_STAFF_PERMISSIONS } from './bookings.constants.ts';
 import { createHeldRoomBooking } from './bookings.creation.ts';
 import {
@@ -71,8 +72,9 @@ export function listStaffRoomBookings(
     await authorizeAnyOf(tx, token, BOOKING_STAFF_PERMISSIONS);
     const clock = await bookingViewClock(tx);
     const { rows, totalItems } = await listRoomBookingCalendarPage(tx, query);
+    const checkInViews = await readBookingCheckInViews(tx, rows, clock);
     return pageResult(
-      rows.map((row) => roomBookingCalendarView(row, clock)),
+      rows.map((row) => roomBookingCalendarView(row, { ...clock, checkInViews })),
       query,
       totalItems,
     );
@@ -81,7 +83,8 @@ export function listStaffRoomBookings(
 
 /**
  * Reads one booking with its representative contact and occupying room for the staff calendar.
- * Authorization runs first, so an unauthorized caller cannot probe booking IDs.
+ * Authorization runs first, so an unauthorized caller cannot probe booking IDs. The additive
+ * `checkInBlocker`, `rental`, and `CHECK_IN` eligibility are derived from the same transaction.
  */
 export function staffRoomBookingDetail(token: string, id: number) {
   return transaction(async (tx) => {
@@ -89,7 +92,8 @@ export function staffRoomBookingDetail(token: string, id: number) {
     const clock = await bookingViewClock(tx);
     const booking = await findRoomBookingCalendarRow(tx, id);
     if (!booking) throw new ApiError(404, 'BOOKING_NOT_FOUND');
-    return roomBookingCalendarView(booking, clock);
+    const checkInViews = await readBookingCheckInViews(tx, [booking], clock);
+    return roomBookingCalendarView(booking, { ...clock, checkInViews });
   });
 }
 
@@ -151,5 +155,6 @@ async function staffBookingActionView(
   const clock = await bookingViewClock(tx);
   const booking = await findRoomBookingCalendarRow(tx, id);
   if (!booking) throw new ApiError(404, 'BOOKING_NOT_FOUND');
-  return roomBookingCalendarView(booking, clock);
+  const checkInViews = await readBookingCheckInViews(tx, [booking], clock);
+  return roomBookingCalendarView(booking, { ...clock, checkInViews });
 }

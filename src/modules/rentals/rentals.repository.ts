@@ -220,3 +220,33 @@ export async function findRentalDetailWithChain(
       : null;
   return { rental, chainIds, movedFromRentalId, movedToRentalId };
 }
+
+/** One rental of a booking as the booking view shows it. */
+export type BookingRentalRow = {
+  id: number;
+  roomBookingId: number | null;
+  checkedOutAt: Date | null;
+  readyConfirmedAt: Date | null;
+};
+
+/**
+ * Rentals of the requested bookings, newest ID first, so the first row per booking is its
+ * latest rental (a transfer appends a rental to the same booking).
+ */
+export function listLatestRentalsForBookings(
+  tx: Transaction,
+  bookingIds: readonly number[],
+): Promise<BookingRentalRow[]> {
+  const ids = [...new Set(bookingIds)];
+  if (ids.length === 0) return Promise.resolve([]);
+  return tx.roomRental.findMany({
+    where: { roomBookingId: { in: ids } },
+    orderBy: [{ roomBookingId: "asc" }, { id: "desc" }],
+    select: {
+      id: true,
+      roomBookingId: true,
+      checkedOutAt: true,
+      readyConfirmedAt: true,
+    },
+  });
+}

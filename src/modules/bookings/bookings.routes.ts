@@ -1,6 +1,8 @@
 import { Router } from 'express';
 import { createErrorHandler } from '../../common/middleware/error-handler.ts';
 import { requireToken } from '../auth/auth-cookie.ts';
+import { bookingCheckIn } from '../rentals/rentals.check-in.schema.ts';
+import { checkInRoomBooking } from '../rentals/rentals.check-in.service.ts';
 import {
   bookingId,
   listStaffBookingsQuery,
@@ -35,6 +37,12 @@ const bookingErrors = createErrorHandler({
   BOOKING_NOT_FOUND: 'The room booking was not found.',
   BOOKING_NOT_CANCELLABLE:
     'This booking can no longer be cancelled or marked no-show: it is checked in, already settled, or still inside its hold grace.',
+  CHECK_IN_NOT_ALLOWED:
+    'This booking cannot be checked in now: it is not held, or the current time is outside its check-in window.',
+  SHIFT_NOT_OPEN: 'Open a cashier shift before checking a guest in.',
+  ROOM_OCCUPIED: 'Another guest is still using this study room.',
+  ROOM_NOT_READY: 'This study room has not been confirmed ready yet.',
+  SLOT_CONFLICT: 'The study room is already booked in that interval.',
 });
 
 export function bookingRoutes() {
@@ -81,6 +89,17 @@ export function bookingRoutes() {
         bookingId.parse(req.params.bookingId),
       ),
     );
+  });
+  router.post('/:bookingId/check-in', async (req, res) => {
+    res
+      .status(201)
+      .json(
+        await checkInRoomBooking(
+          requireToken(req),
+          bookingId.parse(req.params.bookingId),
+          bookingCheckIn.parse(req.body),
+        ),
+      );
   });
   router.use(bookingErrors);
   return router;
