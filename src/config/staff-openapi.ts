@@ -9,6 +9,9 @@ const identity = z.object({
   roles: z.array(z.string()),
   permissions: z.array(z.string()),
 });
+const staffSession = identity.extend({
+  sessionId: z.uuid().describe('Identifier of the authenticated cookie session.'),
+});
 const employee = identity.omit({ permissions: true }).extend({
   username: z.string(),
   email: z.email(),
@@ -68,13 +71,13 @@ export const staffPaths = {
   '/api/v1/auth/login': {
     post: operation('Sign in and issue a session cookie', {
       input: loginBody,
-      output: identity,
+      output: staffSession,
       errors: [400, 401, 403, 429],
     }),
   },
   '/api/v1/auth/session': {
     get: operation('Read current identity and permissions', {
-      output: identity,
+      output: staffSession,
       secured: true,
       errors: [401],
     }),

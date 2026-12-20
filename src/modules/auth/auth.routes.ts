@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { rateLimit } from '../../common/middleware/rate-limit.ts';
 import { loginBody, requestBody, resetBody } from './auth.schema.ts';
-import { absoluteMs, authorize, login, logout } from './auth.service.ts';
+import { absoluteMs, getStaffSession, login, logout } from './auth.service.ts';
 import { transaction } from '../../database/transaction.ts';
 import { cookieName, requireToken, sessionToken } from './auth-cookie.ts';
 import { requestRecovery, resetPassword } from './recovery.service.ts';
@@ -16,7 +16,7 @@ export function authRoutes(secure: boolean) {
   });
   router.get('/session', async (req, res) => {
     const token = requireToken(req);
-    res.json(await transaction((tx) => authorize(tx, token)));
+    res.json(await transaction((tx) => getStaffSession(tx, token)));
   });
   router.post('/logout', async (req, res) => {
     await logout(sessionToken(req));

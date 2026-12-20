@@ -11,7 +11,7 @@ import {
 import { BookingTermsChanged } from "./event-reservations.policy.ts";
 import {
   bookingReference, guestLookup, managementConfirmation, onlineCreation, staffCancellation,
-  staffCreation, staffLookup, verificationRequest,
+  staffBookingReference, staffCreation, staffLookup, verificationRequest,
 } from "./event-reservations.schema.ts";
 import {
   cancelEventBooking, createOnlineBooking, createStaffBooking, getBookingTerms,
@@ -34,6 +34,7 @@ function staff(request: Request) {
 const bookingErrors = createErrorHandler({
   INVALID_INPUT: "Check the event, booking reference, and submitted fields.",
   SESSION_REQUIRED: "Sign in as staff to manage event bookings.",
+  STAFF_SESSION_CHANGED: "Your staff session changed. Review the booking again.",
   FORBIDDEN: "Your staff account does not have permission to manage event bookings.",
   PROGRAM_NOT_FOUND: "The program was not found.",
   AREA_NOT_FOUND: "The event venue was not found.",
@@ -105,11 +106,13 @@ export function staffEventBookingRoutes(mailer: BookingMailer = sendMail) {
   });
   router.post("/cancel", async (req, res) => {
     const actor = staff(req);
-    const { bookingCode, reason } = staffCancellation.parse(req.body);
-    res.json(await cancelEventBooking(actor, bookingCode, reason));
+    const { bookingCode, reason, expectedSessionId } = staffCancellation.parse(req.body);
+    res.json(await cancelEventBooking({ ...actor, expectedSessionId }, bookingCode, reason));
   });
   router.post("/resend", rateLimit(BOOKING_REQUESTS_PER_MINUTE.staffResend), async (req, res) => {
-    res.json(await resendEventConfirmation(staff(req), bookingReference.parse(req.body).bookingCode, mailer));
+    const actor = staff(req);
+    const { bookingCode, expectedSessionId } = staffBookingReference.parse(req.body);
+    res.json(await resendEventConfirmation({ ...actor, expectedSessionId }, bookingCode, mailer));
   });
   router.use(eventBookingErrorHandler);
   return router;
