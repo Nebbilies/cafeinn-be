@@ -5,6 +5,12 @@ import { walkInCheckIn } from "./rentals.check-in.schema.ts";
 import { startWalkInRental } from "./rentals.check-in.service.ts";
 import { roomRentalExtension } from "./rentals.extend.schema.ts";
 import { extendActiveRental } from "./rentals.extend.service.ts";
+import { moveRentalInput } from "./rentals.move.schema.ts";
+import {
+  moveRoomRental,
+  MoveTargetUnavailableError,
+  readMoveOptions,
+} from "./rentals.move.service.ts";
 import { rentalId } from "./rentals.schema.ts";
 import { readRoomRentalDetail } from "./rentals.service.ts";
 
@@ -29,6 +35,33 @@ rentalRoutes.post("/", async (req, res) => {
     .json(
       await startWalkInRental(requireToken(req), walkInCheckIn.parse(req.body)),
     );
+});
+
+rentalRoutes.get("/:id/move-options", async (req, res) => {
+  res.json(
+    await readMoveOptions(requireToken(req), rentalId.parse(req.params.id)),
+  );
+});
+
+rentalRoutes.post("/:id/move", async (req, res) => {
+  const token = requireToken(req);
+  const id = rentalId.parse(req.params.id);
+  const body = moveRentalInput.parse(req.body ?? {});
+  try {
+    res.json(await moveRoomRental(token, id, body));
+  } catch (error) {
+    if (error instanceof MoveTargetUnavailableError) {
+      res.status(error.status).json({
+        error: {
+          code: error.code,
+          message: error.message,
+          reason: error.reason,
+        },
+      });
+      return;
+    }
+    throw error;
+  }
 });
 
 rentalRoutes.get("/:id", async (req, res) => {

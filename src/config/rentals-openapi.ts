@@ -1,11 +1,24 @@
+import { z } from "zod";
 import { MAX_SIGNED_INT } from "../common/constants/database-limits.constants.ts";
 import { RENTALS_MANAGE_PERMISSION } from "../modules/rentals/rentals.constants.ts";
 import { walkInCheckIn } from "../modules/rentals/rentals.check-in.schema.ts";
 import { roomRentalExtension } from "../modules/rentals/rentals.extend.schema.ts";
+import {
+  MOVE_TARGET_REASONS,
+  moveOptionsDto,
+  moveRentalInput,
+  moveRentalResultDto,
+} from "../modules/rentals/rentals.move.schema.ts";
 import { roomRentalDto } from "../modules/rentals/rentals.schema.ts";
-import { errorResponses, jsonContent } from "./openapi-helpers.ts";
+import { errorResponse, errorResponses, jsonContent } from "./openapi-helpers.ts";
 
 export const roomRentalOutput = roomRentalDto;
+
+const moveTargetErrorResponse = z.object({
+  error: errorResponse.shape.error.extend({
+    reason: z.enum(MOVE_TARGET_REASONS).optional(),
+  }),
+});
 
 const rentalIdParameter = {
   in: "path",
@@ -46,6 +59,20 @@ const rentalExtensionErrorDescriptions: Readonly<Record<number, string>> = {
   409:
     "The rental is already checked out or completed (RENTAL_NOT_IN_USE), or the new interval " +
     "overlaps a held booking or another rental on the room (SLOT_CONFLICT).",
+  500: "Internal server error (INTERNAL_ERROR).",
+};
+
+const moveOptionsErrorDescriptions: Readonly<Record<number, string>> = {
+  ...rentalDetailErrorDescriptions,
+  409: "Rental is not in use (RENTAL_NOT_IN_USE).",
+};
+
+const moveRentalErrorDescriptions: Readonly<Record<number, string>> = {
+  400: "Invalid rental identifier, invalid body, same-room target (INVALID_INPUT), or new expected checkout past 23:00 closing time (INVALID_TIME_RANGE).",
+  401: "Authentication session required or expired (SESSION_REQUIRED).",
+  403: `Foreign write origin (ORIGIN_REJECTED) or missing ${RENTALS_MANAGE_PERMISSION} permission (FORBIDDEN).`,
+  404: "Study-room rental not found (RENTAL_NOT_FOUND).",
+  409: "Rental is not in use (RENTAL_NOT_IN_USE), transfer target is unavailable (MOVE_TARGET_UNAVAILABLE with error.reason), transfer timestamp is not after check-in (CHECKOUT_FAILED), no cashier shift is open when creating a new order (SHIFT_NOT_OPEN), or concurrent transfer chain changed repeatedly (RENTAL_TRANSFER_CHANGED).",
   500: "Internal server error (INTERNAL_ERROR).",
 };
 
@@ -122,6 +149,55 @@ export const rentalPaths = {
           content: jsonContent(roomRentalOutput),
         },
         ...errorResponses([400, 401, 403, 404, 409, 500], rentalExtensionErrorDescriptions),
+      },
+    },
+  },
+  "/api/v1/room-rentals/{id}/move-options": {
+    get: {
+      tags: ["Rentals"],
+      summary: "List room transfer options",
+      description:
+        `Lists every other non-deleted study room with availability and blocker reason ` +
+        `(\`ROOM_UNAVAILABLE\`, \`ROOM_OCCUPIED\`, \`ROOM_NOT_READY\`, \`CAPACITY_EXCEEDED\`, \`SLOT_CONFLICT\`, or \`null\`) ` +
+        `plus \`currentCharge\` (the current rental's no-minimum transfer charge at server time, or \`0\` if \`now <= checkedInAt\`). ` +
+        `Requires ${RENTALS_MANAGE_PERMISSION}.`,
+      security: [{ staffCookie: [] }],
+      parameters: [rentalIdParameter],
+      responses: {
+        "200": {
+          description: "Transfer candidate rooms and current transfer charge.",
+          content: jsonContent(moveOptionsDto),
+        },
+        ...errorResponses([400, 401, 403, 404, 409, 500], moveOptionsErrorDescriptions),
+      },
+    },
+  },
+  "/api/v1/room-rentals/{id}/move": {
+    post: {
+      tags: ["Rentals"],
+      summary: "Transfer an active study-room rental",
+      description:
+        `Atomically ends an \`IN_USE\` rental at server time \`t\` without applying the minimum duration, ` +
+        `attaches/recalculates the shared room-charge order (requiring an open cashier shift only when creating a new order), ` +
+        `starts a replacement \`IN_USE\` rental in the target room with carried-over pricing and remaining minimum, ` +
+        `and records \`ROOM_MOVED\`. The old rental returns as \`CHECKED_OUT\` with \`endReason: MOVED\`, empty \`readyBlockers\`, ` +
+        `and \`CONFIRM_READY\` allowed immediately. Requires ${RENTALS_MANAGE_PERMISSION}.`,
+      security: [{ staffCookie: [] }],
+      parameters: [rentalIdParameter],
+      requestBody: {
+        required: true,
+        content: jsonContent(moveRentalInput, "input"),
+      },
+      responses: {
+        "200": {
+          description: "Ended source rental and newly started target rental.",
+          content: jsonContent(moveRentalResultDto),
+        },
+        ...errorResponses([400, 401, 403, 404, 500], moveRentalErrorDescriptions),
+        "409": {
+          description: moveRentalErrorDescriptions[409],
+          content: jsonContent(moveTargetErrorResponse),
+        },
       },
     },
   },
