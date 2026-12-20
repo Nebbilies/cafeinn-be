@@ -57,6 +57,7 @@ test("MySQL lock retries recognize the driver adapter error and reject unrelated
 
   assert.equal(isMysqlLockConflict(rawError("1205")), true);
   assert.equal(isMysqlLockConflict(rawError("1213")), true);
+  assert.equal(isMysqlLockConflict(rawError("3572")), true);
   assert.equal(isMysqlLockConflict(prismaError("P2034")), true);
   assert.equal(isMysqlLockConflict(rawError("1064")), false);
   assert.equal(isMysqlLockConflict(prismaError("P2010")), false);
@@ -143,6 +144,18 @@ test("event booking routes enforce origin, guest access, strict input, staff ses
   const guestCreate = "/api/v1/public/programs/12/bookings";
   const staffCases = ["", "/lookup", "/cancel", "/resend"].map((suffix) => ["POST", staff + suffix] as const);
   await expectStaffSessionRequired(base, staffCases, "Sign in as staff to manage event bookings.");
+  const bookingCode = "SK-000001";
+  const staffBodies = [
+    { contactName: "Guest", phone: "0901234567", guestCount: 1, termsToken: "a".repeat(64), guestConfirmed: true },
+    { search: { by: "CODE", value: bookingCode } },
+    { bookingCode, reason: "Customer request" },
+    { bookingCode },
+  ];
+  await Promise.all(staffCases.map(([, path], index) => {
+    const body = staffBodies[index];
+    return expectInvalidBodies(base, "POST", path, [body, { ...body, expectedSessionId: "invalid" }],
+      "cafeinn_session=" + "a".repeat(64));
+  }));
   await expectForeignOriginRejected(base, [
     ...staffCases, ["POST", guestCreate], ["POST", publicRoot + "/verification/request"],
     ["POST", publicRoot + "/lookup"], ["POST", publicRoot + "/cancel"], ["POST", publicRoot + "/resend"],
@@ -161,6 +174,13 @@ test("event booking routes enforce origin, guest access, strict input, staff ses
 
   const docs = await (await fetch(base + "/api-docs.json")).json();
   const staffOperation = openApiStaffOnlyOperations(docs, "/api/v1/programs/{programId}/bookings", ["post"]).post;
+  for (const suffix of ["", "/lookup", "/cancel", "/resend"]) {
+    const operation = docs.paths["/api/v1/programs/{programId}/bookings" + suffix].post;
+    const input = operation.requestBody.content["application/json"].schema;
+    assert.ok(input.required.includes("expectedSessionId"), suffix);
+    assert.equal(input.properties.expectedSessionId.format, "uuid", suffix);
+    assert.match(operation.responses["409"].description, /STAFF_SESSION_CHANGED/, suffix);
+  }
   const guestOperation = docs.paths[publicRoot + "/cancel"].post;
   const onlineReceipt = docs.paths["/api/v1/public/programs/{programId}/bookings"].post
     .responses["201"].content["application/json"].schema;
@@ -171,6 +191,8 @@ test("event booking routes enforce origin, guest access, strict input, staff ses
     const item = docs.paths[path].post.responses["200"].content["application/json"].schema.properties.items.items;
     assert.ok(item.required.includes("deliveryStatus"));
     assert.ok(item.properties.deliveryStatus.nullable);
+    assert.ok(item.required.includes("cancelledByEvent"));
+    assert.equal(item.properties.cancelledByEvent.type, "boolean");
   }
   assert.deepEqual(guestOperation.security, [{ eventBookingBearer: [] }]);
   assert.ok(staffOperation.responses["201"].content["application/json"].schema);

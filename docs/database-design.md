@@ -100,6 +100,8 @@ Surrogate primary keys become `id`. Foreign keys name the referenced entity and 
 | KHOAN_CHI_PHI | expense_entries | ExpenseEntry |
 | BAO_CAO_LOI_NHUAN | profit_reports | ProfitReport |
 | CHI_TIEU_BAO_CAO | profit_report_lines | ProfitReportLine |
+| (added) | cashier_shift_write_locks | CashierShiftWriteLock |
+| (added) | shift_cash_movements | ShiftCashMovement |
 
 Examples of column names to use consistently:
 
@@ -301,6 +303,16 @@ Author review completed on 2026-11-11. The proposal was checked against the supp
 - Framework approval gates, local-only preparation, repository independence, and the lack of real database verification are explicit.
 
 The author review concerns design consistency. The user subsequently approved Phase 2 on 2026-11-11. Neither review establishes that the future migration has executed successfully.
+
+## Cashier shift drawer extension (2026-12-17)
+
+Migration `202612170001_cashier_shift_open` is additive. It leaves every existing `cashier_shifts` column, key, and link unchanged.
+
+- `cashier_shift_write_locks` is a single-row InnoDB sentinel with a `TINYINT UNSIGNED` primary key seeded with `1`. Shift open and close lock it with a transaction-scoped `FOR UPDATE`-family row lock instead of a session-scoped `GET_LOCK()`, so both engines release it on commit, rollback, timeout, or connection loss. A nullable unique `cashier_shifts.previous_shift_id` alone cannot serialize the first shift, because MySQL permits multiple `NULL` values in a unique index.
+- `shift_cash_movements` stores non-sales drawer cash movements (`CASH_IN` / `CASH_OUT`) with an unsigned integer `amount`, a `VARCHAR(255)` reason, the recording employee, and the owning shift. It is separate from sales collections and from period `expense_entries`. Foreign keys to `cashier_shifts` and `employees` use `RESTRICT`; the shift and employee columns are indexed.
+- The `audit_logs.action` enum gains `SHIFT_CASH_MOVEMENT_RECORDED` in the same migration, so recording a movement needs no later schema change.
+
+Opening a shift stores its non-negative adjustment in the existing signed `opening_cash_adjustment` column. That column is the non-revenue record of the adjustment; no `shift_cash_movements` row is written at open, so expected cash cannot count the same adjustment twice.
 
 ## Technical references
 

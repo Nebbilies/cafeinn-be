@@ -27,6 +27,8 @@
     "test:bookings-online:db": "node --test tests/bookings-online.integration.ts",
     "test:bookings-customer:db": "node --test tests/bookings-customer.integration.ts",
     "test:tables:db": "node --test tests/tables.integration.ts",
+    "test:shifts:db": "node --test tests/shifts.integration.ts",
+    "test:orders:db": "node --test tests/orders.integration.ts",
     "db:validate": "prisma validate",
     "db:generate": "prisma generate"
   },

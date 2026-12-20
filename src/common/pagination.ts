@@ -55,7 +55,7 @@ export function pageResult<T>(
   };
 }
 
-export function paginatedResponse(item: z.ZodType) {
+export function paginatedResponse<T extends z.ZodType>(item: T) {
   return z.object({
     items: z.array(item),
     pagination: z.object({

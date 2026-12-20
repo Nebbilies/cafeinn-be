@@ -9,7 +9,9 @@ const identity = z.object({
   roles: z.array(z.string()),
   permissions: z.array(z.string()),
 });
-const staffSession = identity.extend({ sessionId: z.uuid() });
+const staffSession = identity.extend({
+  sessionId: z.uuid().describe('Identifier of the authenticated cookie session.'),
+});
 const employee = identity.omit({ permissions: true }).extend({
   username: z.string(),
   email: z.email(),

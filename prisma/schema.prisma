@@ -264,6 +264,12 @@ enum AuditAction {
   SHIFT_CLOSED
   RECORD_SOFT_DELETED
   RECORD_RESTORED
+  SHIFT_CASH_MOVEMENT_RECORDED
+}
+
+enum ShiftCashMovementKind {
+  CASH_IN
+  CASH_OUT
 }
 
 /// Source ERD: NHAN_VIEN
@@ -283,6 +289,7 @@ model Employee {
 
   profitReports  ProfitReport[]  @relation("ProfitReport_reviewerId")
   cashierShifts  CashierShift[]  @relation("CashierShift_employeeId")
+  shiftCashMovements ShiftCashMovement[] @relation("ShiftCashMovement_employeeId")
   employeeRoles  EmployeeRole[]  @relation("EmployeeRole_employeeId")
   auditLogs      AuditLog[]      @relation("AuditLog_employeeId")
   authSessions   AuthSession[]   @relation("AuthSession_employeeId")
@@ -856,6 +863,7 @@ model Order {
   eventSurcharges    EventSurcharge[]    @relation("EventSurcharge_orderId")
   roomRentals        RoomRental[]        @relation("RoomRental_roomChargeOrderId")
   paymentAllocations PaymentAllocation[] @relation("PaymentAllocation_orderId")
+  idempotencyKeys    OrderIdempotencyKey[] @relation("OrderIdempotencyKey_orderId")
 
   @@index([createdInShiftId, status])
   @@index([diningTableId, status])
@@ -883,6 +891,23 @@ model OrderItem {
   @@index([orderId])
   @@index([menuItemId])
   @@map("order_items")
+}
+
+/// Committed result of one client request, unique per operation scope.
+/// Duplicate submits resolve against the unique key instead of locking `CashierShift`.
+model OrderIdempotencyKey {
+  id                 Int      @id @default(autoincrement()) @db.Int
+  scope              String   @db.VarChar(64)
+  requestKey         String   @map("request_key") @db.VarChar(128)
+  requestFingerprint String   @map("request_fingerprint") @db.VarChar(64)
+  orderId            Int?     @map("order_id") @db.Int
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamp(3)
+
+  order Order? @relation("OrderIdempotencyKey_orderId", fields: [orderId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([scope, requestKey])
+  @@index([orderId])
+  @@map("order_idempotency_keys")
 }
 
 /// Source ERD: GIAO_DICH
@@ -997,9 +1022,37 @@ model CashierShift {
   nextShift           CashierShift?        @relation("CashierShift_previousShiftId")
   orders              Order[]              @relation("Order_createdInShiftId")
   paymentTransactions PaymentTransaction[] @relation("PaymentTransaction_receivedInShiftId")
+  cashMovements       ShiftCashMovement[]  @relation("ShiftCashMovement_shiftId")
 
   @@index([employeeId])
   @@map("cashier_shifts")
+}
+
+/// Serialization sentinel for cashier shift open and close.
+/// Single seeded row; transactions lock it with `FOR UPDATE`-family row locks.
+model CashierShiftWriteLock {
+  id Int @id @db.UnsignedTinyInt
+
+  @@map("cashier_shift_write_locks")
+}
+
+/// Non-sales drawer cash movement recorded while a shift is open.
+model ShiftCashMovement {
+  id         Int                   @id @default(autoincrement()) @db.Int
+  shiftId    Int                   @map("shift_id") @db.Int
+  kind       ShiftCashMovementKind
+  requestId  String?               @unique @map("request_id") @db.VarChar(36)
+  amount     Int                   @db.UnsignedInt
+  reason     String                @db.VarChar(255)
+  employeeId Int                   @map("employee_id") @db.Int
+  createdAt  DateTime              @default(now()) @map("created_at") @db.Timestamp(3)
+
+  shift    CashierShift @relation("ShiftCashMovement_shiftId", fields: [shiftId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  employee Employee     @relation("ShiftCashMovement_employeeId", fields: [employeeId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([shiftId])
+  @@index([employeeId])
+  @@map("shift_cash_movements")
 }
 
 /// Source ERD: KHOAN_CHI_PHI

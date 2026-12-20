@@ -15,6 +15,7 @@ import {
   guestLookup,
   managementConfirmation,
   onlineCreation,
+  staffBookingReference,
   staffCancellation,
   staffCreation,
   staffLookup,
@@ -52,6 +53,7 @@ const booking = z.strictObject({
   holdUntil: instant,
   cancellationDeadline: instant,
   createdAt: instant,
+  cancelledByEvent: z.boolean().describe("True when the event cancellation caused this booking to be cancelled."),
   canCancel: z.boolean(),
   cancellationReason: z.enum(CANCELLATION_BLOCKS).nullable(),
 });
@@ -179,6 +181,8 @@ const staffBookings = "/api/v1/programs/{programId}/bookings";
 const staff = { security: "staffCookie", scoped: true } as const;
 const guest = { security: "eventBookingBearer" } as const;
 const referenceExample = { bookingCode: "SK-000123" };
+const expectedSessionId = "61a47b10-6e86-4ac0-9125-b39d82920683";
+const staffSessionConflict = "STAFF_SESSION_CHANGED when expectedSessionId does not match the authenticated cookie session.";
 const email = "guest@example.com";
 const intentExample = {
   contactName: "Minh Nguyen",
@@ -312,9 +316,9 @@ export const eventReservationPaths = {
         ...staff,
         status: 201,
         input: staffCreation,
-        example: { ...intentExample, guestConfirmed: true },
+        example: { ...intentExample, guestConfirmed: true, expectedSessionId },
         errors: [404, 422],
-        conflict: createConflict,
+        conflict: staffSessionConflict + " " + createConflict,
         returnsTerms: true,
         description: "Requires events.manage.",
       },
@@ -328,13 +332,14 @@ export const eventReservationPaths = {
       {
         ...staff,
         input: staffLookup,
-        conflict: "STAFF_SESSION_CHANGED when the supplied expectedSessionId differs from the current login.",
         example: {
           search: { by: "CODE", value: referenceExample.bookingCode },
+          expectedSessionId,
           page: 1,
           pageSize: 10,
         },
         errors: [404],
+        conflict: staffSessionConflict,
         description:
           "Requires events.manage. Search an exact booking code, email, or phone.",
       },
@@ -351,9 +356,10 @@ export const eventReservationPaths = {
         example: {
           ...referenceExample,
           reason: "Customer requested cancellation.",
+          expectedSessionId,
         },
         errors: [404],
-        conflict: cancelConflict,
+        conflict: staffSessionConflict + " " + cancelConflict,
         description:
           "Requires events.manage. The group must have zero recorded arrivals.",
       },
@@ -366,10 +372,10 @@ export const eventReservationPaths = {
       delivery,
       {
         ...staff,
-        input: bookingReference,
-        example: referenceExample,
+        input: staffBookingReference,
+        example: { ...referenceExample, expectedSessionId },
         errors: [404, 429],
-        conflict: resendConflict,
+        conflict: staffSessionConflict + " " + resendConflict,
         description: "Requires events.manage.",
       },
     ),

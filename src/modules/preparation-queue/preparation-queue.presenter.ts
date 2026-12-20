@@ -1,7 +1,4 @@
-import {
-  ORDER_CODE_MIN_DIGITS,
-  ORDER_CODE_PREFIX,
-} from "./constants/preparation-queue.constants.ts";
+import { formatOrderCode } from "../../common/utils/order-code.ts";
 import type {
   PreparationOrderRecord,
   PreparationQueueRow,
@@ -78,8 +75,7 @@ export function presentPreparationDetail(
   }
   return {
     orderId: order.id,
-    code:
-      ORDER_CODE_PREFIX + String(order.id).padStart(ORDER_CODE_MIN_DIGITS, "0"),
+    code: formatOrderCode(order.id),
     serviceType: order.serviceType,
     status: order.status,
     location,
