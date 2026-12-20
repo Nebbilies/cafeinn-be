@@ -66,12 +66,15 @@ const roomReference = relatedId.optional();
 const roomMoveFields = {
   oldRentalId: roomReference,
   newRentalId: roomReference,
+  oldRoomId: roomReference,
+  newRoomId: roomReference,
   orderId: roomReference,
   from_rental_id: roomReference,
   to_rental_id: roomReference,
   from_room_id: roomReference,
   to_room_id: roomReference,
   order_id: roomReference,
+  reason: z.string().max(255).optional(),
 };
 
 export const auditRoomExtendedDetails = auditSafeDetails.extend(roomExtensionFields);
