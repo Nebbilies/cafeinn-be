@@ -524,7 +524,10 @@ export async function findReconciliationPage(
   tx: Transaction,
   query: { page: number; pageSize: number },
 ) {
-  const where = { status: "RECONCILIATION_REQUIRED" as const };
+  const where = {
+    kind: "COLLECTION" as const,
+    status: "RECONCILIATION_REQUIRED" as const,
+  };
   const rows = await tx.paymentTransaction.findMany({
     where,
     select: reconciliationItemFields,
@@ -534,6 +537,13 @@ export async function findReconciliationPage(
   });
   const count = await tx.paymentTransaction.count({ where });
   return { rows, count };
+}
+
+export function countTransactionAllocations(
+  tx: Transaction,
+  transactionId: number,
+): Promise<number> {
+  return tx.paymentAllocation.count({ where: { transactionId } });
 }
 
 export function findEventSurchargeOrderIds(

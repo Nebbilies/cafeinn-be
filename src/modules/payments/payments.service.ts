@@ -34,6 +34,7 @@ import {
 } from "./payment-webhook.ts";
 import {
   confirmQrIntentRow,
+  countTransactionAllocations,
   createCashCollectionRow,
   createQrIntentRow,
   createReconciliationTransactionRow,
@@ -950,9 +951,12 @@ async function handleMatchedIntentInTransaction(
   }
   const receivedInShiftId = openShiftId ?? lockedIntent.receivedInShiftId;
   if (receivedInShiftId === null) {
-    throw new Error(
-      `Pending QR intent ${lockedIntent.id} is missing receivedInShiftId.`,
-    );
+    return recordWebhookReconciliation(tx, context, {
+      receivedInShiftId: null,
+      targetOrderId: orderId,
+      reasonCode: "POST_CONFIRMATION_UPDATE_FAILED",
+      note: `Pending QR intent #${lockedIntent.id} has no receiving shift recorded.`,
+    });
   }
   const allocations = buildWebhookAllocations(
     orderId,
@@ -1371,6 +1375,9 @@ export function reconcilePaymentTransaction(
       lockedTransaction.kind !== "COLLECTION" ||
       lockedTransaction.status !== "RECONCILIATION_REQUIRED"
     ) {
+      throw new ApiError(409, "PAYMENT_NOT_RECONCILABLE");
+    }
+    if ((await countTransactionAllocations(tx, transactionId)) > 0) {
       throw new ApiError(409, "PAYMENT_NOT_RECONCILABLE");
     }
     const shiftId = resolveReconciliationShiftId(

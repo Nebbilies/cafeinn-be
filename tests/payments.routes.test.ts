@@ -1114,6 +1114,7 @@ test("reconciliation list authorizes refunds.approve or reports.read and reads o
     totalPages: 1,
   });
   assert.deepEqual(approverState.listArgs?.where, {
+    kind: "COLLECTION",
     status: "RECONCILIATION_REQUIRED",
   });
   assert.deepEqual(approverState.listArgs?.orderBy, [
@@ -1123,6 +1124,7 @@ test("reconciliation list authorizes refunds.approve or reports.read and reads o
   assert.equal(approverState.listArgs?.skip, 0);
   assert.equal(approverState.listArgs?.take, 10);
   assert.deepEqual(approverState.countArgs?.where, {
+    kind: "COLLECTION",
     status: "RECONCILIATION_REQUIRED",
   });
   assert.deepEqual(approverState.isolationLevels, [

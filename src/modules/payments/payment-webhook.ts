@@ -27,7 +27,11 @@ export const sePayWebhookPayloadSchema = z.object({
   transferType: z.string().min(1),
   transferAmount: z.int().positive().max(MAX_UNSIGNED_INT),
   code: z.string().nullable().optional(),
-  content: z.string().default(""),
+  content: z
+    .string()
+    .nullable()
+    .optional()
+    .transform((value) => value ?? ""),
 });
 
 export type SePayWebhookPayload = z.infer<typeof sePayWebhookPayloadSchema>;
