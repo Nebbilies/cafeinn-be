@@ -24,9 +24,11 @@ export const MAX_BOOKING_PHONE_INPUT_LENGTH = 32;
 
 /**
  * Actions the staff calendar may offer for one booking. The server derives them from the booking's
- * stored status and the configured hold grace; the frontend never computes eligibility itself.
+ * stored status, the configured hold grace, and the room's current state; the frontend never
+ * computes eligibility itself. `CHECK_IN` is only offered while the booking is held inside its
+ * check-in window and nothing blocks the room.
  */
-export const BOOKING_STAFF_ACTIONS = ['CANCEL', 'MARK_NO_SHOW'] as const;
+export const BOOKING_STAFF_ACTIONS = ['CHECK_IN', 'CANCEL', 'MARK_NO_SHOW'] as const;
 export type BookingStaffAction = (typeof BOOKING_STAFF_ACTIONS)[number];
 
 /**

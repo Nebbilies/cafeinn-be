@@ -58,6 +58,7 @@ const roomExtensionFields = {
   newExpectedCheckout: instant.optional(),
   previous_expected_checkout_at: instant.optional(),
   expected_checkout_at: instant.optional(),
+  reason: z.string().max(255).optional(),
 };
 
 const relatedId = z.int().positive().max(MAX_SIGNED_INT);
@@ -71,6 +72,7 @@ const roomMoveFields = {
   from_room_id: roomReference,
   to_room_id: roomReference,
   order_id: roomReference,
+  reason: z.string().max(255).optional(),
 };
 
 export const auditRoomExtendedDetails = auditSafeDetails.extend(roomExtensionFields);

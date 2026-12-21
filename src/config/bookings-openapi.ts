@@ -42,12 +42,18 @@ import {
   staffAssistedBooking,
   staffBookingCancellation,
 } from '../modules/bookings/bookings.schema.ts';
+import {
+  BOOKING_CHECK_IN_BLOCKERS,
+  ROOM_RENTAL_STATUSES,
+} from '../modules/rentals/rentals.constants.ts';
+import { bookingCheckIn } from '../modules/rentals/rentals.check-in.schema.ts';
 import { roomEstimateOutput } from './rooms-openapi.ts';
 import {
   errorResponses,
   jsonContent,
   queryParameters,
 } from './openapi-helpers.ts';
+import { roomRentalOutput } from './rentals-openapi.ts';
 
 /** The staff calendar shape served by the list and detail endpoints. */
 const bookingCalendarOutput = z.object({
@@ -68,7 +74,19 @@ const bookingCalendarOutput = z.object({
   allowedActions: z
     .array(z.enum(BOOKING_STAFF_ACTIONS))
     .describe(
-      'Staff actions the server would accept right now. `CANCEL` needs a HELD booking; `MARK_NO_SHOW` needs a HELD booking whose start plus the configured hold grace has elapsed. The frontend never derives eligibility itself.',
+      'Staff actions the server would accept right now. `CHECK_IN` needs a HELD booking inside its check-in window with nothing blocking the room; `CANCEL` needs a HELD booking; `MARK_NO_SHOW` needs a HELD booking whose start plus the configured hold grace has elapsed. The frontend never derives eligibility itself.',
+    ),
+  checkInBlocker: z
+    .enum(BOOKING_CHECK_IN_BLOCKERS)
+    .nullable()
+    .describe(
+      'Why a HELD booking cannot be checked in now, in priority order: `TOO_EARLY` before the check-in window, then `ROOM_UNAVAILABLE`, `ROOM_OCCUPIED`, `ROOM_NOT_READY`, and `SLOT_CONFLICT`. Null when nothing blocks the check-in or the booking is not held.',
+    ),
+  rental: z
+    .object({ id: z.int(), status: z.enum(ROOM_RENTAL_STATUSES) })
+    .nullable()
+    .describe(
+      "The booking's latest study-room rental and its derived status, or null when the guest never checked in.",
     ),
   expectedCheckinAt: z.iso.datetime(),
   expectedCheckoutAt: z.iso.datetime(),
@@ -167,6 +185,12 @@ const customerBookingOutput = z.object({
   cancellationDeadlineAt: z
     .iso.datetime()
     .describe('Instant after which this booking can no longer be cancelled online.'),
+  checkInBlocker: z
+    .null()
+    .describe('Always null for guests; the check-in blocker is staff-only data.'),
+  rental: z
+    .null()
+    .describe('Always null for guests; the stay summary is staff-only data.'),
   createdAt: z.iso.datetime(),
 });
 
@@ -452,6 +476,36 @@ export const bookingPaths = {
           content: jsonContent(bookingCalendarOutput),
         },
         ...errorResponses([400, 401, 403, 404, 409, 500], bookingActionErrorDescriptions),
+      },
+    },
+  },
+  '/api/v1/bookings/{bookingId}/check-in': {
+    post: {
+      tags: ['Bookings'],
+      summary: 'Check a held study-room booking in',
+      description:
+        'Checks one HELD booking in with the actual guest count and starts the study-room stay. The booking and its room are locked in one transaction, matching the room-then-booking lock order of booking creation. The booking must be HELD inside its check-in window, from 15 minutes before the booked start until the booked start plus the configured hold grace; a cancelled, no-show, or already checked-in booking, or one outside that window, is refused with CHECK_IN_NOT_ALLOWED. The room must be ACTIVE, seat the guest count, have no active rental and no checked-out stay awaiting readiness, and have a free schedule over `[now, booked checkout)` excluding the booking itself; the server records its own check-in instant and snapshots the room rate, minimum duration, and effective rounding step. The booking becomes CHECKED_IN in the same transaction and ROOM_CHECKED_IN is audited. No order is created. Requires an open cashier shift and sales.manage; a foreign origin is rejected with 403 ORIGIN_REJECTED.',
+      security: [{ staffCookie: [] }],
+      parameters: [bookingIdParameter],
+      requestBody: {
+        required: true,
+        content: jsonContent(bookingCheckIn, 'input'),
+      },
+      responses: {
+        '201': {
+          description:
+            'The created IN_USE rental with its snapshot, linked booking, and server-computed check-in instant.',
+          content: jsonContent(roomRentalOutput),
+        },
+        ...errorResponses([400, 401, 403, 404, 409, 422, 500], {
+          400: 'Invalid booking identifier or body (INVALID_INPUT).',
+          401: 'Authentication session required or expired (SESSION_REQUIRED).',
+          403: 'Foreign origin (ORIGIN_REJECTED), or the staff account lacks sales.manage (FORBIDDEN).',
+          404: 'Booking not found (BOOKING_NOT_FOUND).',
+          409: 'The booking cannot be checked in now (CHECK_IN_NOT_ALLOWED), no cashier shift is open (SHIFT_NOT_OPEN), an active rental still occupies the room (ROOM_OCCUPIED), a checked-out stay is not yet confirmed ready (ROOM_NOT_READY), the guest count exceeds room capacity (ROOM_CAPACITY_EXCEEDED), or the room is booked in the interval (SLOT_CONFLICT).',
+          422: 'Study room is not ACTIVE, for example in maintenance (ROOM_UNAVAILABLE).',
+          500: 'A stored booking policy value (BOOKING_POLICY_INVALID) or room rounding policy value (ROOM_POLICY_INVALID) is invalid.',
+        }),
       },
     },
   },

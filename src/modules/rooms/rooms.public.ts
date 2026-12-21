@@ -19,13 +19,21 @@ import { parseRoundingMinutesSetting } from './rooms.schema.ts';
 export {
   addVietnamDays,
   estimateRoomPrice,
+  nextHalfHourBoundary,
   roomClockMinutes,
   roomWindowInterval,
   ROOM_CLOSING_MINUTES,
+  ROOM_DAY_END_TIME,
   ROOM_OPENING_MINUTES,
+  ROOM_SLOT_MINUTES,
   ROOM_SLOT_TIME_PATTERN,
   type RoomEstimate,
 } from './rooms-calendar.ts';
+
+export {
+  hasActiveRoomRental,
+  hasUnreadyRoomRental,
+} from './rooms.repository.ts';
 
 export type RoomContext = {
   id: number;
@@ -243,6 +251,7 @@ export async function findRoomAvailability(
 /**
  * Reports whether one room has any effective busy interval intersecting `[interval.start, interval.end)`.
  * The caller locks the room first, so availability and booking writes share this half-open predicate.
+ * `excludeRentalId` keeps that rental's own busy interval out of the check, for in-place extension.
  */
 export async function hasRoomIntervalConflict(
   tx: Transaction,
@@ -250,7 +259,87 @@ export async function hasRoomIntervalConflict(
   interval: TimeWindow,
   now: Date = new Date(),
   holdGraceMinutes?: number,
+  excludeRentalId?: number,
 ): Promise<boolean> {
   const rows = await listRoomBusyIntervalRows(tx, [roomId], interval, now, holdGraceMinutes);
-  return rows.length > 0;
+  if (excludeRentalId === undefined) return rows.length > 0;
+  return rows.some((row) => row.rentalId !== excludeRentalId);
+}
+
+/**
+ * Half-open conflict check for a booking that is itself about to occupy the room: its own
+ * effective hold is not a conflict, every other booking or rental interval is.
+ */
+export async function hasRoomIntervalConflictExcludingBooking(
+  tx: Transaction,
+  roomId: number,
+  interval: TimeWindow,
+  excludeBookingId: number,
+  now: Date = new Date(),
+  holdGraceMinutes?: number,
+): Promise<boolean> {
+  const rows = await listRoomBusyIntervalRows(tx, [roomId], interval, now, holdGraceMinutes);
+  return rows.some(
+    (row) => !(row.kind === 'BOOKING' && row.bookingId === excludeBookingId),
+  );
+}
+
+/** Storage-backed conditions that decide whether a held booking may check in now. */
+export type RoomCheckInState = {
+  roomExists: boolean;
+  roomServiceable: boolean;
+  hasActiveRental: boolean;
+  hasUnreadyRental: boolean;
+  /** Effective busy intervals of the room intersecting the queried interval. */
+  busyIntervals: RoomBusyIntervalRow[];
+};
+
+/**
+ * Reads the serviceability, current-stay, and busy-interval state of several rooms in one pass
+ * inside the caller transaction, without writing or locking. Rooms without a stored row are
+ * reported as missing instead of being silently dropped.
+ */
+export async function readRoomCheckInStates(
+  tx: Transaction,
+  roomIds: readonly number[],
+  interval: TimeWindow,
+  now: Date = new Date(),
+  holdGraceMinutes?: number,
+): Promise<Map<number, RoomCheckInState>> {
+  const ids = [...new Set(roomIds)];
+  const states = new Map<number, RoomCheckInState>();
+  if (ids.length === 0) return states;
+
+  const rooms = await tx.studyRoom.findMany({
+    where: { id: { in: ids } },
+    select: { id: true, status: true, deletedAt: true },
+  });
+  const rentals = await tx.roomRental.findMany({
+    where: {
+      roomId: { in: ids },
+      OR: [{ checkedOutAt: null }, { readyConfirmedAt: null }],
+    },
+    select: { roomId: true, checkedOutAt: true },
+  });
+  const busyRows = await listRoomBusyIntervalRows(
+    tx,
+    ids,
+    interval,
+    now,
+    holdGraceMinutes,
+  );
+
+  for (const id of ids) {
+    const room = rooms.find((row) => row.id === id);
+    const roomRentals = rentals.filter((row) => row.roomId === id);
+    states.set(id, {
+      roomExists: room !== undefined,
+      roomServiceable:
+        room !== undefined && room.deletedAt === null && room.status === 'ACTIVE',
+      hasActiveRental: roomRentals.some((row) => row.checkedOutAt === null),
+      hasUnreadyRental: roomRentals.some((row) => row.checkedOutAt !== null),
+      busyIntervals: busyRows.filter((row) => row.roomId === id),
+    });
+  }
+  return states;
 }

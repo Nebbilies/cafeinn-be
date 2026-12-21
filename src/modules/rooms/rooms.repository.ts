@@ -16,6 +16,7 @@ import {
   type StudyRoomStatusValue,
 } from './rooms.constants.ts';
 import { overlaps, type TimeWindow } from '../../common/utils/time-interval.ts';
+import { nextHalfHourBoundary } from './rooms-calendar.ts';
 import type {
   CreateStudyRoomInput,
   PatchStudyRoomInput,
@@ -428,6 +429,17 @@ export async function hasActiveRoomRental(
   return row !== null;
 }
 
+export async function hasUnreadyRoomRental(
+  tx: Transaction,
+  roomId: number,
+): Promise<boolean> {
+  const row = await tx.roomRental.findFirst({
+    where: { roomId, checkedOutAt: { not: null }, readyConfirmedAt: null },
+    select: { id: true },
+  });
+  return row !== null;
+}
+
 export async function hasOutstandingRoomRentalCharge(
   tx: Transaction,
   roomId: number,
@@ -528,12 +540,60 @@ function overlapsWindow(
   return overlaps(row, { startsAt: interval.start, endsAt: interval.end });
 }
 
+function toRentalBusyIntervalRow(
+  rental: {
+    id: number;
+    roomId: number;
+    roomBookingId: number | null;
+    contactName: string | null;
+    phone: string | null;
+    checkedInAt: Date;
+    expectedCheckoutAt: Date;
+    checkedOutAt: Date | null;
+    roomBooking: { contactName: string; phone: string } | null;
+  },
+  now: Date,
+  currentCellEnd: Date,
+): RoomBusyIntervalRow {
+  if (rental.checkedOutAt === null) {
+    // An overrunning active rental stays busy through `now` without blocking later slots.
+    // Math.max coerces Date operands to numbers and returns a number, so the ternary keeps the Date type.
+    const endsAt = rental.expectedCheckoutAt > now ? rental.expectedCheckoutAt : now; // NOSONAR
+    return {
+      kind: 'RENTAL',
+      status: 'IN_USE',
+      roomId: rental.roomId,
+      bookingId: rental.roomBookingId,
+      rentalId: rental.id,
+      startsAt: rental.checkedInAt,
+      endsAt,
+      contactName: rental.contactName ?? rental.roomBooking?.contactName ?? null,
+      phone: rental.phone ?? rental.roomBooking?.phone ?? null,
+    };
+  }
+  // A checked-out unready rental holds through at least the end of the current 30-minute cell.
+  // Math.max coerces Date operands to numbers and returns a number, so the ternary keeps the Date type.
+  const endsAt = rental.checkedOutAt > currentCellEnd ? rental.checkedOutAt : currentCellEnd; // NOSONAR
+  return {
+    kind: 'RENTAL',
+    status: 'AWAITING_READY',
+    roomId: rental.roomId,
+    bookingId: rental.roomBookingId,
+    rentalId: rental.id,
+    startsAt: rental.checkedInAt,
+    endsAt,
+    contactName: rental.contactName ?? rental.roomBooking?.contactName ?? null,
+    phone: rental.phone ?? rental.roomBooking?.phone ?? null,
+  };
+}
+
 /**
  * Reads the effective busy intervals intersecting `[interval.start, interval.end)` for the
  * requested rooms: HELD bookings still inside their hold grace, CHECKED_IN bookings that never
- * opened a rental, and active rentals. A CHECKED_IN booking with a rental is represented by that
- * rental alone, so its stay blocks once instead of twice. Adjacent intervals do not intersect, and
- * cancelled, no-show, expired-hold, and completed stays do not block.
+ * opened a rental, active rentals (`IN_USE`), and checked-out unready rentals (`AWAITING_READY`).
+ * A CHECKED_IN booking with a rental is represented by that rental alone, so its stay blocks once
+ * instead of twice. Adjacent intervals do not intersect, and cancelled, no-show, expired-hold, and
+ * ready-confirmed (`COMPLETED`) stays do not block.
  */
 export async function listRoomBusyIntervalRows(
   tx: Transaction,
@@ -573,7 +633,7 @@ export async function listRoomBusyIntervalRows(
   const rentals = await tx.roomRental.findMany({
     where: {
       roomId: { in: ids },
-      checkedOutAt: null,
+      readyConfirmedAt: null,
       checkedInAt: { lt: interval.end },
     },
     select: {
@@ -584,10 +644,12 @@ export async function listRoomBusyIntervalRows(
       phone: true,
       checkedInAt: true,
       expectedCheckoutAt: true,
+      checkedOutAt: true,
       roomBooking: { select: { contactName: true, phone: true } },
     },
   });
 
+  const currentCellEnd = nextHalfHourBoundary(now);
   const rows: RoomBusyIntervalRow[] = [
     ...bookings.map((booking) => ({
       kind: 'BOOKING' as const,
@@ -602,19 +664,7 @@ export async function listRoomBusyIntervalRows(
       contactName: booking.contactName,
       phone: booking.phone,
     })),
-    // An overrunning rental stays busy until the reference instant without blocking later slots.
-    ...rentals.map((rental) => ({
-      kind: 'RENTAL' as const,
-      status: 'IN_USE' as const,
-      roomId: rental.roomId,
-      bookingId: rental.roomBookingId,
-      rentalId: rental.id,
-      startsAt: rental.checkedInAt,
-      // Math.max coerces Date operands to numbers and returns a number, so the ternary keeps the Date type.
-      endsAt: rental.expectedCheckoutAt > now ? rental.expectedCheckoutAt : now, // NOSONAR
-      contactName: rental.contactName ?? rental.roomBooking?.contactName ?? null,
-      phone: rental.phone ?? rental.roomBooking?.phone ?? null,
-    })),
+    ...rentals.map((rental) => toRentalBusyIntervalRow(rental, now, currentCellEnd)),
   ];
   return rows
     .filter((row) => overlapsWindow(row, interval))

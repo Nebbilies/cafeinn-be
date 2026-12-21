@@ -62,7 +62,7 @@ test('room audit details expose only the fields approved for each action', () =>
   assert.deepEqual(auditDetail({ ...row, action: 'ROOM_MOVED', details }).details, move);
   assert.equal(auditDetail({ ...row, action: 'RECORD_UPDATED', details }).details, null);
 
-  const catalogueMove = { from_rental_id: 6, to_rental_id: 7, from_room_id: 2, to_room_id: 3, order_id: 111 };
+  const catalogueMove = { from_rental_id: 6, to_rental_id: 7, from_room_id: 2, to_room_id: 3, order_id: 111, reason: 'Quiet room' };
   const catalogueExtension = { previous_expected_checkout_at: extension.oldExpectedCheckout, expected_checkout_at: extension.newExpectedCheckout };
   assert.deepEqual(auditDetail({ ...row, action: 'ROOM_MOVED', details: catalogueMove }).details, catalogueMove);
   assert.deepEqual(auditDetail({ ...row, action: 'ROOM_EXTENDED', details: catalogueExtension }).details, catalogueExtension);

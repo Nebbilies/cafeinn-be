@@ -83,6 +83,36 @@ export function lockBookings(
   return lockRoomBookings(tx, ids);
 }
 
+export type { MaintenanceBookingRow as BookingCheckInRow } from './bookings.repository.ts';
+
+/**
+ * Reads one booking with the fields a study-room check-in needs, without locking it. Callers
+ * read the room identifier here, then lock the room before this row, matching the creation
+ * lock order (room, then booking rows).
+ */
+export { findRoomBookingForMaintenance as findBookingForCheckIn };
+
+/** Locks one booking row in ascending order inside the caller transaction, or null when missing. */
+export async function lockBookingForCheckIn(
+  tx: Transaction,
+  bookingId: number,
+): Promise<MaintenanceBookingRow | null> {
+  await lockRoomBookings(tx, [bookingId]);
+  return findRoomBookingForMaintenance(tx, bookingId);
+}
+
+/** Marks a held booking `CHECKED_IN`; the caller owns the rental insert and the audit row. */
+export function markBookingCheckedIn(
+  tx: Transaction,
+  bookingId: number,
+): Promise<{ id: number }> {
+  return tx.roomBooking.update({
+    where: { id: bookingId },
+    data: { status: 'CHECKED_IN' },
+    select: { id: true },
+  });
+}
+
 /** Transfers a HELD booking to another room during maintenance and writes a RECORD_UPDATED audit. */
 export async function transferHeldBookingForMaintenance(
   tx: Transaction,

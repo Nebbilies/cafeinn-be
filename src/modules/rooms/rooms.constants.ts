@@ -43,10 +43,12 @@ export type RoomAvailabilitySort = (typeof ROOM_AVAILABILITY_SORTS)[number];
 export const DEFAULT_ROOM_AVAILABILITY_SORT: RoomAvailabilitySort = 'code.asc';
 
 /**
- * Whether an occupying stay is still held for its guest or already sitting in the room.
- * Staff calendars show it so the counter can tell an expected arrival from an active stay.
+ * Whether an occupying stay is still held for its guest, already sitting in the room,
+ * or checked out pending manual room readiness confirmation.
+ * Staff calendars show it so the counter can distinguish expected arrivals, active stays,
+ * and rooms waiting to be confirmed ready.
  */
-export const ROOM_BUSY_INTERVAL_STATUSES = ['HELD', 'IN_USE'] as const;
+export const ROOM_BUSY_INTERVAL_STATUSES = ['HELD', 'IN_USE', 'AWAITING_READY'] as const;
 export type RoomBusyIntervalStatus = (typeof ROOM_BUSY_INTERVAL_STATUSES)[number];
 
 /** The customer-visible calendar publishes instants on the fixed business offset. */

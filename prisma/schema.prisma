@@ -265,6 +265,7 @@ enum AuditAction {
   RECORD_SOFT_DELETED
   RECORD_RESTORED
   SHIFT_CASH_MOVEMENT_RECORDED
+  ROOM_READY_CONFIRMED
 }
 
 enum ShiftCashMovementKind {
@@ -824,6 +825,7 @@ model RoomRental {
   guestCount             Int       @map("guest_count") @db.UnsignedTinyInt
   checkedInAt            DateTime  @map("checked_in_at") @db.Timestamp(3)
   checkedOutAt           DateTime? @map("checked_out_at") @db.Timestamp(3)
+  readyConfirmedAt       DateTime? @map("ready_confirmed_at") @db.Timestamp(3)
   hourlyRate             Int       @map("hourly_rate") @db.UnsignedInt
   minimumDurationMinutes Int       @map("minimum_duration_minutes") @db.UnsignedSmallInt
   roundingMinutes        Int       @map("rounding_minutes") @db.UnsignedSmallInt

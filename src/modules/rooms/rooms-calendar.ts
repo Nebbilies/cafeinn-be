@@ -10,6 +10,12 @@ export const ROOM_DAY_START_TIME = '07:00';
 export const ROOM_DAY_END_TIME = '23:00';
 export const ROOM_SLOT_MINUTES = 30;
 export const ROOM_DAY_SLOT_COUNT = 32;
+const ROOM_SLOT_MS = ROOM_SLOT_MINUTES * MILLISECONDS_PER_MINUTE;
+
+/** End of the half-hour cell containing `instant` (strictly greater than `instant`). */
+export function nextHalfHourBoundary(instant: Date): Date {
+  return new Date((Math.floor(instant.getTime() / ROOM_SLOT_MS) + 1) * ROOM_SLOT_MS);
+}
 
 /** A 24-hour `HH:MM` on a half-hour boundary. */
 export const ROOM_SLOT_TIME_PATTERN = /^(?:[01]\d|2[0-3]):(?:00|30)$/;
