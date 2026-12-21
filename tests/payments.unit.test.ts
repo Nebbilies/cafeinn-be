@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { ApiError } from "../src/common/api-error.ts";
 import type { Transaction } from "../src/database/transaction.ts";
 import { itemContributions } from "../src/modules/collection-refunds/collection-refunds.items.ts";
 import { buildPaymentConfirmedAudit } from "../src/modules/payments/payments.audit.ts";
 import { acquirePaymentLocks } from "../src/modules/payments/payments.locks.ts";
 import type { OrderPaymentSourcesRecord } from "../src/modules/payments/payments.repository.ts";
 import { summarizePaymentSources } from "../src/modules/payments/payments.summary.ts";
+import {
+  assertCashTenderSufficient,
+  cashCollectionFingerprint,
+} from "../src/modules/payments/payments.service.ts";
 
 const CHECKED_IN = new Date("2026-12-21T02:00:00.000Z");
 const CHECKED_OUT = new Date("2026-12-21T04:00:00.000Z");
@@ -317,4 +322,51 @@ test("acquirePaymentLocks acquires open shift, payment transaction, and ascendin
   assert.deepEqual(noShift.orders, []);
   assert.equal(noShiftProbe.calls.length, 1);
   assert.match(noShiftProbe.calls[0].sql, /FROM payment_transactions.*FOR UPDATE/s);
+});
+
+test("cashCollectionFingerprint is canonical across allocation order and includes order and operation scope", () => {
+  const baseInput = {
+    requestKey: "key-1",
+    amount: 50_000,
+    cashTendered: 60_000,
+    allocations: [
+      { orderId: 12, amount: 30_000 },
+      { eventSurchargeId: 4, amount: 20_000 },
+    ],
+  } as const;
+  const first = cashCollectionFingerprint(12, baseInput);
+  const reordered = cashCollectionFingerprint(12, {
+    ...baseInput,
+    allocations: [...baseInput.allocations].reverse(),
+  });
+  const otherKey = cashCollectionFingerprint(12, {
+    ...baseInput,
+    requestKey: "key-2",
+  });
+  const otherOrder = cashCollectionFingerprint(13, baseInput);
+  const otherTender = cashCollectionFingerprint(12, {
+    ...baseInput,
+    cashTendered: 70_000,
+  });
+  assert.equal(first, reordered);
+  assert.equal(first, otherKey);
+  assert.equal(first.length, 64);
+  assert.notEqual(first, otherOrder);
+  assert.notEqual(first, otherTender);
+});
+
+test("assertCashTenderSufficient rejects under-tender with CASH_INSUFFICIENT and accepts exact or over tender", () => {
+  assert.throws(
+    () => assertCashTenderSufficient({ amount: 50_000, cashTendered: 49_999 }),
+    (error: unknown) =>
+      error instanceof ApiError &&
+      error.status === 400 &&
+      error.code === "CASH_INSUFFICIENT",
+  );
+  assert.doesNotThrow(() =>
+    assertCashTenderSufficient({ amount: 50_000, cashTendered: 50_000 }),
+  );
+  assert.doesNotThrow(() =>
+    assertCashTenderSufficient({ amount: 50_000, cashTendered: 100_000 }),
+  );
 });

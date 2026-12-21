@@ -1,10 +1,23 @@
 import { z } from "zod";
-import { MAX_SIGNED_INT } from "../../common/constants/database-limits.constants.ts";
+import {
+  MAX_SIGNED_INT,
+  MAX_UNSIGNED_INT,
+} from "../../common/constants/database-limits.constants.ts";
 import { positiveIntId } from "../../common/schemas/positive-int-id.schema.ts";
 
 const id = z.int().positive().max(MAX_SIGNED_INT);
 const money = z.int().nonnegative();
+const positiveMoney = z.int().positive().max(MAX_UNSIGNED_INT);
 const instant = z.iso.datetime();
+const MAX_REQUEST_KEY_LENGTH = 128;
+const MAX_CASH_ALLOCATIONS = 100;
+
+const requestKeyValue = z
+  .string()
+  .min(1)
+  .max(MAX_REQUEST_KEY_LENGTH)
+  .refine((value) => value === value.trim())
+  .describe("Client request key without leading or trailing whitespace.");
 
 /** Path identifier of the order whose payable sources are read. */
 export const paymentOrderId = positiveIntId.transform(Number);
@@ -58,6 +71,72 @@ export const paymentSourcesOutput = z.strictObject({
   }),
 });
 
+export const cashAllocationInput = z
+  .strictObject({
+    orderId: id.optional(),
+    eventSurchargeId: id.optional(),
+    roomRentalId: id.optional(),
+    amount: positiveMoney,
+  })
+  .refine(
+    (allocation) =>
+      Number(allocation.orderId !== undefined) +
+        Number(allocation.eventSurchargeId !== undefined) +
+        Number(allocation.roomRentalId !== undefined) ===
+      1,
+    { message: "An allocation must target exactly one payable source." },
+  );
+
+export const cashCollectionInput = z
+  .strictObject({
+    requestKey: requestKeyValue,
+    amount: positiveMoney,
+    cashTendered: positiveMoney,
+    allocations: z
+      .array(cashAllocationInput)
+      .min(1)
+      .max(MAX_CASH_ALLOCATIONS),
+  })
+  .refine(
+    (input) =>
+      input.allocations.reduce(
+        (total, allocation) => total + allocation.amount,
+        0,
+      ) === input.amount,
+    { message: "Allocations must sum to the collection amount." },
+  );
+
+export const cashAllocationOutput = z.strictObject({
+  id,
+  amount: money,
+  orderId: id.nullable(),
+  eventSurchargeId: id.nullable(),
+  roomRentalId: id.nullable(),
+});
+
+export const cashTransactionOutput = z.strictObject({
+  id,
+  kind: z.literal("COLLECTION"),
+  method: z.literal("CASH"),
+  status: z.literal("SUCCEEDED"),
+  amount: positiveMoney,
+  cashTendered: positiveMoney,
+  change: money,
+  receivedInShiftId: id,
+  targetOrderId: id,
+  requestKey: z.string(),
+  createdAt: instant,
+  allocations: z.array(cashAllocationOutput),
+});
+
+export const cashCollectionOutput = z.strictObject({
+  transactionId: id,
+  transaction: cashTransactionOutput,
+  change: money,
+  order: paymentSourcesOutput,
+  replayed: z.boolean(),
+});
+
 export type ItemPaymentSourceDto = z.infer<typeof itemPaymentSourceDto>;
 export type EventSurchargePaymentSourceDto = z.infer<
   typeof eventSurchargePaymentSourceDto
@@ -66,3 +145,6 @@ export type RoomRentalPaymentSourceDto = z.infer<
   typeof roomRentalPaymentSourceDto
 >;
 export type PaymentSourcesDto = z.infer<typeof paymentSourcesOutput>;
+export type CashCollectionInput = z.infer<typeof cashCollectionInput>;
+export type CashAllocationInput = z.infer<typeof cashAllocationInput>;
+export type CashCollectionDto = z.infer<typeof cashCollectionOutput>;

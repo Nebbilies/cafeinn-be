@@ -13,6 +13,7 @@ export type OpenApiSchema = {
   items?: OpenApiSchema;
   required?: string[];
   anyOf?: OpenApiSchema[];
+  additionalProperties?: boolean;
 };
 
 export type OpenApiOperation = {

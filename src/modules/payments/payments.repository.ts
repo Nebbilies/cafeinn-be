@@ -61,6 +61,30 @@ const confirmedCollectionFields = {
   },
 } as const;
 
+const cashCollectionFields = {
+  id: true,
+  receivedInShiftId: true,
+  kind: true,
+  method: true,
+  status: true,
+  amount: true,
+  cashTendered: true,
+  requestKey: true,
+  requestFingerprint: true,
+  targetOrderId: true,
+  createdAt: true,
+  paymentAllocations: {
+    orderBy: { id: "asc" as const },
+    select: {
+      id: true,
+      amount: true,
+      orderId: true,
+      eventSurchargeId: true,
+      roomRentalId: true,
+    },
+  },
+} as const;
+
 export type OrderPaymentSourceRow = Prisma.OrderGetPayload<{
   select: typeof orderPaymentSourceFields;
 }>;
@@ -188,5 +212,69 @@ export function listConfirmedCollectionRowsForOrder(
     },
     orderBy: { id: "asc" },
     select: confirmedCollectionFields,
+  });
+}
+
+export type CashCollectionRow = Prisma.PaymentTransactionGetPayload<{
+  select: typeof cashCollectionFields;
+}>;
+
+/** One committed cash collection looked up by its unique client request key. */
+export function findCashCollectionByRequestKey(
+  tx: Transaction,
+  requestKey: string,
+): Promise<CashCollectionRow | null> {
+  return tx.paymentTransaction.findUnique({
+    where: { requestKey },
+    select: cashCollectionFields,
+  });
+}
+
+export type CreateCashCollectionInput = {
+  receivedInShiftId: number;
+  amount: number;
+  cashTendered: number;
+  requestKey: string;
+  requestFingerprint: string;
+  targetOrderId: number;
+  allocations: Prisma.PaymentAllocationUncheckedCreateWithoutTransactionInput[];
+};
+
+/** Insert one succeeded cash collection and its source allocations atomically. */
+export function createCashCollectionRow(
+  tx: Transaction,
+  input: CreateCashCollectionInput,
+): Promise<CashCollectionRow> {
+  return tx.paymentTransaction.create({
+    data: {
+      receivedInShiftId: input.receivedInShiftId,
+      kind: "COLLECTION",
+      method: "CASH",
+      amount: input.amount,
+      status: "SUCCEEDED",
+      cashTendered: input.cashTendered,
+      requestKey: input.requestKey,
+      requestFingerprint: input.requestFingerprint,
+      targetOrderId: input.targetOrderId,
+      paymentAllocations: { create: input.allocations },
+    },
+    select: cashCollectionFields,
+  });
+}
+
+export function markOrderPaid(tx: Transaction, orderId: number) {
+  return tx.order.update({
+    where: { id: orderId },
+    data: { status: "PAID" },
+    select: { id: true, status: true },
+  });
+}
+
+/** Non-cancelled quantities of every line on an order being settled. */
+export function findOrderSettledItems(tx: Transaction, orderId: number) {
+  return tx.orderItem.findMany({
+    where: { orderId },
+    orderBy: { id: "asc" },
+    select: { id: true, quantity: true, cancelledQuantity: true },
   });
 }

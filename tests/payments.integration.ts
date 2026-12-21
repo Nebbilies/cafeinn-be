@@ -7,7 +7,10 @@ import {
   findConfirmedCollectionById,
   listConfirmedCollectionsForOrder,
 } from "../src/modules/payments/payments.public.ts";
-import { paymentSourcesOutput } from "../src/modules/payments/payments.schema.ts";
+import {
+  cashCollectionOutput,
+  paymentSourcesOutput,
+} from "../src/modules/payments/payments.schema.ts";
 import {
   currentShiftOutput,
   handoverPreviewOutput,
@@ -20,6 +23,7 @@ import {
   ORDERS_STAFF_PASSWORD,
   POS_NOON,
   seedCollection,
+  seedDiningTable,
   seedEventSurcharge,
   seedOrder,
   seedOrderItem,
@@ -27,6 +31,7 @@ import {
   seedOrderStaff,
   seedRental,
   seedRoom,
+  withClosedShift,
 } from "./support/orders-fixture.ts";
 import { paymentsTestDatabaseUrl } from "./support/payments-test-database.ts";
 
@@ -36,6 +41,47 @@ process.env.DATABASE_URL = paymentsTestDatabaseUrl(
 );
 
 const db = getPrisma();
+
+type CashAllocationInput = {
+  orderId?: number;
+  eventSurchargeId?: number;
+  roomRentalId?: number;
+  amount: number;
+};
+
+function cashBody(
+  amount: number,
+  cashTendered: number,
+  allocations: CashAllocationInput[],
+  requestKey: string,
+) {
+  return { requestKey, amount, cashTendered, allocations };
+}
+
+function postCash(
+  base: string,
+  cookie: string,
+  orderId: number,
+  body: ReturnType<typeof cashBody>,
+) {
+  return requestJson(
+    base,
+    "POST",
+    `/api/v1/orders/${orderId}/payments/cash`,
+    cookie,
+    body,
+  );
+}
+
+function readPaymentConfirmedAudit(transactionId: number) {
+  return db.auditLog.findFirstOrThrow({
+    where: {
+      action: "PAYMENT_CONFIRMED",
+      entityType: "PaymentTransaction",
+      entityKey: { path: "$.id", equals: transactionId },
+    },
+  });
+}
 
 test("payment migration, null-shift handover, per-source breakdown, and public read seam", async (context) => {
   context.after(disconnectDatabase);
@@ -275,6 +321,488 @@ test("payment migration, null-shift handover, per-source breakdown, and public r
       );
       assert.equal(one?.amount, 25_000);
       assert.equal(one?.allocations[0]?.eventSurchargeId, surchargeOne.id);
+    },
+  );
+
+  await context.test(
+    "POST /api/v1/orders/:orderId/payments/cash records tender, change, settlement, idempotency, and audit evidence",
+    async () => {
+      const table = await seedDiningTable(db, {
+        areaId: fixture.area.id,
+        code: "C01",
+      });
+      await db.diningTable.update({
+        where: { id: table.id },
+        data: { occupancy: "OCCUPIED" },
+      });
+      const order = await seedOrder(db, {
+        shiftId: fixture.shift.id,
+        diningTableId: table.id,
+        totalAmount: 50_000,
+      });
+      const item = await seedOrderItem(db, {
+        orderId: order.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 3,
+        cancelledQuantity: 1,
+        preparedQuantity: 1,
+        unitPrice: 25_000,
+      });
+      const body = cashBody(50_000, 100_000, [{ orderId: order.id, amount: 50_000 }], "cash-exact-0001");
+
+      const first = await postCash(base, cashierSession.cookie, order.id, body);
+      assert.equal(first.status, 201);
+      assert.equal(first.headers.get("cache-control"), "private, no-store");
+      const result = cashCollectionOutput.parse(first.body);
+      assert.equal(result.replayed, false);
+      assert.equal(result.change, 50_000);
+      assert.equal(result.transaction.change, 50_000);
+      assert.equal(result.transaction.method, "CASH");
+      assert.equal(result.transaction.status, "SUCCEEDED");
+      assert.equal(result.transaction.cashTendered, 100_000);
+      assert.equal(result.transaction.receivedInShiftId, fixture.shift.id);
+      assert.equal(result.transaction.targetOrderId, order.id);
+      assert.equal(result.order.status, "PAID");
+      assert.equal(result.order.dueAmount, 0);
+
+      const stored = await db.paymentTransaction.findUniqueOrThrow({
+        where: { requestKey: "cash-exact-0001" },
+        include: { paymentAllocations: true },
+      });
+      assert.equal(stored.id, result.transactionId);
+      assert.equal(stored.kind, "COLLECTION");
+      assert.equal(stored.method, "CASH");
+      assert.equal(stored.status, "SUCCEEDED");
+      assert.equal(stored.amount, 50_000);
+      assert.equal(stored.cashTendered, 100_000);
+      assert.equal(stored.receivedInShiftId, fixture.shift.id);
+      assert.equal(stored.targetOrderId, order.id);
+      assert.equal(stored.requestFingerprint?.length, 64);
+      assert.equal(stored.paymentAllocations.length, 1);
+      assert.equal(stored.paymentAllocations[0].orderId, order.id);
+      assert.equal(stored.paymentAllocations[0].amount, 50_000);
+      assert.equal(stored.paymentAllocations[0].eventSurchargeId, null);
+      assert.equal(stored.paymentAllocations[0].roomRentalId, null);
+
+      const paidOrder = await db.order.findUniqueOrThrow({ where: { id: order.id } });
+      assert.equal(paidOrder.status, "PAID");
+      const unchangedTable = await db.diningTable.findUniqueOrThrow({ where: { id: table.id } });
+      assert.equal(unchangedTable.occupancy, "OCCUPIED");
+      const unchangedItem = await db.orderItem.findUniqueOrThrow({ where: { id: item.id } });
+      assert.equal(unchangedItem.preparedQuantity, 1);
+
+      const audit = await readPaymentConfirmedAudit(stored.id);
+      assert.equal(audit.employeeId, cashier.id);
+      assert.deepEqual(audit.details, {
+        fullyPaidOrderIds: [order.id],
+        paidItems: [{ orderItemId: item.id, quantity: 2 }],
+      });
+
+      const replay = await postCash(base, cashierSession.cookie, order.id, body);
+      assert.equal(replay.status, 200);
+      const replayed = cashCollectionOutput.parse(replay.body);
+      assert.equal(replayed.replayed, true);
+      assert.equal(replayed.transactionId, stored.id);
+      assert.equal(replayed.change, 50_000);
+      assert.equal(
+        await db.paymentTransaction.count({ where: { requestKey: "cash-exact-0001" } }),
+        1,
+      );
+      assert.equal(
+        await db.auditLog.count({
+          where: {
+            action: "PAYMENT_CONFIRMED",
+            entityType: "PaymentTransaction",
+            entityKey: { path: "$.id", equals: stored.id },
+          },
+        }),
+        1,
+      );
+
+      const conflict = await postCash(
+        base,
+        cashierSession.cookie,
+        order.id,
+        cashBody(50_000, 120_000, [{ orderId: order.id, amount: 50_000 }], "cash-exact-0001"),
+      );
+      assert.equal(conflict.status, 409);
+      assert.equal(conflict.body.error.code, "PAYMENT_REQUEST_CONFLICT");
+
+      const alreadyPaid = await postCash(
+        base,
+        cashierSession.cookie,
+        order.id,
+        cashBody(50_000, 50_000, [{ orderId: order.id, amount: 50_000 }], "cash-already-paid"),
+      );
+      assert.equal(alreadyPaid.status, 409);
+      assert.equal(alreadyPaid.body.error.code, "ORDER_ALREADY_PAID");
+    },
+  );
+
+  await context.test(
+    "cash collection supports partial payment, rejects over-allocation, and settles on final payment",
+    async () => {
+      const order = await seedOrder(db, {
+        shiftId: fixture.shift.id,
+        totalAmount: 130_000,
+      });
+      const item = await seedOrderItem(db, {
+        orderId: order.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 2,
+        unitPrice: 50_000,
+      });
+      const surcharge = await seedEventSurcharge(db, {
+        areaId: fixture.area.id,
+        orderId: order.id,
+        amount: 30_000,
+      });
+
+      const partial = await postCash(
+        base,
+        cashierSession.cookie,
+        order.id,
+        cashBody(
+          60_000,
+          70_000,
+          [
+            { orderId: order.id, amount: 40_000 },
+            { eventSurchargeId: surcharge.id, amount: 20_000 },
+          ],
+          "cash-partial-0001",
+        ),
+      );
+      assert.equal(partial.status, 201);
+      const partialResult = cashCollectionOutput.parse(partial.body);
+      assert.equal(partialResult.change, 10_000);
+      assert.equal(partialResult.order.status, "OPEN");
+      assert.equal(partialResult.order.dueAmount, 70_000);
+      assert.equal(partialResult.order.sources.items.dueAmount, 60_000);
+      assert.equal(partialResult.order.sources.eventSurcharges[0].dueAmount, 10_000);
+      const openOrder = await db.order.findUniqueOrThrow({ where: { id: order.id } });
+      assert.equal(openOrder.status, "OPEN");
+      const partialAudit = await readPaymentConfirmedAudit(partialResult.transactionId);
+      assert.deepEqual(partialAudit.details, {
+        fullyPaidOrderIds: [],
+        paidItems: [],
+      });
+
+      const transactionsBefore = await db.paymentTransaction.count();
+      const over = await postCash(
+        base,
+        cashierSession.cookie,
+        order.id,
+        cashBody(
+          75_000,
+          75_000,
+          [
+            { orderId: order.id, amount: 60_000 },
+            { eventSurchargeId: surcharge.id, amount: 15_000 },
+          ],
+          "cash-over-0001",
+        ),
+      );
+      assert.equal(over.status, 409);
+      assert.equal(over.body.error.code, "PAYMENT_EXCEEDS_DUE");
+      assert.equal(await db.paymentTransaction.count(), transactionsBefore);
+
+      const final = await postCash(
+        base,
+        cashierSession.cookie,
+        order.id,
+        cashBody(
+          70_000,
+          70_000,
+          [
+            { orderId: order.id, amount: 60_000 },
+            { eventSurchargeId: surcharge.id, amount: 10_000 },
+          ],
+          "cash-final-0001",
+        ),
+      );
+      assert.equal(final.status, 201);
+      const finalResult = cashCollectionOutput.parse(final.body);
+      assert.equal(finalResult.change, 0);
+      assert.equal(finalResult.order.status, "PAID");
+      assert.equal(finalResult.order.dueAmount, 0);
+      const finalAudit = await readPaymentConfirmedAudit(finalResult.transactionId);
+      assert.deepEqual(finalAudit.details, {
+        fullyPaidOrderIds: [order.id],
+        paidItems: [{ orderItemId: item.id, quantity: 2 }],
+      });
+    },
+  );
+
+  await context.test(
+    "cash collection settles a study-room order without checking out or marking the room ready or items prepared",
+    async () => {
+      const extraRoom = await seedRoom(db, "C01", "Cash collection room");
+      const rental = await seedRental(db, {
+        roomId: extraRoom.id,
+        checkedInAt: addHours(POS_NOON, -2),
+        checkedOutAt: POS_NOON,
+        amount: 80_000,
+      });
+      const order = await seedOrder(db, {
+        shiftId: fixture.shift.id,
+        roomRentalId: rental.id,
+        totalAmount: 100_000,
+      });
+      await linkRentalToOrder(db, rental.id, order.id);
+      const item = await seedOrderItem(db, {
+        orderId: order.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 1,
+        unitPrice: 20_000,
+      });
+
+      const response = await postCash(
+        base,
+        cashierSession.cookie,
+        order.id,
+        cashBody(
+          100_000,
+          100_000,
+          [
+            { orderId: order.id, amount: 20_000 },
+            { roomRentalId: rental.id, amount: 80_000 },
+          ],
+          "cash-room-0001",
+        ),
+      );
+      assert.equal(response.status, 201);
+      const result = cashCollectionOutput.parse(response.body);
+      assert.equal(result.order.status, "PAID");
+      assert.equal(result.order.dueAmount, 0);
+      const storedRental = await db.roomRental.findUniqueOrThrow({
+        where: { id: rental.id },
+      });
+      assert.equal(storedRental.checkedOutAt?.toISOString(), POS_NOON.toISOString());
+      assert.equal(storedRental.readyConfirmedAt, null);
+      const storedItem = await db.orderItem.findUniqueOrThrow({ where: { id: item.id } });
+      assert.equal(storedItem.preparedQuantity, 0);
+    },
+  );
+
+  await context.test(
+    "settling an order to PAID clears the OPEN-order blocker for a later explicit table release",
+    async () => {
+      const table = await seedDiningTable(db, {
+        areaId: fixture.area.id,
+        code: "C02",
+      });
+      await db.diningTable.update({
+        where: { id: table.id },
+        data: { occupancy: "OCCUPIED" },
+      });
+      const order = await seedOrder(db, {
+        shiftId: fixture.shift.id,
+        diningTableId: table.id,
+        totalAmount: 50_000,
+      });
+      await seedOrderItem(db, {
+        orderId: order.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 1,
+        preparedQuantity: 1,
+        unitPrice: 50_000,
+      });
+
+      const blocked = await requestJson(
+        base,
+        "POST",
+        `/api/v1/tables/${table.id}/release`,
+        cashierSession.cookie,
+      );
+      assert.equal(blocked.status, 409);
+      assert.equal(blocked.body.error.code, "TABLE_HAS_OPEN_ORDER");
+
+      const payment = await postCash(
+        base,
+        cashierSession.cookie,
+        order.id,
+        cashBody(50_000, 50_000, [{ orderId: order.id, amount: 50_000 }], "cash-release-0001"),
+      );
+      assert.equal(payment.status, 201);
+      assert.equal(
+        (await db.diningTable.findUniqueOrThrow({ where: { id: table.id } })).occupancy,
+        "OCCUPIED",
+      );
+
+      const released = await requestJson(
+        base,
+        "POST",
+        `/api/v1/tables/${table.id}/release`,
+        cashierSession.cookie,
+      );
+      assert.equal(released.status, 204);
+      assert.equal(
+        (await db.diningTable.findUniqueOrThrow({ where: { id: table.id } })).occupancy,
+        "VACANT",
+      );
+    },
+  );
+
+  await context.test(
+    "cash collection rejects under-tender, missing shift, cancelled order, and double-source allocations",
+    async () => {
+      const order = await seedOrder(db, {
+        shiftId: fixture.shift.id,
+        totalAmount: 50_000,
+      });
+      await seedOrderItem(db, {
+        orderId: order.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 1,
+        unitPrice: 50_000,
+      });
+      const before = await db.paymentTransaction.count();
+
+      const under = await postCash(
+        base,
+        cashierSession.cookie,
+        order.id,
+        cashBody(50_000, 49_999, [{ orderId: order.id, amount: 50_000 }], "cash-under-0001"),
+      );
+      assert.equal(under.status, 400);
+      assert.equal(under.body.error.code, "CASH_INSUFFICIENT");
+
+      const cancelledOrder = await seedOrder(db, {
+        shiftId: fixture.shift.id,
+        status: "CANCELLED",
+        totalAmount: 50_000,
+      });
+      await seedOrderItem(db, {
+        orderId: cancelledOrder.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 1,
+        unitPrice: 50_000,
+      });
+      const cancelled = await postCash(
+        base,
+        cashierSession.cookie,
+        cancelledOrder.id,
+        cashBody(50_000, 50_000, [{ orderId: cancelledOrder.id, amount: 50_000 }], "cash-cancelled-0001"),
+      );
+      assert.equal(cancelled.status, 409);
+      assert.equal(cancelled.body.error.code, "ORDER_CANCELLED");
+
+      await withClosedShift(db, fixture.shift.id, async () => {
+        const noShift = await postCash(
+          base,
+          cashierSession.cookie,
+          order.id,
+          cashBody(50_000, 50_000, [{ orderId: order.id, amount: 50_000 }], "cash-no-shift-0001"),
+        );
+        assert.equal(noShift.status, 409);
+        assert.equal(noShift.body.error.code, "SHIFT_NOT_OPEN");
+      });
+      assert.equal(await db.paymentTransaction.count(), before);
+
+      const surcharge = await seedEventSurcharge(db, {
+        areaId: fixture.area.id,
+        orderId: order.id,
+        amount: 10_000,
+      });
+      const existing = await seedCollection(db, {
+        shiftId: fixture.shift.id,
+        amount: 10_000,
+        allocations: [{ orderId: order.id, amount: 10_000 }],
+      });
+      await assert.rejects(() =>
+        db.paymentAllocation.create({
+          data: {
+            transactionId: existing.id,
+            amount: 10_000,
+            orderId: order.id,
+            eventSurchargeId: surcharge.id,
+          },
+        }),
+      );
+      const dbCheck = await db.paymentAllocation.count({
+        where: { transactionId: existing.id },
+      });
+      assert.equal(dbCheck, 1);
+    },
+  );
+
+  await context.test(
+    "concurrent cash collections serialize and concurrent duplicate request keys replay once",
+    async () => {
+      const order = await seedOrder(db, {
+        shiftId: fixture.shift.id,
+        totalAmount: 50_000,
+      });
+      await seedOrderItem(db, {
+        orderId: order.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 1,
+        unitPrice: 50_000,
+      });
+      const firstBody = cashBody(50_000, 50_000, [{ orderId: order.id, amount: 50_000 }], "cash-race-0001");
+      const secondBody = cashBody(50_000, 50_000, [{ orderId: order.id, amount: 50_000 }], "cash-race-0002");
+      const [left, right] = await Promise.all([
+        postCash(base, cashierSession.cookie, order.id, firstBody),
+        postCash(base, cashierSession.cookie, order.id, secondBody),
+      ]);
+      const statuses = [left.status, right.status].sort((a, b) => a - b);
+      assert.deepEqual(statuses, [201, 409]);
+      const failure = left.status === 409 ? left : right;
+      assert.ok(["ORDER_ALREADY_PAID", "PAYMENT_EXCEEDS_DUE"].includes(failure.body.error.code));
+      assert.equal(
+        await db.paymentTransaction.count({
+          where: { kind: "COLLECTION", status: "SUCCEEDED", targetOrderId: order.id },
+        }),
+        1,
+      );
+      assert.equal(
+        await db.paymentAllocation.count({ where: { orderId: order.id } }),
+        1,
+      );
+      assert.equal((await db.order.findUniqueOrThrow({ where: { id: order.id } })).status, "PAID");
+
+      const duplicateOrder = await seedOrder(db, {
+        shiftId: fixture.shift.id,
+        totalAmount: 30_000,
+      });
+      await seedOrderItem(db, {
+        orderId: duplicateOrder.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 1,
+        unitPrice: 30_000,
+      });
+      const duplicateBody = cashBody(
+        30_000,
+        50_000,
+        [{ orderId: duplicateOrder.id, amount: 30_000 }],
+        "cash-duplicate-0001",
+      );
+      const [duplicateLeft, duplicateRight] = await Promise.all([
+        postCash(base, cashierSession.cookie, duplicateOrder.id, duplicateBody),
+        postCash(base, cashierSession.cookie, duplicateOrder.id, duplicateBody),
+      ]);
+      assert.deepEqual(
+        [duplicateLeft.status, duplicateRight.status].sort((a, b) => a - b),
+        [200, 201],
+      );
+      const duplicateResults = [duplicateLeft, duplicateRight].map((response) =>
+        cashCollectionOutput.parse(response.body),
+      );
+      assert.equal(duplicateResults[0].transactionId, duplicateResults[1].transactionId);
+      assert.equal(
+        duplicateResults.filter((result) => result.replayed).length,
+        1,
+      );
+      assert.equal(
+        await db.paymentTransaction.count({
+          where: { requestKey: "cash-duplicate-0001" },
+        }),
+        1,
+      );
+      assert.equal(
+        await db.paymentAllocation.count({ where: { orderId: duplicateOrder.id } }),
+        1,
+      );
     },
   );
 });
