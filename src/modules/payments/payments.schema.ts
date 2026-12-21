@@ -3,7 +3,12 @@ import {
   MAX_SIGNED_INT,
   MAX_UNSIGNED_INT,
 } from "../../common/constants/database-limits.constants.ts";
+import {
+  paginatedResponse,
+  paginationQuery,
+} from "../../common/pagination.ts";
 import { positiveIntId } from "../../common/schemas/positive-int-id.schema.ts";
+import { MAX_RECONCILIATION_NOTE_LENGTH } from "./payments.constants.ts";
 
 const id = z.int().positive().max(MAX_SIGNED_INT);
 const money = z.int().nonnegative();
@@ -11,6 +16,7 @@ const positiveMoney = z.int().positive().max(MAX_UNSIGNED_INT);
 const instant = z.iso.datetime();
 const MAX_REQUEST_KEY_LENGTH = 128;
 const MAX_CASH_ALLOCATIONS = 100;
+const MAX_RECONCILIATION_ALLOCATIONS = 100;
 
 const requestKeyValue = z
   .string()
@@ -21,6 +27,26 @@ const requestKeyValue = z
 
 /** Path identifier of the order whose payable sources are read. */
 export const paymentOrderId = positiveIntId.transform(Number);
+
+/** Path identifier of the payment transaction being reconciled. */
+export const paymentTransactionId = positiveIntId.transform(Number);
+
+export type PaymentAllocationSource = {
+  orderId?: number;
+  eventSurchargeId?: number;
+  roomRentalId?: number;
+};
+
+/** Stable key identifying the single payable source targeted by an allocation. */
+export function paymentAllocationSourceKey(
+  allocation: PaymentAllocationSource,
+): string {
+  if (allocation.orderId !== undefined) return `order:${allocation.orderId}`;
+  if (allocation.eventSurchargeId !== undefined) {
+    return `surcharge:${allocation.eventSurchargeId}`;
+  }
+  return `rental:${allocation.roomRentalId ?? 0}`;
+}
 
 export const itemPaymentSourceDto = z.strictObject({
   source: z.literal("ORDER_ITEMS"),
@@ -157,6 +183,56 @@ export const paymentWebhookOutput = z.strictObject({
   success: z.literal(true),
 });
 
+export const reconciliationQuery = paginationQuery.strict();
+
+export const reconciliationItemOutput = z.strictObject({
+  transactionId: id,
+  method: z.enum(["CASH", "BANK_TRANSFER"]),
+  amount: positiveMoney,
+  bankReference: z.string().nullable(),
+  transferContent: z.string().nullable(),
+  receivedInShiftId: id.nullable(),
+  reconciliationNote: z.string().nullable(),
+  createdAt: instant,
+  updatedAt: instant,
+});
+
+export const reconciliationListOutput = paginatedResponse(
+  reconciliationItemOutput,
+);
+
+function distinctAllocationSources(
+  allocations: readonly CashAllocationInput[],
+): boolean {
+  const keys = new Set(allocations.map(paymentAllocationSourceKey));
+  return keys.size === allocations.length;
+}
+
+export const reconcilePaymentInput = z
+  .strictObject({
+    reconciliationNote: z
+      .string()
+      .trim()
+      .min(1)
+      .max(MAX_RECONCILIATION_NOTE_LENGTH),
+    allocations: z
+      .array(cashAllocationInput)
+      .min(1)
+      .max(MAX_RECONCILIATION_ALLOCATIONS),
+  })
+  .refine((input) => distinctAllocationSources(input.allocations), {
+    path: ["allocations"],
+    message: "Allocations must target distinct sources.",
+  });
+
+export const reconciliationResolutionOutput = reconciliationItemOutput.extend({
+  status: z.literal("SUCCEEDED"),
+  receivedInShiftId: id,
+  reconciliationNote: z.string(),
+  allocations: z.array(cashAllocationOutput),
+  fullyPaidOrderIds: z.array(id),
+});
+
 export type ItemPaymentSourceDto = z.infer<typeof itemPaymentSourceDto>;
 export type EventSurchargePaymentSourceDto = z.infer<
   typeof eventSurchargePaymentSourceDto
@@ -170,3 +246,10 @@ export type CashAllocationInput = z.infer<typeof cashAllocationInput>;
 export type CashCollectionDto = z.infer<typeof cashCollectionOutput>;
 export type QrIntentInput = z.infer<typeof qrIntentInput>;
 export type QrIntentDto = z.infer<typeof qrIntentOutput>;
+export type ReconciliationQuery = z.output<typeof reconciliationQuery>;
+export type ReconciliationItemDto = z.infer<typeof reconciliationItemOutput>;
+export type ReconciliationListDto = z.infer<typeof reconciliationListOutput>;
+export type ReconcilePaymentInput = z.infer<typeof reconcilePaymentInput>;
+export type ReconciliationResolutionDto = z.infer<
+  typeof reconciliationResolutionOutput
+>;

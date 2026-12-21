@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { ApiError } from "../../common/api-error.ts";
 import { audit } from "../../common/audit/audit.ts";
+import { pageResult } from "../../common/pagination.ts";
 import { formatOrderCode } from "../../common/utils/order-code.ts";
 import {
   vietQrAccountNumberSchema,
@@ -9,9 +10,14 @@ import {
 } from "../../config/env.ts";
 import { transaction, type Transaction } from "../../database/transaction.ts";
 import { Prisma } from "../../generated/prisma/client.ts";
-import { authorize } from "../auth/auth.service.ts";
+import { authorize, authorizeAnyOf } from "../auth/auth.service.ts";
+import { lockOrderRows } from "../orders/orders.public.ts";
 import { lockOpenShiftIfOpen } from "../shifts/shifts.public.ts";
-import { PAYMENTS_MANAGE_PERMISSION } from "./payments.constants.ts";
+import {
+  PAYMENTS_MANAGE_PERMISSION,
+  PAYMENTS_RECONCILIATION_READ_PERMISSIONS,
+  PAYMENTS_RECONCILE_PERMISSION,
+} from "./payments.constants.ts";
 import {
   buildPaymentConfirmedAudit,
   buildPaymentMismatchAudit,
@@ -32,24 +38,38 @@ import {
   createQrIntentRow,
   createReconciliationTransactionRow,
   findCashCollectionByRequestKey,
+  findEventSurchargeOrderIds,
   findOrderPaymentSources,
   findOrderSettledItems,
   findPendingQrIntentsForOrder,
   findQrIntentByRequestKey,
+  findReconciliationPage,
+  findRoomRentalChargeOrderIds,
+  findSettledItemsForOrders,
   findTransactionIdByBankReference,
   markOrderPaid,
+  markOrdersPaid,
+  resolveReconciliationTransactionRow,
   type CashCollectionRow,
   type OrderPaymentSourcesRecord,
   type PendingQrIntentCandidate,
   type QrIntentRow,
+  type ReconciliationItemRow,
+  type ReconciliationResolutionRow,
 } from "./payments.repository.ts";
-import type {
-  CashAllocationInput,
-  CashCollectionDto,
-  CashCollectionInput,
-  PaymentSourcesDto,
-  QrIntentDto,
-  QrIntentInput,
+import {
+  paymentAllocationSourceKey,
+  type CashAllocationInput,
+  type CashCollectionDto,
+  type CashCollectionInput,
+  type PaymentSourcesDto,
+  type QrIntentDto,
+  type QrIntentInput,
+  type ReconcilePaymentInput,
+  type ReconciliationItemDto,
+  type ReconciliationListDto,
+  type ReconciliationQuery,
+  type ReconciliationResolutionDto,
 } from "./payments.schema.ts";
 import { summarizePaymentSources } from "./payments.summary.ts";
 import { buildVietQrPayload } from "./vietqr.ts";
@@ -192,20 +212,14 @@ export function qrIntentFingerprint(
 }
 
 function allocationSourceKey(allocation: CashAllocationInput, orderId: number): string {
-  if (allocation.orderId !== undefined) {
-    if (allocation.orderId !== orderId) {
-      throw new ApiError(
-        400,
-        "INVALID_INPUT",
-        "A direct order allocation must target the requested order.",
-      );
-    }
-    return `order:${orderId}`;
+  if (allocation.orderId !== undefined && allocation.orderId !== orderId) {
+    throw new ApiError(
+      400,
+      "INVALID_INPUT",
+      "A direct order allocation must target the requested order.",
+    );
   }
-  if (allocation.eventSurchargeId !== undefined) {
-    return `surcharge:${allocation.eventSurchargeId}`;
-  }
-  return `rental:${allocation.roomRentalId ?? 0}`;
+  return paymentAllocationSourceKey(allocation);
 }
 
 function buildDueBySource(
@@ -1117,4 +1131,308 @@ export async function ingestPaymentWebhook(
       outcome: await resolveDuplicateOrRethrow(context.bankReference, error),
     };
   }
+}
+
+function presentReconciliationItem(
+  row: ReconciliationItemRow,
+): ReconciliationItemDto {
+  return {
+    transactionId: row.id,
+    method: row.method,
+    amount: row.amount,
+    bankReference: row.bankReference,
+    transferContent: row.transferContent,
+    receivedInShiftId: row.receivedInShiftId,
+    reconciliationNote: row.reconciliationNote,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+/**
+ * Read one page of `RECONCILIATION_REQUIRED` cases and its filtered total from
+ * a single `RepeatableRead` snapshot. Reading requires `refunds.approve` or
+ * `reports.read`.
+ */
+export async function listReconciliationTransactions(
+  token: string,
+  query: ReconciliationQuery,
+): Promise<ReconciliationListDto> {
+  await transaction((tx) =>
+    authorizeAnyOf(tx, token, PAYMENTS_RECONCILIATION_READ_PERMISSIONS),
+  );
+  const { rows, count } = await transaction(
+    (tx) => findReconciliationPage(tx, query),
+    "RepeatableRead",
+  );
+  return pageResult(rows.map(presentReconciliationItem), query, count);
+}
+
+function resolveReconciliationShiftId(
+  openShiftId: number | null,
+  existingShiftId: number | null,
+): number {
+  if (existingShiftId !== null) return existingShiftId;
+  if (openShiftId === null) {
+    throw new ApiError(409, "SHIFT_NOT_OPEN");
+  }
+  return openShiftId;
+}
+
+async function resolveAllocationOwners(
+  tx: Transaction,
+  allocations: readonly CashAllocationInput[],
+): Promise<Map<string, number>> {
+  const surchargeIds = [
+    ...new Set(
+      allocations.flatMap((allocation) =>
+        allocation.eventSurchargeId === undefined
+          ? []
+          : [allocation.eventSurchargeId],
+      ),
+    ),
+  ];
+  const rentalIds = [
+    ...new Set(
+      allocations.flatMap((allocation) =>
+        allocation.roomRentalId === undefined ? [] : [allocation.roomRentalId],
+      ),
+    ),
+  ];
+  const surchargeRows = await findEventSurchargeOrderIds(tx, surchargeIds);
+  const rentalRows = await findRoomRentalChargeOrderIds(tx, rentalIds);
+  const surchargeOwners = new Map(
+    surchargeRows.map((row) => [row.id, row.orderId] as const),
+  );
+  const rentalOwners = new Map(
+    rentalRows.map((row) => [row.id, row.roomChargeOrderId] as const),
+  );
+  const owners = new Map<string, number>();
+  for (const allocation of allocations) {
+    const key = paymentAllocationSourceKey(allocation);
+    if (allocation.orderId !== undefined) {
+      owners.set(key, allocation.orderId);
+      continue;
+    }
+    if (allocation.eventSurchargeId !== undefined) {
+      const ownerId = surchargeOwners.get(allocation.eventSurchargeId) ?? null;
+      if (ownerId === null) {
+        throw new ApiError(
+          400,
+          "INVALID_INPUT",
+          "An allocation source does not belong to an order.",
+        );
+      }
+      owners.set(key, ownerId);
+      continue;
+    }
+    const ownerId = rentalOwners.get(allocation.roomRentalId ?? 0) ?? null;
+    if (ownerId === null) {
+      throw new ApiError(
+        400,
+        "INVALID_INPUT",
+        "An allocation source does not belong to an order.",
+      );
+    }
+    owners.set(key, ownerId);
+  }
+  return owners;
+}
+
+function buildReconciliationDueBySource(
+  summaries: ReadonlyMap<number, PaymentSourcesDto>,
+): Map<string, number> {
+  const dueBySource = new Map<string, number>();
+  for (const [orderId, summary] of summaries) {
+    for (const [key, due] of buildDueBySource(orderId, summary)) {
+      dueBySource.set(key, due);
+    }
+  }
+  return dueBySource;
+}
+
+function validateReconciliationAllocations(
+  transactionAmount: number,
+  allocations: readonly CashAllocationInput[],
+  dueBySource: ReadonlyMap<string, number>,
+): Map<string, number> {
+  const requestedBySource = new Map<string, number>();
+  let requestedTotal = 0;
+  for (const allocation of allocations) {
+    const key = paymentAllocationSourceKey(allocation);
+    if (!dueBySource.has(key)) {
+      throw new ApiError(
+        400,
+        "INVALID_INPUT",
+        "An allocation source does not belong to the requested order.",
+      );
+    }
+    if (requestedBySource.has(key)) {
+      throw new ApiError(
+        400,
+        "INVALID_INPUT",
+        "Allocations must target distinct sources.",
+      );
+    }
+    requestedBySource.set(key, allocation.amount);
+    requestedTotal += allocation.amount;
+  }
+  if (requestedTotal !== transactionAmount) {
+    throw new ApiError(
+      400,
+      "INVALID_INPUT",
+      "Allocations must sum to the transaction amount.",
+    );
+  }
+  for (const [key, requested] of requestedBySource) {
+    const due = dueBySource.get(key) ?? 0;
+    if (requested > due) {
+      throw new ApiError(
+        409,
+        "PAYMENT_EXCEEDS_DUE",
+        "An allocation exceeds the remaining due for its source.",
+      );
+    }
+  }
+  return requestedBySource;
+}
+
+function fullyPaidTargetOrderIds(
+  orderIds: readonly number[],
+  summaries: ReadonlyMap<number, PaymentSourcesDto>,
+  dueBySource: ReadonlyMap<string, number>,
+  requestedBySource: ReadonlyMap<string, number>,
+): number[] {
+  const remainingDue = new Map(dueBySource);
+  for (const [key, requested] of requestedBySource) {
+    remainingDue.set(key, (remainingDue.get(key) ?? 0) - requested);
+  }
+  const fullyPaid: number[] = [];
+  for (const orderId of orderIds) {
+    const summary = summaries.get(orderId);
+    if (summary === undefined) continue;
+    const sourceKeys = [...buildDueBySource(orderId, summary).keys()];
+    if (sourceKeys.every((key) => (remainingDue.get(key) ?? 0) === 0)) {
+      fullyPaid.push(orderId);
+    }
+  }
+  return fullyPaid;
+}
+
+function presentReconciliationResolution(
+  row: ReconciliationResolutionRow,
+  fullyPaidOrderIds: readonly number[],
+): ReconciliationResolutionDto {
+  if (row.receivedInShiftId === null || row.reconciliationNote === null) {
+    throw new Error(
+      `Reconciled payment transaction ${row.id} is missing its shift or note.`,
+    );
+  }
+  return {
+    transactionId: row.id,
+    status: "SUCCEEDED",
+    method: row.method,
+    amount: row.amount,
+    bankReference: row.bankReference,
+    transferContent: row.transferContent,
+    receivedInShiftId: row.receivedInShiftId,
+    reconciliationNote: row.reconciliationNote,
+    allocations: row.paymentAllocations,
+    fullyPaidOrderIds: [...fullyPaidOrderIds],
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+/**
+ * Resolve one `RECONCILIATION_REQUIRED` collection case exactly once by
+ * attaching the transaction to its payable sources. Locks follow the shared
+ * payment order (open shift, payment transaction, ascending target orders), and
+ * the status transition, allocations, target order `PAID` updates, and
+ * `PAYMENT_CONFIRMED` audit commit in one transaction.
+ */
+export function reconcilePaymentTransaction(
+  token: string,
+  transactionId: number,
+  input: ReconcilePaymentInput,
+): Promise<ReconciliationResolutionDto> {
+  return transaction(async (tx) => {
+    const actor = await authorize(tx, token, PAYMENTS_RECONCILE_PERMISSION);
+    const locks = await acquirePaymentLocks(tx, {
+      requireShift: false,
+      lockOpenShift: true,
+      transactionId,
+    });
+    const lockedTransaction = locks.transaction;
+    if (lockedTransaction === null) {
+      throw new ApiError(404, "PAYMENT_TRANSACTION_NOT_FOUND");
+    }
+    if (
+      lockedTransaction.kind !== "COLLECTION" ||
+      lockedTransaction.status !== "RECONCILIATION_REQUIRED"
+    ) {
+      throw new ApiError(409, "PAYMENT_NOT_RECONCILABLE");
+    }
+    const shiftId = resolveReconciliationShiftId(
+      locks.shift?.id ?? null,
+      lockedTransaction.receivedInShiftId,
+    );
+    const ownersBySource = await resolveAllocationOwners(tx, input.allocations);
+    const orderIds = [...new Set(ownersBySource.values())].toSorted(
+      (left, right) => left - right,
+    );
+    await lockOrderRows(tx, orderIds);
+    const summaries = new Map<number, PaymentSourcesDto>();
+    for (const orderId of orderIds) {
+      const record = await findOrderPaymentSources(tx, orderId); // NOSONAR -- sequential reads share one interactive transaction connection.
+      if (record === null) {
+        throw new ApiError(
+          400,
+          "INVALID_INPUT",
+          "An allocation source does not belong to an order.",
+        );
+      }
+      if (record.order.status === "CANCELLED") {
+        throw new ApiError(409, "ORDER_CANCELLED");
+      }
+      summaries.set(orderId, summarizePaymentSources(record));
+    }
+    const dueBySource = buildReconciliationDueBySource(summaries);
+    const requestedBySource = validateReconciliationAllocations(
+      lockedTransaction.amount,
+      input.allocations,
+      dueBySource,
+    );
+    const row = await resolveReconciliationTransactionRow(tx, {
+      transactionId,
+      receivedInShiftId: shiftId,
+      reconciliationNote: input.reconciliationNote,
+      allocations: input.allocations.map((allocation) => ({
+        amount: allocation.amount,
+        orderId: allocation.orderId ?? null,
+        eventSurchargeId: allocation.eventSurchargeId ?? null,
+        roomRentalId: allocation.roomRentalId ?? null,
+      })),
+    });
+    const fullyPaidOrderIds = fullyPaidTargetOrderIds(
+      orderIds,
+      summaries,
+      dueBySource,
+      requestedBySource,
+    );
+    await markOrdersPaid(tx, fullyPaidOrderIds);
+    const paidItems = settledPaidItems(
+      await findSettledItemsForOrders(tx, fullyPaidOrderIds),
+    );
+    await audit(
+      tx,
+      buildPaymentConfirmedAudit({
+        transactionId: row.id,
+        employeeId: actor.id,
+        fullyPaidOrderIds,
+        paidItems,
+      }),
+    );
+    return presentReconciliationResolution(row, fullyPaidOrderIds);
+  });
 }

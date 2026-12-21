@@ -1,5 +1,9 @@
 import { MAX_SIGNED_INT } from "../common/constants/database-limits.constants.ts";
-import { PAYMENTS_MANAGE_PERMISSION } from "../modules/payments/payments.constants.ts";
+import { paginationParameters } from "../common/pagination.ts";
+import {
+  PAYMENTS_MANAGE_PERMISSION,
+  PAYMENTS_RECONCILE_PERMISSION,
+} from "../modules/payments/payments.constants.ts";
 import { sePayWebhookPayloadSchema } from "../modules/payments/payment-webhook.ts";
 import {
   cashCollectionInput,
@@ -8,8 +12,15 @@ import {
   paymentWebhookOutput,
   qrIntentInput,
   qrIntentOutput,
+  reconcilePaymentInput,
+  reconciliationListOutput,
+  reconciliationResolutionOutput,
 } from "../modules/payments/payments.schema.ts";
-import { errorResponses, jsonContent } from "./openapi-helpers.ts";
+import {
+  errorResponses,
+  jsonContent,
+  queryParameters,
+} from "./openapi-helpers.ts";
 
 const tags = ["Payments"];
 const security = [{ staffCookie: [] }];
@@ -35,6 +46,8 @@ const paymentSourcesPath = "/api/v1/orders/{orderId}/payment-sources";
 const cashCollectionPath = "/api/v1/orders/{orderId}/payments/cash";
 const qrIntentPath = "/api/v1/orders/{orderId}/payments/qr-intents";
 const paymentWebhookPath = "/api/v1/webhooks/payments";
+const reconciliationPath = "/api/v1/payments/reconciliation";
+const reconcilePath = "/api/v1/payments/{transactionId}/reconcile";
 
 export const paymentPaths = {
   [paymentSourcesPath]: {
@@ -202,6 +215,83 @@ export const paymentPaths = {
           400: "INVALID_INPUT. Valid signature over malformed JSON or invalid webhook payload fields.",
           401: "WEBHOOK_AUTH_FAILED. Missing or unconfigured secret, malformed headers, stale timestamp, or invalid HMAC signature.",
           413: "REQUEST_TOO_LARGE. Request body exceeds 64 KiB.",
+          500: "INTERNAL_ERROR. Details are withheld.",
+        }),
+      },
+    },
+  },
+  [reconciliationPath]: {
+    get: {
+      tags,
+      security,
+      summary: "List payment transactions requiring manual reconciliation",
+      description:
+        `Returns a paginated newest-first list of \`RECONCILIATION_REQUIRED\` transactions with ` +
+        `their method, amount, bank reference, transfer content, recorded shift, reconciliation note, ` +
+        `and timestamps. The total count and page rows share one \`RepeatableRead\` snapshot, and ` +
+        `\`createdAt\` descending with the unique transaction \`id\` descending keeps pages stable. ` +
+        `Requires ${PAYMENTS_RECONCILE_PERMISSION} or reports.read.`,
+      parameters: queryParameters(paginationParameters, {
+        page: "One-based page number. Defaults to 1.",
+        pageSize: "Page size from 1 to 50. Defaults to 10.",
+      }),
+      responses: {
+        "200": {
+          description:
+            "One snapshot-stable page of RECONCILIATION_REQUIRED transactions.",
+          content: jsonContent(reconciliationListOutput),
+        },
+        ...errorResponses([400, 401, 403, 500], {
+          400: "INVALID_INPUT. Malformed or unknown pagination query parameter.",
+          401: "SESSION_REQUIRED. Missing or expired staff session.",
+          403: `FORBIDDEN without ${PAYMENTS_RECONCILE_PERMISSION} or reports.read.`,
+          500: "INTERNAL_ERROR. Details are withheld.",
+        }),
+      },
+    },
+  },
+  [reconcilePath]: {
+    post: {
+      tags,
+      security,
+      summary: "Resolve one reconciliation case manually",
+      description:
+        `Resolves one \`RECONCILIATION_REQUIRED\` collection transaction by attaching it to the supplied ` +
+        `payable source allocations and recording a mandatory reconciliation note. Allocations must target ` +
+        `distinct sources, sum to the transaction amount, and not exceed each source's remaining due. ` +
+        `Locks follow the shared payment order: open shift shared lock when open, payment transaction row, ` +
+        `then target order rows ascending. Resolution without an open shift is allowed only when the case ` +
+        `already has a received shift; otherwise \`receivedInShiftId\` is stamped from the open shift. Works uniformly ` +
+        `for \`CASH\` and \`BANK_TRANSFER\` cases. A successful resolution transitions the transaction to ` +
+        `\`SUCCEEDED\`, saves the note, writes allocations, marks fully settled target orders \`PAID\`, and ` +
+        `writes the \`PAYMENT_CONFIRMED\` audit row in the same transaction without releasing tables or ` +
+        `rooms or marking items prepared. Concurrent or repeated resolution returns 409. ` +
+        `Requires ${PAYMENTS_RECONCILE_PERMISSION}.`,
+      parameters: [
+        {
+          in: "path",
+          name: "transactionId",
+          required: true,
+          description: "Positive 32-bit identifier of the reconciliation transaction.",
+          schema: { type: "integer", minimum: 1, maximum: MAX_SIGNED_INT },
+        },
+      ],
+      requestBody: {
+        required: true,
+        content: jsonContent(reconcilePaymentInput, "input"),
+      },
+      responses: {
+        "200": {
+          description:
+            "Resolved SUCCEEDED transaction with its allocations and fully paid order IDs.",
+          content: jsonContent(reconciliationResolutionOutput),
+        },
+        ...errorResponses([400, 401, 403, 404, 409, 500], {
+          400: "INVALID_INPUT (malformed identifier, blank or over-255 note, invalid or duplicate allocation, allocation source outside the target order, or allocations not summing to the transaction amount).",
+          401: "SESSION_REQUIRED. Missing or expired staff session.",
+          403: `ORIGIN_REJECTED on a foreign origin, or FORBIDDEN without ${PAYMENTS_RECONCILE_PERMISSION}.`,
+          404: "PAYMENT_TRANSACTION_NOT_FOUND. No transaction has the requested identifier.",
+          409: "SHIFT_NOT_OPEN (null-shift case with no open cashier shift), PAYMENT_NOT_RECONCILABLE (already SUCCEEDED or PENDING or not a collection), ORDER_CANCELLED, or PAYMENT_EXCEEDS_DUE (allocation exceeds a source's remaining due).",
           500: "INTERNAL_ERROR. Details are withheld.",
         }),
       },

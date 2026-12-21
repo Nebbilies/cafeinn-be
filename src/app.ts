@@ -57,6 +57,7 @@ import { preparationRoutes } from "./modules/preparation-queue/preparation-queue
 import { orderRoutes } from "./modules/orders/orders.routes.ts";
 import {
   paymentOrderRoutes,
+  paymentRoutes,
   paymentWebhookRoutes,
 } from "./modules/payments/payments.routes.ts";
 import { rentalRoutes } from "./modules/rentals/rentals.routes.ts";
@@ -256,6 +257,7 @@ export function createApp({
       "/api/v1/room-rentals",
       "/api/v1/preparation-queue",
       "/api/v1/orders",
+      "/api/v1/payments",
       "/api/v1/shifts",
     ],
     trustedWrites(new Set([staffOrigin])),
@@ -309,6 +311,7 @@ export function createApp({
   app.use("/api/v1/preparation-queue", preparationRoutes);
   app.use("/api/v1/orders", paymentOrderRoutes(resolvedPaymentConfig));
   app.use("/api/v1/orders", orderRoutes);
+  app.use("/api/v1/payments", paymentRoutes());
   app.use("/api/v1/shifts", shiftRoutes);
   app.use((_request, response) => {
     response

@@ -1,7 +1,18 @@
+import { REPORTS_READ_PERMISSION } from "../../common/constants/permissions.constants.ts";
+
 export const PAYMENT_TRANSACTION_ENTITY_TYPE = "PaymentTransaction" as const;
 
 /** Viewing payable sources and collecting money require the sales till permission. */
 export const PAYMENTS_MANAGE_PERMISSION = "sales.manage" as const;
+
+/** Manual reconciliation resolves unresolved payment cases. */
+export const PAYMENTS_RECONCILE_PERMISSION = "refunds.approve" as const;
+
+/** Reading the reconciliation queue accepts either approval or reporting access. */
+export const PAYMENTS_RECONCILIATION_READ_PERMISSIONS = [
+  PAYMENTS_RECONCILE_PERMISSION,
+  REPORTS_READ_PERMISSION,
+] as const;
 
 export const PAYMENT_WEBHOOK_BODY_LIMIT = "64kb" as const;
 export const PAYMENT_WEBHOOK_SIGNATURE_HEADER = "x-sepay-signature" as const;

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createApp } from "../src/app.ts";
 import { disconnectDatabase, getPrisma } from "../src/database/prisma.ts";
-import { transaction } from "../src/database/transaction.ts";
+import { transaction, type Transaction } from "../src/database/transaction.ts";
 import {
   findConfirmedCollectionById,
   listConfirmedCollectionsForOrder,
@@ -11,15 +11,26 @@ import {
   cashCollectionOutput,
   paymentSourcesOutput,
   qrIntentOutput,
+  reconciliationListOutput,
+  reconciliationResolutionOutput,
 } from "../src/modules/payments/payments.schema.ts";
+import { collectionReportOutput } from "../src/modules/collection-refunds/collection-refunds.schema.ts";
+import { hashPassword } from "../src/modules/auth/auth-password.ts";
 import { buildVietQrPayload } from "../src/modules/payments/vietqr.ts";
 import { formatOrderCode } from "../src/common/utils/order-code.ts";
 import { hashWebhookPayload } from "../src/modules/payments/payment-webhook.ts";
 import {
   currentShiftOutput,
   handoverPreviewOutput,
+  shiftCloseOutput,
+  shiftDetailOutput,
 } from "../src/modules/shifts/shifts.schema.ts";
-import { login, requestJson } from "./support/db-integration.ts";
+import {
+  login,
+  requestJson,
+  waitForLockPoint,
+  withArmedTransactions,
+} from "./support/db-integration.ts";
 import { serve } from "./support/http-fixture.ts";
 import {
   postSignedWebhook,
@@ -103,6 +114,142 @@ function postQrIntent(
     cookie,
     body,
   );
+}
+
+function getReconciliationList(
+  base: string,
+  cookie: string,
+  query = "",
+) {
+  return requestJson(
+    base,
+    "GET",
+    `/api/v1/payments/reconciliation${query}`,
+    cookie,
+  );
+}
+
+function postReconcile(
+  base: string,
+  cookie: string,
+  transactionId: number,
+  body: {
+    reconciliationNote: string;
+    allocations: CashAllocationInput[];
+  },
+) {
+  return requestJson(
+    base,
+    "POST",
+    `/api/v1/payments/${transactionId}/reconcile`,
+    cookie,
+    body,
+  );
+}
+
+function createReconciliationCase(input: {
+  amount: number;
+  method?: "CASH" | "BANK_TRANSFER";
+  receivedInShiftId?: number | null;
+  bankReference?: string;
+  transferContent?: string;
+  reconciliationNote?: string;
+  targetOrderId?: number;
+}) {
+  const method = input.method ?? "BANK_TRANSFER";
+  return db.paymentTransaction.create({
+    data: {
+      receivedInShiftId: input.receivedInShiftId ?? null,
+      kind: "COLLECTION",
+      method,
+      amount: input.amount,
+      status: "RECONCILIATION_REQUIRED",
+      cashTendered: method === "CASH" ? input.amount : null,
+      bankReference: input.bankReference ?? null,
+      transferContent: input.transferContent ?? null,
+      targetOrderId: input.targetOrderId ?? null,
+      reconciliationNote:
+        input.reconciliationNote ?? "Awaiting manual reconciliation",
+    },
+  });
+}
+
+function readOrderCollectionReport(
+  base: string,
+  cookie: string,
+  orderId: number,
+  from: string,
+  to: string,
+) {
+  const query = new URLSearchParams({
+    from,
+    to,
+    orderId: String(orderId),
+    pageSize: "50",
+  });
+  return requestJson(
+    base,
+    "GET",
+    `/api/v1/collection-refund-reports?${query.toString()}`,
+    cookie,
+  );
+}
+
+function assertCompleteOrderReport(
+  report: ReturnType<typeof collectionReportOutput.parse>,
+  expected: {
+    orderId: number;
+    menuItemId: number;
+    method: "CASH" | "BANK_TRANSFER";
+    collected: string;
+    totalItems: number;
+    quantity: number;
+    salesValue: string;
+  },
+) {
+  assert.equal(report.dataStatus, "COMPLETE");
+  assert.deepEqual(report.issues, []);
+  assert.equal(report.summary.collected, expected.collected);
+  assert.equal(report.summary.orderCount, 1);
+  assert.equal(report.summary.fullyCollectedOrderCount, 1);
+  assert.equal(report.summary.partiallyCollectedOrderCount, 0);
+  assert.equal(report.summary.unclassifiedOrderCount, 0);
+  const itemSource = report.summary.sources.find(
+    (source) => source.source === "ORDER_ITEMS",
+  );
+  assert.equal(itemSource?.collected, expected.collected);
+  assert.equal(report.pagination.totalItems, expected.totalItems);
+  assert.equal(report.items.length, expected.totalItems);
+  assert.ok(report.items.every((row) => row.orderId === expected.orderId));
+  assert.ok(report.items.every((row) => row.method === expected.method));
+  assert.equal(report.bestSellingItems.status, "COMPLETE");
+  assert.deepEqual(report.bestSellingItems.items, [
+    {
+      menuItemId: expected.menuItemId,
+      name: "POS coffee",
+      quantity: expected.quantity,
+      salesValue: expected.salesValue,
+    },
+  ]);
+}
+
+async function assertOrderReport(
+  base: string,
+  cookie: string,
+  orderId: number,
+  from: string,
+  to: string,
+  expected: Parameters<typeof assertCompleteOrderReport>[1],
+) {
+  const response = await readOrderCollectionReport(
+    base,
+    cookie,
+    orderId,
+    from,
+    to,
+  );
+  assert.equal(response.status, 200);
+  assertCompleteOrderReport(collectionReportOutput.parse(response.body), expected);
 }
 
 function pendingQrIntentCount(orderId: number) {
@@ -1556,6 +1703,1285 @@ test("payment migration, null-shift handover, per-source breakdown, and public r
       });
       assert.equal(mismatchRow.status, "RECONCILIATION_REQUIRED");
       assert.equal(mismatchRow.receivedInShiftId, null);
+    },
+  );
+
+  const approvePermission = await db.permission.create({
+    data: { code: "refunds.approve" },
+  });
+  const reportPermission = await db.permission.create({
+    data: { code: "reports.read" },
+  });
+  const approverRole = await db.role.findUniqueOrThrow({
+    where: { name: "EVENT_STAFF" },
+  });
+  await db.rolePermission.createMany({
+    data: [
+      { roleId: approverRole.id, permissionId: approvePermission.id },
+      { roleId: approverRole.id, permissionId: reportPermission.id },
+    ],
+  });
+  const approverEmployee = await db.employee.create({
+    data: {
+      username: "payments-approver",
+      fullName: "Payments approver",
+      email: "payments-approver@example.test",
+      passwordHash: await hashPassword(ORDERS_STAFF_PASSWORD),
+      status: "ACTIVE",
+      employeeRoles: { create: { roleId: approverRole.id } },
+    },
+  });
+  const approverSession = await login(
+    base,
+    approverEmployee.username,
+    ORDERS_STAFF_PASSWORD,
+  );
+  const secondApproverEmployee = await db.employee.create({
+    data: {
+      username: "payments-approver-2",
+      fullName: "Payments approver two",
+      email: "payments-approver-2@example.test",
+      passwordHash: await hashPassword(ORDERS_STAFF_PASSWORD),
+      status: "ACTIVE",
+      employeeRoles: { create: { roleId: approverRole.id } },
+    },
+  });
+  const secondApproverSession = await login(
+    base,
+    secondApproverEmployee.username,
+    ORDERS_STAFF_PASSWORD,
+  );
+
+  await context.test(
+    "reconciliation queue paginates RECONCILIATION_REQUIRED cases in a stable RepeatableRead snapshot",
+    async () => {
+      const future = new Date("2030-01-01T00:00:00.000Z");
+      const futureAt = (offsetMs: number) => new Date(future.getTime() + offsetMs);
+      const newer = await db.paymentTransaction.create({
+        data: {
+          receivedInShiftId: fixture.shift.id,
+          kind: "COLLECTION",
+          method: "BANK_TRANSFER",
+          amount: 11_000,
+          status: "RECONCILIATION_REQUIRED",
+          bankReference: "FT_QUEUE_001",
+          transferContent: "MEMO QUEUE ONE",
+          reconciliationNote: "Queue one",
+          createdAt: futureAt(3_000),
+        },
+      });
+      const tieA = await db.paymentTransaction.create({
+        data: {
+          receivedInShiftId: null,
+          kind: "COLLECTION",
+          method: "BANK_TRANSFER",
+          amount: 12_000,
+          status: "RECONCILIATION_REQUIRED",
+          bankReference: "FT_QUEUE_002",
+          transferContent: "MEMO QUEUE TWO",
+          reconciliationNote: "Queue two",
+          createdAt: futureAt(1_000),
+        },
+      });
+      const tieB = await db.paymentTransaction.create({
+        data: {
+          receivedInShiftId: fixture.shift.id,
+          kind: "COLLECTION",
+          method: "BANK_TRANSFER",
+          amount: 13_000,
+          status: "RECONCILIATION_REQUIRED",
+          bankReference: "FT_QUEUE_003",
+          transferContent: "MEMO QUEUE THREE",
+          reconciliationNote: "Queue three",
+          createdAt: futureAt(1_000),
+        },
+      });
+      await db.paymentTransaction.create({
+        data: {
+          receivedInShiftId: fixture.shift.id,
+          kind: "COLLECTION",
+          method: "BANK_TRANSFER",
+          amount: 7_000,
+          status: "SUCCEEDED",
+          bankReference: "FT_QUEUE_SUCCEEDED",
+          createdAt: futureAt(5_000),
+        },
+      });
+      await db.paymentTransaction.create({
+        data: {
+          receivedInShiftId: fixture.shift.id,
+          kind: "COLLECTION",
+          method: "BANK_TRANSFER",
+          amount: 8_000,
+          status: "PENDING",
+          requestKey: "queue-pending-0001",
+          requestFingerprint: "a".repeat(64),
+          createdAt: futureAt(6_000),
+        },
+      });
+
+      const total = await db.paymentTransaction.count({
+        where: { status: "RECONCILIATION_REQUIRED" },
+      });
+      const firstPageResponse = await getReconciliationList(
+        base,
+        approverSession.cookie,
+        "?page=1&pageSize=3",
+      );
+      assert.equal(firstPageResponse.status, 200);
+      const firstPage = reconciliationListOutput.parse(firstPageResponse.body);
+      assert.deepEqual(
+        firstPage.items.map((item) => item.transactionId),
+        [newer.id, tieB.id, tieA.id],
+      );
+      assert.deepEqual(firstPage.pagination, {
+        page: 1,
+        pageSize: 3,
+        totalItems: total,
+        totalPages: Math.ceil(total / 3),
+      });
+      const firstItem = firstPage.items[0];
+      assert.equal(firstItem.method, "BANK_TRANSFER");
+      assert.equal(firstItem.amount, 11_000);
+      assert.equal(firstItem.bankReference, "FT_QUEUE_001");
+      assert.equal(firstItem.transferContent, "MEMO QUEUE ONE");
+      assert.equal(firstItem.receivedInShiftId, fixture.shift.id);
+      assert.equal(firstItem.reconciliationNote, "Queue one");
+      assert.equal(firstItem.createdAt, futureAt(3_000).toISOString());
+      assert.match(firstItem.updatedAt, /^\d{4}-\d{2}-\d{2}T/);
+
+      const secondPageResponse = await getReconciliationList(
+        base,
+        approverSession.cookie,
+        "?page=2&pageSize=3",
+      );
+      assert.equal(secondPageResponse.status, 200);
+      const secondPage = reconciliationListOutput.parse(secondPageResponse.body);
+      assert.equal(secondPage.pagination.totalItems, total);
+      const firstPageIds = new Set(firstPage.items.map((item) => item.transactionId));
+      assert.ok(
+        secondPage.items.every((item) => !firstPageIds.has(item.transactionId)),
+        "consecutive pages never repeat a reconciliation case",
+      );
+
+      let firstRead = false;
+      let movedOut = false;
+      try {
+        await withArmedTransactions(
+          (tx) =>
+            new Proxy(tx, {
+              get(target, property, receiver) {
+                if (property !== "paymentTransaction") {
+                  return Reflect.get(target, property, receiver);
+                }
+                const model = Reflect.get(target, property, receiver);
+                return new Proxy(model, {
+                  get(modelTarget, modelProperty, modelReceiver) {
+                    if (modelProperty !== "findMany" && modelProperty !== "count") {
+                      return Reflect.get(modelTarget, modelProperty, modelReceiver);
+                    }
+                    return async (args: unknown) => {
+                      const result =
+                        modelProperty === "findMany"
+                          ? await modelTarget.findMany(
+                              args as Parameters<typeof modelTarget.findMany>[0],
+                            )
+                          : await modelTarget.count(
+                              args as Parameters<typeof modelTarget.count>[0],
+                            );
+                      if (!firstRead) {
+                        firstRead = true;
+                        await db.paymentTransaction.update({
+                          where: { id: newer.id },
+                          data: { status: "SUCCEEDED" },
+                        });
+                        movedOut = true;
+                      }
+                      return result;
+                    };
+                  },
+                });
+              },
+            }),
+          async () => {
+            const response = await getReconciliationList(
+              base,
+              approverSession.cookie,
+              "?pageSize=50",
+            );
+            assert.equal(response.status, 200);
+            const page = reconciliationListOutput.parse(response.body);
+            assert.equal(page.pagination.totalItems, total);
+            const ids = new Set(page.items.map((item) => item.transactionId));
+            assert.ok(ids.has(newer.id), "the snapshot keeps the original row");
+            assert.ok(ids.has(tieA.id));
+            assert.ok(ids.has(tieB.id));
+          },
+        );
+      } finally {
+        if (movedOut) {
+          await db.paymentTransaction.update({
+            where: { id: newer.id },
+            data: { status: "RECONCILIATION_REQUIRED" },
+          });
+        }
+      }
+      assert.equal(firstRead, true);
+    },
+  );
+
+  await context.test(
+    "manual reconciliation resolves a null-shift bank transfer once, stamps the open shift, and audits settlement",
+    async () => {
+      const table = await seedDiningTable(db, {
+        areaId: fixture.area.id,
+        code: "RC1",
+      });
+      await db.diningTable.update({
+        where: { id: table.id },
+        data: { occupancy: "OCCUPIED" },
+      });
+      const order = await seedOrder(db, {
+        shiftId: fixture.shift.id,
+        diningTableId: table.id,
+        totalAmount: 50_000,
+      });
+      const item = await seedOrderItem(db, {
+        orderId: order.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 2,
+        preparedQuantity: 1,
+        unitPrice: 25_000,
+      });
+      const reconciliation = await createReconciliationCase({
+        amount: 50_000,
+        method: "BANK_TRANSFER",
+        receivedInShiftId: null,
+        bankReference: "FT_RECON_ONE_001",
+        transferContent: "MBVCB DH memo",
+        targetOrderId: order.id,
+      });
+      const body = {
+        reconciliationNote: "  Matched to order  ",
+        allocations: [{ orderId: order.id, amount: 50_000 }],
+      };
+
+      const forbidden = await postReconcile(
+        base,
+        cashierSession.cookie,
+        reconciliation.id,
+        body,
+      );
+      assert.equal(forbidden.status, 403);
+      assert.equal(forbidden.body.error.code, "FORBIDDEN");
+      assert.equal(
+        (await db.paymentTransaction.findUniqueOrThrow({
+          where: { id: reconciliation.id },
+        })).status,
+        "RECONCILIATION_REQUIRED",
+      );
+
+      const response = await postReconcile(
+        base,
+        approverSession.cookie,
+        reconciliation.id,
+        body,
+      );
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("cache-control"), "private, no-store");
+      const result = reconciliationResolutionOutput.parse(response.body);
+      assert.equal(result.transactionId, reconciliation.id);
+      assert.equal(result.status, "SUCCEEDED");
+      assert.equal(result.method, "BANK_TRANSFER");
+      assert.equal(result.amount, 50_000);
+      assert.equal(result.bankReference, "FT_RECON_ONE_001");
+      assert.equal(result.transferContent, "MBVCB DH memo");
+      assert.equal(result.receivedInShiftId, fixture.shift.id);
+      assert.equal(result.reconciliationNote, "Matched to order");
+      assert.deepEqual(result.fullyPaidOrderIds, [order.id]);
+      assert.equal(result.allocations.length, 1);
+      assert.deepEqual(
+        {
+          amount: result.allocations[0].amount,
+          orderId: result.allocations[0].orderId,
+          eventSurchargeId: result.allocations[0].eventSurchargeId,
+          roomRentalId: result.allocations[0].roomRentalId,
+        },
+        {
+          amount: 50_000,
+          orderId: order.id,
+          eventSurchargeId: null,
+          roomRentalId: null,
+        },
+      );
+
+      const stored = await db.paymentTransaction.findUniqueOrThrow({
+        where: { id: reconciliation.id },
+        include: { paymentAllocations: true },
+      });
+      assert.equal(stored.status, "SUCCEEDED");
+      assert.equal(stored.receivedInShiftId, fixture.shift.id);
+      assert.equal(stored.reconciliationNote, "Matched to order");
+      assert.equal(stored.bankReference, "FT_RECON_ONE_001");
+      assert.equal(stored.paymentAllocations.length, 1);
+      assert.equal(stored.paymentAllocations[0].amount, 50_000);
+      assert.equal(stored.paymentAllocations[0].orderId, order.id);
+      assert.equal(
+        (await db.order.findUniqueOrThrow({ where: { id: order.id } })).status,
+        "PAID",
+      );
+      assert.equal(
+        (await db.diningTable.findUniqueOrThrow({ where: { id: table.id } })).occupancy,
+        "OCCUPIED",
+      );
+      assert.equal(
+        (await db.orderItem.findUniqueOrThrow({ where: { id: item.id } })).preparedQuantity,
+        1,
+      );
+      const audit = await readPaymentConfirmedAudit(reconciliation.id);
+      assert.equal(audit.employeeId, approverEmployee.id);
+      assert.deepEqual(audit.details, {
+        fullyPaidOrderIds: [order.id],
+        paidItems: [{ orderItemId: item.id, quantity: 2 }],
+      });
+
+      const repeat = await postReconcile(
+        base,
+        approverSession.cookie,
+        reconciliation.id,
+        body,
+      );
+      assert.equal(repeat.status, 409);
+      assert.equal(repeat.body.error.code, "PAYMENT_NOT_RECONCILABLE");
+      assert.equal(
+        await db.paymentAllocation.count({
+          where: { transactionId: reconciliation.id },
+        }),
+        1,
+      );
+      assert.equal(
+        await db.auditLog.count({
+          where: {
+            action: "PAYMENT_CONFIRMED",
+            entityType: "PaymentTransaction",
+            entityKey: { path: "$.id", equals: reconciliation.id },
+          },
+        }),
+        1,
+      );
+    },
+  );
+
+  await context.test(
+    "manual reconciliation resolves a CASH case preserving its existing shift and keeps a partially paid order OPEN",
+    async () => {
+      const historicalShift = await db.cashierShift.create({
+        data: {
+          employeeId: fixture.employee.id,
+          openedAt: addHours(POS_NOON, -5),
+          closedAt: addHours(POS_NOON, -4),
+          countedCash: 0,
+        },
+      });
+      const order = await seedOrder(db, {
+        shiftId: fixture.shift.id,
+        totalAmount: 50_000,
+      });
+      await seedOrderItem(db, {
+        orderId: order.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 2,
+        unitPrice: 15_000,
+      });
+      const surcharge = await seedEventSurcharge(db, {
+        areaId: fixture.area.id,
+        orderId: order.id,
+        amount: 20_000,
+      });
+      const reconciliation = await createReconciliationCase({
+        amount: 20_000,
+        method: "CASH",
+        receivedInShiftId: historicalShift.id,
+        transferContent: "Cash mismatch",
+        targetOrderId: order.id,
+      });
+      const response = await postReconcile(
+        base,
+        approverSession.cookie,
+        reconciliation.id,
+        {
+          reconciliationNote: "Cash matched to event surcharge",
+          allocations: [{ eventSurchargeId: surcharge.id, amount: 20_000 }],
+        },
+      );
+      assert.equal(response.status, 200);
+      const result = reconciliationResolutionOutput.parse(response.body);
+      assert.equal(result.method, "CASH");
+      assert.equal(result.receivedInShiftId, historicalShift.id);
+      assert.deepEqual(result.fullyPaidOrderIds, []);
+      const stored = await db.paymentTransaction.findUniqueOrThrow({
+        where: { id: reconciliation.id },
+        include: { paymentAllocations: true },
+      });
+      assert.equal(stored.status, "SUCCEEDED");
+      assert.equal(stored.receivedInShiftId, historicalShift.id);
+      assert.equal(stored.paymentAllocations.length, 1);
+      assert.equal(stored.paymentAllocations[0].eventSurchargeId, surcharge.id);
+      assert.equal(
+        (await db.order.findUniqueOrThrow({ where: { id: order.id } })).status,
+        "OPEN",
+      );
+      const audit = await readPaymentConfirmedAudit(reconciliation.id);
+      assert.equal(audit.employeeId, approverEmployee.id);
+      assert.deepEqual(audit.details, {
+        fullyPaidOrderIds: [],
+        paidItems: [],
+      });
+      const sources = await requestJson(
+        base,
+        "GET",
+        `/api/v1/orders/${order.id}/payment-sources`,
+        cashierSession.cookie,
+      );
+      assert.equal(sources.status, 200);
+      const breakdown = paymentSourcesOutput.parse(sources.body);
+      assert.equal(breakdown.status, "OPEN");
+      assert.equal(breakdown.sources.items.dueAmount, 30_000);
+      assert.equal(breakdown.sources.eventSurcharges[0].dueAmount, 0);
+    },
+  );
+
+  await context.test(
+    "manual reconciliation rejects missing, non-reconcilable, over-allocated, mismatched, and closed-shift cases without side effects",
+    async () => {
+      const missing = await postReconcile(
+        base,
+        approverSession.cookie,
+        2_147_483_647,
+        {
+          reconciliationNote: "Missing case",
+          allocations: [{ orderId: 1, amount: 10_000 }],
+        },
+      );
+      assert.equal(missing.status, 404);
+      assert.equal(missing.body.error.code, "PAYMENT_TRANSACTION_NOT_FOUND");
+
+      const order = await seedOrder(db, {
+        shiftId: fixture.shift.id,
+        totalAmount: 30_000,
+      });
+      await seedOrderItem(db, {
+        orderId: order.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 1,
+        unitPrice: 30_000,
+      });
+      const reconciliation = await createReconciliationCase({
+        amount: 40_000,
+        method: "BANK_TRANSFER",
+        receivedInShiftId: fixture.shift.id,
+        bankReference: "FT_RECON_REJECT_001",
+        targetOrderId: order.id,
+      });
+      const mismatch = await postReconcile(
+        base,
+        approverSession.cookie,
+        reconciliation.id,
+        {
+          reconciliationNote: "Missing allocation amount",
+          allocations: [{ orderId: order.id, amount: 30_000 }],
+        },
+      );
+      assert.equal(mismatch.status, 400);
+      assert.equal(mismatch.body.error.code, "INVALID_INPUT");
+      const over = await postReconcile(
+        base,
+        approverSession.cookie,
+        reconciliation.id,
+        {
+          reconciliationNote: "Too much for due",
+          allocations: [{ orderId: order.id, amount: 40_000 }],
+        },
+      );
+      assert.equal(over.status, 409);
+      assert.equal(over.body.error.code, "PAYMENT_EXCEEDS_DUE");
+      const unknownSource = await postReconcile(
+        base,
+        approverSession.cookie,
+        reconciliation.id,
+        {
+          reconciliationNote: "Unknown surcharge",
+          allocations: [{ eventSurchargeId: 2_147_483_647, amount: 40_000 }],
+        },
+      );
+      assert.equal(unknownSource.status, 400);
+      assert.equal(unknownSource.body.error.code, "INVALID_INPUT");
+      assert.equal(
+        (await db.paymentTransaction.findUniqueOrThrow({
+          where: { id: reconciliation.id },
+        })).status,
+        "RECONCILIATION_REQUIRED",
+      );
+      assert.equal(
+        await db.paymentAllocation.count({
+          where: { transactionId: reconciliation.id },
+        }),
+        0,
+      );
+      assert.equal(
+        (await db.order.findUniqueOrThrow({ where: { id: order.id } })).status,
+        "OPEN",
+      );
+      assert.equal(
+        await db.auditLog.count({
+          where: {
+            action: "PAYMENT_CONFIRMED",
+            entityType: "PaymentTransaction",
+            entityKey: { path: "$.id", equals: reconciliation.id },
+          },
+        }),
+        0,
+      );
+
+      const pending = await db.paymentTransaction.create({
+        data: {
+          receivedInShiftId: fixture.shift.id,
+          kind: "COLLECTION",
+          method: "BANK_TRANSFER",
+          amount: 5_000,
+          status: "PENDING",
+          requestKey: "recon-reject-pending-0001",
+          requestFingerprint: "b".repeat(64),
+          targetOrderId: order.id,
+        },
+      });
+      const pendingResponse = await postReconcile(
+        base,
+        approverSession.cookie,
+        pending.id,
+        {
+          reconciliationNote: "Pending case",
+          allocations: [{ orderId: order.id, amount: 5_000 }],
+        },
+      );
+      assert.equal(pendingResponse.status, 409);
+      assert.equal(pendingResponse.body.error.code, "PAYMENT_NOT_RECONCILABLE");
+      const succeeded = await db.paymentTransaction.create({
+        data: {
+          receivedInShiftId: fixture.shift.id,
+          kind: "COLLECTION",
+          method: "BANK_TRANSFER",
+          amount: 5_000,
+          status: "SUCCEEDED",
+          bankReference: "FT_RECON_SUCCEEDED_001",
+        },
+      });
+      const succeededResponse = await postReconcile(
+        base,
+        approverSession.cookie,
+        succeeded.id,
+        {
+          reconciliationNote: "Succeeded case",
+          allocations: [{ orderId: order.id, amount: 5_000 }],
+        },
+      );
+      assert.equal(succeededResponse.status, 409);
+      assert.equal(succeededResponse.body.error.code, "PAYMENT_NOT_RECONCILABLE");
+
+      const noShiftOrder = await seedOrder(db, {
+        shiftId: fixture.shift.id,
+        totalAmount: 20_000,
+      });
+      await seedOrderItem(db, {
+        orderId: noShiftOrder.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 1,
+        unitPrice: 20_000,
+      });
+      const noShiftCase = await createReconciliationCase({
+        amount: 20_000,
+        method: "BANK_TRANSFER",
+        receivedInShiftId: null,
+        bankReference: "FT_RECON_NOSHIFT_001",
+        targetOrderId: noShiftOrder.id,
+      });
+      await withClosedShift(db, fixture.shift.id, async () => {
+        const noShift = await postReconcile(
+          base,
+          approverSession.cookie,
+          noShiftCase.id,
+          {
+            reconciliationNote: "No open shift",
+            allocations: [{ orderId: noShiftOrder.id, amount: 20_000 }],
+          },
+        );
+        assert.equal(noShift.status, 409);
+        assert.equal(noShift.body.error.code, "SHIFT_NOT_OPEN");
+      });
+      assert.equal(
+        (await db.paymentTransaction.findUniqueOrThrow({
+          where: { id: noShiftCase.id },
+        })).status,
+        "RECONCILIATION_REQUIRED",
+      );
+      assert.equal(
+        await db.paymentAllocation.count({
+          where: { transactionId: noShiftCase.id },
+        }),
+        0,
+      );
+      await db.paymentTransaction.deleteMany({
+        where: { id: { in: [pending.id, succeeded.id] } },
+      });
+    },
+  );
+
+  await context.test(
+    "manual reconciliation settles multiple orders and a room rental without changing rental or preparation state",
+    async () => {
+      const extraRoom = await seedRoom(db, "RC2", "Reconcile room");
+      const rental = await seedRental(db, {
+        roomId: extraRoom.id,
+        checkedInAt: addHours(POS_NOON, -2),
+        checkedOutAt: POS_NOON,
+        amount: 30_000,
+      });
+      const orderA = await seedOrder(db, {
+        shiftId: fixture.shift.id,
+        roomRentalId: rental.id,
+        totalAmount: 50_000,
+      });
+      await linkRentalToOrder(db, rental.id, orderA.id);
+      const itemA = await seedOrderItem(db, {
+        orderId: orderA.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 1,
+        unitPrice: 20_000,
+      });
+      const orderB = await seedOrder(db, {
+        shiftId: fixture.shift.id,
+        totalAmount: 40_000,
+      });
+      const itemB = await seedOrderItem(db, {
+        orderId: orderB.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 1,
+        unitPrice: 40_000,
+      });
+      const reconciliation = await createReconciliationCase({
+        amount: 90_000,
+        method: "BANK_TRANSFER",
+        receivedInShiftId: fixture.shift.id,
+        bankReference: "FT_RECON_MULTI_001",
+      });
+      const response = await postReconcile(
+        base,
+        approverSession.cookie,
+        reconciliation.id,
+        {
+          reconciliationNote: "Split across two orders and a room rental",
+          allocations: [
+            { orderId: orderA.id, amount: 20_000 },
+            { roomRentalId: rental.id, amount: 30_000 },
+            { orderId: orderB.id, amount: 40_000 },
+          ],
+        },
+      );
+      assert.equal(response.status, 200);
+      const result = reconciliationResolutionOutput.parse(response.body);
+      assert.deepEqual(result.fullyPaidOrderIds, [orderA.id, orderB.id]);
+      assert.equal(result.allocations.length, 3);
+      assert.equal(
+        (await db.order.findUniqueOrThrow({ where: { id: orderA.id } })).status,
+        "PAID",
+      );
+      assert.equal(
+        (await db.order.findUniqueOrThrow({ where: { id: orderB.id } })).status,
+        "PAID",
+      );
+      const storedRental = await db.roomRental.findUniqueOrThrow({
+        where: { id: rental.id },
+      });
+      assert.equal(storedRental.checkedOutAt?.toISOString(), POS_NOON.toISOString());
+      assert.equal(storedRental.readyConfirmedAt, null);
+      assert.equal(
+        (await db.orderItem.findUniqueOrThrow({ where: { id: itemA.id } }))
+          .preparedQuantity,
+        0,
+      );
+      assert.equal(
+        (await db.orderItem.findUniqueOrThrow({ where: { id: itemB.id } }))
+          .preparedQuantity,
+        0,
+      );
+      const audit = await readPaymentConfirmedAudit(reconciliation.id);
+      assert.equal(audit.employeeId, approverEmployee.id);
+      assert.deepEqual(audit.details, {
+        fullyPaidOrderIds: [orderA.id, orderB.id],
+        paidItems: [
+          { orderItemId: itemA.id, quantity: 1 },
+          { orderItemId: itemB.id, quantity: 1 },
+        ],
+      });
+    },
+  );
+
+  await context.test(
+    "concurrent manual resolutions on one case settle once and the contender fails with 409",
+    async () => {
+      const { order } = await seedOrderLine(db, {
+        shiftId: fixture.shift.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 1,
+        unitPrice: 50_000,
+      });
+      const reconciliation = await createReconciliationCase({
+        amount: 50_000,
+        method: "BANK_TRANSFER",
+        receivedInShiftId: fixture.shift.id,
+        bankReference: "FT_RECON_RACE_001",
+        targetOrderId: order.id,
+      });
+      const bodyFirst = {
+        reconciliationNote: "First resolve",
+        allocations: [{ orderId: order.id, amount: 50_000 }],
+      };
+      const bodySecond = {
+        reconciliationNote: "Second resolve",
+        allocations: [{ orderId: order.id, amount: 50_000 }],
+      };
+      let signalFirstLocked!: () => void;
+      const firstLocked = new Promise<void>((resolve) => {
+        signalFirstLocked = resolve;
+      });
+      let signalContender!: () => void;
+      const contenderDispatched = new Promise<void>((resolve) => {
+        signalContender = resolve;
+      });
+      let releaseGate!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        releaseGate();
+      };
+      let firstArrived = false;
+      const arm = (tx: Transaction): Transaction =>
+        new Proxy(tx, {
+          get(target, property, receiver) {
+            if (property !== "$queryRaw") {
+              return Reflect.get(target, property, receiver);
+            }
+            return async (
+              query: TemplateStringsArray | { sql: string; values: unknown[] },
+              ...values: unknown[]
+            ) => {
+              const rendered = "sql" in query ? query.sql : query.join("?");
+              const parameters = "sql" in query ? query.values : values;
+              const paymentLock =
+                /\bFOR\s+UPDATE\b/i.test(rendered) &&
+                rendered.includes("payment_transactions") &&
+                parameters.includes(reconciliation.id);
+              if (!paymentLock) {
+                return target.$queryRaw(query as TemplateStringsArray, ...values);
+              }
+              if (!firstArrived) {
+                firstArrived = true;
+                const rows = await target.$queryRaw(
+                  query as TemplateStringsArray,
+                  ...values,
+                );
+                signalFirstLocked();
+                await gate;
+                return rows;
+              }
+              signalContender();
+              return target.$queryRaw(query as TemplateStringsArray, ...values);
+            };
+          },
+        });
+      let firstRequest: ReturnType<typeof postReconcile> | undefined;
+      let secondRequest: ReturnType<typeof postReconcile> | undefined;
+      try {
+        await withArmedTransactions(arm, async () => {
+          firstRequest = postReconcile(
+            base,
+            approverSession.cookie,
+            reconciliation.id,
+            bodyFirst,
+          );
+          await waitForLockPoint(
+            firstLocked,
+            firstRequest,
+            "first reconciliation",
+          );
+          secondRequest = postReconcile(
+            base,
+            secondApproverSession.cookie,
+            reconciliation.id,
+            bodySecond,
+          );
+          await waitForLockPoint(
+            contenderDispatched,
+            secondRequest,
+            "contender reconciliation",
+          );
+          release();
+        });
+        if (firstRequest === undefined || secondRequest === undefined) {
+          throw new Error("concurrent reconciliation requests were not started");
+        }
+        const [first, second] = await Promise.all([firstRequest, secondRequest]);
+        assert.equal(first.status, 200);
+        assert.equal(second.status, 409);
+        assert.equal(second.body.error.code, "PAYMENT_NOT_RECONCILABLE");
+        const stored = await db.paymentTransaction.findUniqueOrThrow({
+          where: { id: reconciliation.id },
+          include: { paymentAllocations: true },
+        });
+        assert.equal(stored.status, "SUCCEEDED");
+        assert.equal(stored.reconciliationNote, "First resolve");
+        assert.equal(stored.paymentAllocations.length, 1);
+        assert.equal(
+          await db.paymentAllocation.count({
+            where: { transactionId: reconciliation.id },
+          }),
+          1,
+        );
+        assert.equal(
+          await db.auditLog.count({
+            where: {
+              action: "PAYMENT_CONFIRMED",
+              entityType: "PaymentTransaction",
+              entityKey: { path: "$.id", equals: reconciliation.id },
+            },
+          }),
+          1,
+        );
+        assert.equal(
+          (await db.order.findUniqueOrThrow({ where: { id: order.id } })).status,
+          "PAID",
+        );
+      } finally {
+        release();
+        const started = [firstRequest, secondRequest].filter(
+          (request): request is ReturnType<typeof postReconcile> =>
+            request !== undefined,
+        );
+        await Promise.allSettled(started);
+      }
+    },
+  );
+
+  await context.test(
+    "collection-refunds report stays COMPLETE with accurate paidItems across cash, webhook confirmation, and manual reconciliation",
+    async () => {
+      const from = new Date(Date.now() - 60_000).toISOString();
+      const to = new Date(Date.now() + 3_600_000).toISOString();
+
+      const cashOrder = await seedOrderLine(db, {
+        shiftId: fixture.shift.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 2,
+        unitPrice: 25_000,
+      });
+      const cashResponse = await postCash(
+        base,
+        cashierSession.cookie,
+        cashOrder.order.id,
+        cashBody(
+          50_000,
+          50_000,
+          [{ orderId: cashOrder.order.id, amount: 50_000 }],
+          "report-cash-0001",
+        ),
+      );
+      assert.equal(cashResponse.status, 201);
+
+      const webhookOrder = await seedOrderLine(db, {
+        shiftId: fixture.shift.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 1,
+        unitPrice: 40_000,
+      });
+      const webhookIntentResponse = await postQrIntent(
+        base,
+        cashierSession.cookie,
+        webhookOrder.order.id,
+        { requestKey: "report-webhook-intent-0001" },
+      );
+      assert.equal(webhookIntentResponse.status, 201);
+      const webhookIntent = qrIntentOutput.parse(webhookIntentResponse.body);
+      const webhookResponse = await postSignedWebhook(
+        base,
+        webhookBody({
+          referenceCode: "FT_REPORT_WEBHOOK_001",
+          transferAmount: 40_000,
+          code: null,
+          content: webhookIntent.orderCode,
+        }),
+      );
+      assert.equal(webhookResponse.status, 200);
+
+      const manualOrder = await seedOrderLine(db, {
+        shiftId: fixture.shift.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 1,
+        unitPrice: 30_000,
+      });
+      const manualWebhook = await postSignedWebhook(
+        base,
+        webhookBody({
+          referenceCode: "FT_REPORT_MANUAL_001",
+          transferAmount: 30_000,
+          code: null,
+          content: formatOrderCode(manualOrder.order.id),
+        }),
+      );
+      assert.equal(manualWebhook.status, 200);
+      const manualCase = await db.paymentTransaction.findUniqueOrThrow({
+        where: { bankReference: "FT_REPORT_MANUAL_001" },
+      });
+      assert.equal(manualCase.status, "RECONCILIATION_REQUIRED");
+      const manualResolved = await postReconcile(
+        base,
+        approverSession.cookie,
+        manualCase.id,
+        {
+          reconciliationNote: "Manual report settlement",
+          allocations: [{ orderId: manualOrder.order.id, amount: 30_000 }],
+        },
+      );
+      assert.equal(manualResolved.status, 200);
+
+      await Promise.all([
+        assertOrderReport(
+          base,
+          approverSession.cookie,
+          cashOrder.order.id,
+          from,
+          to,
+          {
+            orderId: cashOrder.order.id,
+            menuItemId: fixture.menuItem.id,
+            method: "CASH",
+            collected: "50000",
+            totalItems: 1,
+            quantity: 2,
+            salesValue: "50000",
+          },
+        ),
+        assertOrderReport(
+          base,
+          approverSession.cookie,
+          webhookOrder.order.id,
+          from,
+          to,
+          {
+            orderId: webhookOrder.order.id,
+            menuItemId: fixture.menuItem.id,
+            method: "BANK_TRANSFER",
+            collected: "40000",
+            totalItems: 1,
+            quantity: 1,
+            salesValue: "40000",
+          },
+        ),
+        assertOrderReport(
+          base,
+          approverSession.cookie,
+          manualOrder.order.id,
+          from,
+          to,
+          {
+            orderId: manualOrder.order.id,
+            menuItemId: fixture.menuItem.id,
+            method: "BANK_TRANSFER",
+            collected: "30000",
+            totalItems: 1,
+            quantity: 1,
+            salesValue: "30000",
+          },
+        ),
+      ]);
+    },
+  );
+
+  await context.test(
+    "manual reconciliation marks an order PAID so explicit table release succeeds afterward without auto-releasing the table",
+    async () => {
+      const table = await seedDiningTable(db, {
+        areaId: fixture.area.id,
+        code: "RC3",
+      });
+      await db.diningTable.update({
+        where: { id: table.id },
+        data: { occupancy: "OCCUPIED" },
+      });
+      const order = await seedOrder(db, {
+        shiftId: fixture.shift.id,
+        diningTableId: table.id,
+        totalAmount: 50_000,
+      });
+      const item = await seedOrderItem(db, {
+        orderId: order.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 1,
+        preparedQuantity: 1,
+        unitPrice: 50_000,
+      });
+      const blocked = await requestJson(
+        base,
+        "POST",
+        `/api/v1/tables/${table.id}/release`,
+        cashierSession.cookie,
+      );
+      assert.equal(blocked.status, 409);
+      assert.equal(blocked.body.error.code, "TABLE_HAS_OPEN_ORDER");
+
+      const reconciliation = await createReconciliationCase({
+        amount: 50_000,
+        method: "BANK_TRANSFER",
+        receivedInShiftId: fixture.shift.id,
+        bankReference: "FT_RECON_TABLE_001",
+        targetOrderId: order.id,
+      });
+      const resolved = await postReconcile(
+        base,
+        approverSession.cookie,
+        reconciliation.id,
+        {
+          reconciliationNote: "Table order settled",
+          allocations: [{ orderId: order.id, amount: 50_000 }],
+        },
+      );
+      assert.equal(resolved.status, 200);
+      assert.equal(
+        (await db.order.findUniqueOrThrow({ where: { id: order.id } })).status,
+        "PAID",
+      );
+      assert.equal(
+        (await db.diningTable.findUniqueOrThrow({ where: { id: table.id } })).occupancy,
+        "OCCUPIED",
+      );
+      assert.equal(
+        (await db.orderItem.findUniqueOrThrow({ where: { id: item.id } })).preparedQuantity,
+        1,
+      );
+
+      const released = await requestJson(
+        base,
+        "POST",
+        `/api/v1/tables/${table.id}/release`,
+        cashierSession.cookie,
+      );
+      assert.equal(released.status, 204);
+      assert.equal(
+        (await db.diningTable.findUniqueOrThrow({ where: { id: table.id } })).occupancy,
+        "VACANT",
+      );
+    },
+  );
+
+  await context.test(
+    "shifts handover preview and close reflect pending QR, reconciliation cases including null shift, and succeeded cash and bank totals",
+    async () => {
+      const baselineResponse = await requestJson(
+        base,
+        "GET",
+        "/api/v1/shifts/current",
+        cashierSession.cookie,
+      );
+      assert.equal(baselineResponse.status, 200);
+      const baseline = currentShiftOutput.parse(baselineResponse.body);
+
+      const pendingOrder = await seedOrderLine(db, {
+        shiftId: fixture.shift.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 1,
+        unitPrice: 40_000,
+      });
+      const pendingIntentResponse = await postQrIntent(
+        base,
+        cashierSession.cookie,
+        pendingOrder.order.id,
+        { requestKey: "shift-pending-qr-0001" },
+      );
+      assert.equal(pendingIntentResponse.status, 201);
+      const pendingIntent = qrIntentOutput.parse(pendingIntentResponse.body);
+
+      const cashOrder = await seedOrderLine(db, {
+        shiftId: fixture.shift.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 1,
+        unitPrice: 25_000,
+      });
+      const cashResponse = await postCash(
+        base,
+        cashierSession.cookie,
+        cashOrder.order.id,
+        cashBody(
+          25_000,
+          25_000,
+          [{ orderId: cashOrder.order.id, amount: 25_000 }],
+          "shift-cash-success-0001",
+        ),
+      );
+      assert.equal(cashResponse.status, 201);
+
+      const bankOrder = await seedOrderLine(db, {
+        shiftId: fixture.shift.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 1,
+        unitPrice: 35_000,
+      });
+      const bankIntentResponse = await postQrIntent(
+        base,
+        cashierSession.cookie,
+        bankOrder.order.id,
+        { requestKey: "shift-bank-intent-0001" },
+      );
+      assert.equal(bankIntentResponse.status, 201);
+      const bankIntent = qrIntentOutput.parse(bankIntentResponse.body);
+      const bankWebhook = await postSignedWebhook(
+        base,
+        webhookBody({
+          referenceCode: "FT_SHIFT_BANK_OK_001",
+          transferAmount: 35_000,
+          code: null,
+          content: bankIntent.orderCode,
+        }),
+      );
+      assert.equal(bankWebhook.status, 200);
+
+      const cashReconciliation = await createReconciliationCase({
+        amount: 15_000,
+        method: "CASH",
+        receivedInShiftId: fixture.shift.id,
+        transferContent: "Cash drawer mismatch",
+      });
+      const bankReconciliation = await createReconciliationCase({
+        amount: 9_000,
+        method: "BANK_TRANSFER",
+        receivedInShiftId: fixture.shift.id,
+        bankReference: "FT_SHIFT_BANK_RECON_001",
+        transferContent: "Bank transfer awaiting review",
+      });
+      const nullShiftReconciliation = await createReconciliationCase({
+        amount: 12_000,
+        method: "BANK_TRANSFER",
+        receivedInShiftId: null,
+        bankReference: "FT_SHIFT_NULL_RECON_001",
+        transferContent: "Unmatched outside shift",
+      });
+
+      const currentResponse = await requestJson(
+        base,
+        "GET",
+        "/api/v1/shifts/current",
+        cashierSession.cookie,
+      );
+      assert.equal(currentResponse.status, 200);
+      const current = currentShiftOutput.parse(currentResponse.body);
+      assert.equal(current.shift.id, fixture.shift.id);
+      assert.deepEqual(current.cash.cashCollections, {
+        count: baseline.cash.cashCollections.count + 2,
+        total: baseline.cash.cashCollections.total + 40_000,
+      });
+      assert.deepEqual(current.cash.cashReconciliationRequired, {
+        count: baseline.cash.cashReconciliationRequired.count + 1,
+        total: baseline.cash.cashReconciliationRequired.total + 15_000,
+      });
+      assert.deepEqual(current.cash.bankTransferCollections, {
+        count: baseline.cash.bankTransferCollections.count + 1,
+        total: baseline.cash.bankTransferCollections.total + 35_000,
+      });
+      assert.equal(current.expectedCash, baseline.expectedCash + 40_000);
+
+      const pendingQr = current.pendingHandover.pendingQrTransactions.find(
+        (row) => row.id === pendingIntent.transactionId,
+      );
+      assert.ok(pendingQr);
+      assert.equal(pendingQr.status, "PENDING");
+      assert.equal(pendingQr.kind, "COLLECTION");
+      assert.equal(pendingQr.method, "BANK_TRANSFER");
+      assert.equal(pendingQr.amount, 40_000);
+      assert.equal(pendingQr.receivedInShiftId, fixture.shift.id);
+
+      const cashReconciliationRow =
+        current.pendingHandover.reconciliationTransactions.find(
+          (row) => row.id === cashReconciliation.id,
+        );
+      assert.ok(cashReconciliationRow);
+      assert.equal(cashReconciliationRow.status, "RECONCILIATION_REQUIRED");
+      assert.equal(cashReconciliationRow.method, "CASH");
+      assert.equal(cashReconciliationRow.amount, 15_000);
+      assert.equal(cashReconciliationRow.receivedInShiftId, fixture.shift.id);
+      const bankReconciliationRow =
+        current.pendingHandover.reconciliationTransactions.find(
+          (row) => row.id === bankReconciliation.id,
+        );
+      assert.ok(bankReconciliationRow);
+      assert.equal(bankReconciliationRow.status, "RECONCILIATION_REQUIRED");
+      assert.equal(bankReconciliationRow.method, "BANK_TRANSFER");
+      assert.equal(bankReconciliationRow.amount, 9_000);
+      assert.equal(bankReconciliationRow.receivedInShiftId, fixture.shift.id);
+      const nullReconciliationRow =
+        current.pendingHandover.reconciliationTransactions.find(
+          (row) => row.id === nullShiftReconciliation.id,
+        );
+      assert.ok(nullReconciliationRow);
+      assert.equal(nullReconciliationRow.status, "RECONCILIATION_REQUIRED");
+      assert.equal(nullReconciliationRow.method, "BANK_TRANSFER");
+      assert.equal(nullReconciliationRow.amount, 12_000);
+      assert.equal(nullReconciliationRow.receivedInShiftId, null);
+
+      const previewResponse = await requestJson(
+        base,
+        "GET",
+        "/api/v1/shifts/handover-preview",
+        cashierSession.cookie,
+      );
+      assert.equal(previewResponse.status, 200);
+      const preview = handoverPreviewOutput.parse(previewResponse.body);
+      assert.deepEqual(preview.pendingHandover, current.pendingHandover);
+
+      const closeResponse = await requestJson(
+        base,
+        "POST",
+        `/api/v1/shifts/${fixture.shift.id}/close`,
+        cashierSession.cookie,
+        { revision: current.revision, countedCash: current.expectedCash },
+      );
+      assert.equal(closeResponse.status, 200);
+      const closed = shiftCloseOutput.parse(closeResponse.body);
+      assert.equal(closed.expectedCash, current.expectedCash);
+      assert.equal(closed.countedCash, current.expectedCash);
+      assert.equal(closed.difference, 0);
+      assert.deepEqual(closed.handover, current.pendingHandover);
+
+      const detailResponse = await requestJson(
+        base,
+        "GET",
+        `/api/v1/shifts/${fixture.shift.id}`,
+        approverSession.cookie,
+      );
+      assert.equal(detailResponse.status, 200);
+      const detail = shiftDetailOutput.parse(detailResponse.body);
+      assert.equal(detail.expectedCash, current.expectedCash);
+      assert.deepEqual(detail.cash.cashCollections, current.cash.cashCollections);
+      assert.deepEqual(
+        detail.cash.cashReconciliationRequired,
+        current.cash.cashReconciliationRequired,
+      );
+      assert.deepEqual(
+        detail.cash.bankTransferCollections,
+        current.cash.bankTransferCollections,
+      );
+      assert.deepEqual(detail.handover, current.pendingHandover);
     },
   );
 });

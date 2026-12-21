@@ -9,14 +9,19 @@ import {
 import {
   cashCollectionInput,
   paymentOrderId,
+  paymentTransactionId,
   qrIntentInput,
+  reconcilePaymentInput,
+  reconciliationQuery,
 } from "./payments.schema.ts";
 import {
   assertCashTenderSufficient,
   collectCash,
   createQrPaymentIntent,
   ingestPaymentWebhook,
+  listReconciliationTransactions,
   readOrderPaymentSources,
+  reconcilePaymentTransaction,
 } from "./payments.service.ts";
 
 export function paymentOrderRoutes(paymentConfig: PaymentConfig) {
@@ -51,6 +56,29 @@ export function paymentOrderRoutes(paymentConfig: PaymentConfig) {
       paymentConfig,
     );
     res.status(result.replayed ? 200 : 201).json(result.intent);
+  });
+
+  return router;
+}
+
+/** Staff reconciliation queue and one-shot manual resolution routes. */
+export function paymentRoutes() {
+  const router = Router();
+
+  router.get("/reconciliation", async (req, res) => {
+    res.json(
+      await listReconciliationTransactions(
+        requireToken(req),
+        reconciliationQuery.parse(req.query),
+      ),
+    );
+  });
+
+  router.post("/:transactionId/reconcile", async (req, res) => {
+    const token = requireToken(req);
+    const transactionId = paymentTransactionId.parse(req.params.transactionId);
+    const input = reconcilePaymentInput.parse(req.body ?? {});
+    res.json(await reconcilePaymentTransaction(token, transactionId, input));
   });
 
   return router;

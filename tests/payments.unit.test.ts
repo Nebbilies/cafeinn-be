@@ -31,6 +31,10 @@ import {
   qrIntentFingerprint,
 } from "../src/modules/payments/payments.service.ts";
 import {
+  reconcilePaymentInput,
+  reconciliationQuery,
+} from "../src/modules/payments/payments.schema.ts";
+import {
   signSePayPayload,
   TEST_WEBHOOK_SECRET,
 } from "./support/payment-webhook-fixture.ts";
@@ -779,6 +783,54 @@ test("buildPaymentMismatchAudit conforms to auditFailureDetails", () => {
     transactionId: 55,
     amount: 40_000,
   });
+});
+
+test("reconcilePaymentInput trims notes, requires allocations, and rejects duplicate sources", () => {
+  const parsed = reconcilePaymentInput.parse({
+    reconciliationNote: "  Matched bank transfer  ",
+    allocations: [
+      { orderId: 7, amount: 50_000 },
+      { eventSurchargeId: 3, amount: 10_000 },
+    ],
+  });
+  assert.equal(parsed.reconciliationNote, "Matched bank transfer");
+  assert.equal(parsed.allocations.length, 2);
+  for (const body of [
+    { reconciliationNote: "   ", allocations: [{ orderId: 7, amount: 10_000 }] },
+    { reconciliationNote: "Note", allocations: [] },
+    {
+      reconciliationNote: "Note",
+      allocations: [
+        { eventSurchargeId: 3, amount: 5_000 },
+        { eventSurchargeId: 3, amount: 5_000 },
+      ],
+    },
+    {
+      reconciliationNote: "Note",
+      allocations: [
+        { roomRentalId: 4, amount: 5_000 },
+        { roomRentalId: 4, amount: 5_000 },
+      ],
+    },
+  ]) {
+    assert.throws(() => reconcilePaymentInput.parse(body));
+  }
+});
+
+test("reconciliationQuery applies pagination defaults, maximum, and rejects unknown fields", () => {
+  assert.deepEqual(reconciliationQuery.parse({}), { page: 1, pageSize: 10 });
+  assert.deepEqual(reconciliationQuery.parse({ page: "2", pageSize: "50" }), {
+    page: 2,
+    pageSize: 50,
+  });
+  for (const query of [
+    { page: "0" },
+    { pageSize: "51" },
+    { page: "1", unknown: "1" },
+    { page: "1.5" },
+  ]) {
+    assert.throws(() => reconciliationQuery.parse(query));
+  }
 });
 
 test("ingestPaymentWebhook records RECONCILIATION_REQUIRED when post-confirmation order update fails", async (context) => {

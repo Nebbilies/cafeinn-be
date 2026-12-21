@@ -7,6 +7,8 @@ import {
   cashCollectionOutput,
   paymentSourcesOutput,
   qrIntentOutput,
+  reconciliationListOutput,
+  reconciliationResolutionOutput,
 } from "../src/modules/payments/payments.schema.ts";
 import {
   cashCollectionFingerprint,
@@ -18,6 +20,7 @@ import {
   assertOperationResponses,
   assertZodSchemaMatches,
   expectInvalidIds,
+  expectInvalidQueries,
   expectStaffSessionRequired,
   expectStaffWriteBoundaries,
   fetchOpenApiDocument,
@@ -40,6 +43,9 @@ const cashCollectionPath = (orderId: string | number) =>
   `/api/v1/orders/${orderId}/payments/cash`;
 const qrIntentPath = (orderId: string | number) =>
   `/api/v1/orders/${orderId}/payments/qr-intents`;
+const reconciliationListPath = "/api/v1/payments/reconciliation";
+const reconcilePath = (transactionId: string | number) =>
+  `/api/v1/payments/${transactionId}/reconcile`;
 
 const qrPaymentConfig = {
   vietQrBankBin: "970422",
@@ -897,4 +903,358 @@ test("payment webhook rejects malformed JSON with 400 and oversized payloads wit
   const tooLarge = await postSignedWebhook(base, oversized);
   assert.equal(tooLarge.status, 413);
   assert.equal((await tooLarge.json()).error.code, "REQUEST_TOO_LARGE");
+});
+
+const validReconcileBody = {
+  reconciliationNote: "Matched bank transfer to the order",
+  allocations: [{ orderId: 7, amount: 50_000 }],
+};
+
+const invalidReconcileBodies = [
+  {},
+  { reconciliationNote: "", allocations: validReconcileBody.allocations },
+  { reconciliationNote: "   ", allocations: validReconcileBody.allocations },
+  {
+    reconciliationNote: "a".repeat(256),
+    allocations: validReconcileBody.allocations,
+  },
+  { reconciliationNote: 7, allocations: validReconcileBody.allocations },
+  { reconciliationNote: validReconcileBody.reconciliationNote },
+  { reconciliationNote: validReconcileBody.reconciliationNote, allocations: [] },
+  {
+    reconciliationNote: validReconcileBody.reconciliationNote,
+    allocations: [{}],
+  },
+  {
+    reconciliationNote: validReconcileBody.reconciliationNote,
+    allocations: [{ orderId: 7, eventSurchargeId: 3, amount: 50_000 }],
+  },
+  {
+    reconciliationNote: validReconcileBody.reconciliationNote,
+    allocations: [{ orderId: 7, amount: 0 }],
+  },
+  {
+    reconciliationNote: validReconcileBody.reconciliationNote,
+    allocations: [{ orderId: 7, amount: -1 }],
+  },
+  {
+    reconciliationNote: validReconcileBody.reconciliationNote,
+    allocations: [{ orderId: 7, amount: 1.5 }],
+  },
+  {
+    reconciliationNote: validReconcileBody.reconciliationNote,
+    allocations: [{ orderId: 7, amount: "50000" }],
+  },
+  {
+    reconciliationNote: validReconcileBody.reconciliationNote,
+    allocations: [{ orderId: 7, amount: MAX_UNSIGNED_INT + 1 }],
+  },
+  {
+    reconciliationNote: validReconcileBody.reconciliationNote,
+    allocations: [
+      { orderId: 7, amount: 20_000 },
+      { orderId: 7, amount: 30_000 },
+    ],
+  },
+  {
+    reconciliationNote: validReconcileBody.reconciliationNote,
+    allocations: [{ eventSurchargeId: 3, amount: 50_000, extra: 1 }],
+  },
+  {
+    reconciliationNote: validReconcileBody.reconciliationNote,
+    allocations: [{ orderId: 7, amount: 50_000 }],
+    unexpected: true,
+  },
+  "not-an-object",
+];
+
+test("reconciliation endpoints require a staff session, trusted origin, valid IDs, query, and body before storage", async (context) => {
+  const base = await serve(createApp(), context);
+  await expectStaffWriteBoundaries(
+    base,
+    reconcilePath,
+    validReconcileBody,
+    invalidReconcileBodies,
+  );
+  await expectStaffSessionRequired(base, [["GET", reconciliationListPath]]);
+  await expectInvalidQueries(
+    base,
+    reconciliationListPath,
+    [
+      "page=0",
+      "page=-1",
+      "page=abc",
+      "page=1.5",
+      "pageSize=0",
+      "pageSize=51",
+      "pageSize=abc",
+      "unknown=1",
+    ],
+    TEST_STAFF_COOKIE,
+  );
+});
+
+const reconciliationRows = [
+  {
+    id: 105,
+    method: "BANK_TRANSFER" as const,
+    amount: 50_000,
+    bankReference: "FT-RECON-LIST-1",
+    transferContent: "DH007",
+    receivedInShiftId: null,
+    reconciliationNote: "Unmatched transfer",
+    createdAt: new Date("2026-12-21T03:00:00.000Z"),
+    updatedAt: new Date("2026-12-21T03:05:00.000Z"),
+  },
+  {
+    id: 104,
+    method: "CASH" as const,
+    amount: 20_000,
+    bankReference: null,
+    transferContent: null,
+    receivedInShiftId: 3,
+    reconciliationNote: "Cash awaiting reconciliation",
+    createdAt: new Date("2026-12-21T02:00:00.000Z"),
+    updatedAt: new Date("2026-12-21T02:10:00.000Z"),
+  },
+];
+
+function stubReconciliationListDb(
+  permissions: string[],
+  totalItems = reconciliationRows.length,
+) {
+  const client = getPrisma("mysql://user:password@localhost:3306/unused");
+  const auth = fakeAuthTx(staff(permissions)).tx;
+  const state: {
+    listArgs?: Record<string, unknown>;
+    countArgs?: Record<string, unknown>;
+    isolationLevels: (string | undefined)[];
+  } = { isolationLevels: [] };
+  const tx = {
+    ...auth,
+    paymentTransaction: {
+      findMany: async (args: Record<string, unknown>) => {
+        state.listArgs = args;
+        return reconciliationRows;
+      },
+      count: async (args: Record<string, unknown>) => {
+        state.countArgs = args;
+        return totalItems;
+      },
+    },
+  };
+  Object.defineProperty(client, "$transaction", {
+    configurable: true,
+    value: async (
+      work: (transactionClient: typeof tx) => Promise<unknown>,
+      options?: { isolationLevel?: string },
+    ) => {
+      state.isolationLevels.push(options?.isolationLevel);
+      return work(tx);
+    },
+  });
+  return state;
+}
+
+test("reconciliation list authorizes refunds.approve or reports.read and reads one RepeatableRead snapshot", async (context) => {
+  context.after(disconnectDatabase);
+  const base = await serve(createApp(), context);
+  const headers = { cookie: TEST_STAFF_COOKIE };
+
+  stubReconciliationListDb(["sales.manage"]);
+  const denied = await fetch(base + reconciliationListPath, { headers });
+  assert.equal(denied.status, 403);
+  assert.equal((await denied.json()).error.code, "FORBIDDEN");
+
+  const approverState = stubReconciliationListDb(["refunds.approve"]);
+  const listed = await fetch(base + reconciliationListPath, { headers });
+  assert.equal(listed.status, 200);
+  const body = reconciliationListOutput.parse(await listed.json());
+  assert.deepEqual(
+    body.items.map((item) => ({
+      transactionId: item.transactionId,
+      method: item.method,
+      amount: item.amount,
+      bankReference: item.bankReference,
+      transferContent: item.transferContent,
+      receivedInShiftId: item.receivedInShiftId,
+      reconciliationNote: item.reconciliationNote,
+      createdAt: item.createdAt,
+      updatedAt: item.updatedAt,
+    })),
+    [
+      {
+        transactionId: 105,
+        method: "BANK_TRANSFER",
+        amount: 50_000,
+        bankReference: "FT-RECON-LIST-1",
+        transferContent: "DH007",
+        receivedInShiftId: null,
+        reconciliationNote: "Unmatched transfer",
+        createdAt: "2026-12-21T03:00:00.000Z",
+        updatedAt: "2026-12-21T03:05:00.000Z",
+      },
+      {
+        transactionId: 104,
+        method: "CASH",
+        amount: 20_000,
+        bankReference: null,
+        transferContent: null,
+        receivedInShiftId: 3,
+        reconciliationNote: "Cash awaiting reconciliation",
+        createdAt: "2026-12-21T02:00:00.000Z",
+        updatedAt: "2026-12-21T02:10:00.000Z",
+      },
+    ],
+  );
+  assert.deepEqual(body.pagination, {
+    page: 1,
+    pageSize: 10,
+    totalItems: 2,
+    totalPages: 1,
+  });
+  assert.deepEqual(approverState.listArgs?.where, {
+    status: "RECONCILIATION_REQUIRED",
+  });
+  assert.deepEqual(approverState.listArgs?.orderBy, [
+    { createdAt: "desc" },
+    { id: "desc" },
+  ]);
+  assert.equal(approverState.listArgs?.skip, 0);
+  assert.equal(approverState.listArgs?.take, 10);
+  assert.deepEqual(approverState.countArgs?.where, {
+    status: "RECONCILIATION_REQUIRED",
+  });
+  assert.deepEqual(approverState.isolationLevels, [
+    "ReadCommitted",
+    "RepeatableRead",
+  ]);
+
+  const reporterState = stubReconciliationListDb(["reports.read"], 5);
+  const secondPage = await fetch(
+    base + reconciliationListPath + "?page=2&pageSize=2",
+    { headers },
+  );
+  assert.equal(secondPage.status, 200);
+  const page = reconciliationListOutput.parse(await secondPage.json());
+  assert.deepEqual(page.pagination, {
+    page: 2,
+    pageSize: 2,
+    totalItems: 5,
+    totalPages: 3,
+  });
+  assert.equal(reporterState.listArgs?.skip, 2);
+  assert.equal(reporterState.listArgs?.take, 2);
+  assert.deepEqual(reporterState.isolationLevels, [
+    "ReadCommitted",
+    "RepeatableRead",
+  ]);
+});
+
+function stubReconcileAuthorizationDb(permissions: string[]) {
+  const client = getPrisma("mysql://user:password@localhost:3306/unused");
+  const auth = fakeAuthTx(staff(permissions)).tx;
+  Object.defineProperty(client, "$transaction", {
+    configurable: true,
+    value: async (work: (transactionClient: typeof auth) => Promise<unknown>) =>
+      work(auth),
+  });
+}
+
+test("manual reconciliation requires refunds.approve before acquiring any lock", async (context) => {
+  context.after(disconnectDatabase);
+  const base = await serve(createApp(), context);
+  const headers = {
+    cookie: TEST_STAFF_COOKIE,
+    "content-type": "application/json",
+  };
+  for (const permissions of [
+    ["sales.manage", "refunds.request"],
+    ["reports.read"],
+  ]) {
+    stubReconcileAuthorizationDb(permissions);
+    const response = await fetch(base + reconcilePath(7), {
+      method: "POST",
+      headers,
+      body: JSON.stringify(validReconcileBody),
+    });
+    assert.equal(response.status, 403, permissions.join(","));
+    assert.equal((await response.json()).error.code, "FORBIDDEN");
+  }
+});
+
+test("OpenAPI documents the reconciliation queue and manual resolution endpoints", async (context) => {
+  const base = await serve(createApp(), context);
+  const document = await fetchOpenApiDocument(base);
+
+  const listPath = "/api/v1/payments/reconciliation";
+  const listOperation = openApiStaffOnlyOperations(document, listPath, [
+    "get",
+  ]).get;
+  assert.ok(listOperation);
+  assert.match(listOperation.description ?? "", /refunds\.approve/);
+  assert.match(listOperation.description ?? "", /reports\.read/);
+  assertOperationResponses(
+    listOperation,
+    ["200", "400", "401", "403", "500"],
+    `GET ${listPath}`,
+  );
+  assert.match(listOperation.responses["400"].description ?? "", /INVALID_INPUT/);
+  assert.match(listOperation.responses["401"].description ?? "", /SESSION_REQUIRED/);
+  assert.match(listOperation.responses["403"].description ?? "", /FORBIDDEN/);
+  assertZodSchemaMatches(
+    listOperation.responses["200"].content?.["application/json"]?.schema,
+    reconciliationListOutput,
+  );
+  assert.deepEqual(
+    sortedKeys(
+      Object.fromEntries(
+        (listOperation.parameters ?? []).map((parameter) => [parameter.name, true]),
+      ),
+    ),
+    ["page", "pageSize"],
+  );
+
+  const reconcilePathTemplate = "/api/v1/payments/{transactionId}/reconcile";
+  const reconcileOperation = openApiStaffOnlyOperations(
+    document,
+    reconcilePathTemplate,
+    ["post"],
+  ).post;
+  assert.ok(reconcileOperation);
+  assert.match(reconcileOperation.description ?? "", /refunds\.approve/);
+  assertOperationResponses(
+    reconcileOperation,
+    ["200", "400", "401", "403", "404", "409", "500"],
+    `POST ${reconcilePathTemplate}`,
+  );
+  assert.match(reconcileOperation.responses["400"].description ?? "", /INVALID_INPUT/);
+  assert.match(reconcileOperation.responses["401"].description ?? "", /SESSION_REQUIRED/);
+  assert.match(reconcileOperation.responses["403"].description ?? "", /ORIGIN_REJECTED/);
+  assert.match(reconcileOperation.responses["403"].description ?? "", /FORBIDDEN/);
+  assert.match(
+    reconcileOperation.responses["404"].description ?? "",
+    /PAYMENT_TRANSACTION_NOT_FOUND/,
+  );
+  for (const code of [
+    "SHIFT_NOT_OPEN",
+    "PAYMENT_NOT_RECONCILABLE",
+    "PAYMENT_EXCEEDS_DUE",
+    "ORDER_CANCELLED",
+  ]) {
+    assert.match(
+      reconcileOperation.responses["409"].description ?? "",
+      new RegExp(code),
+      code,
+    );
+  }
+  assertZodSchemaMatches(
+    reconcileOperation.responses["200"].content?.["application/json"]?.schema,
+    reconciliationResolutionOutput,
+  );
+  assertStrictBodyProperties(reconcileOperation, [
+    "allocations",
+    "reconciliationNote",
+  ]);
+  assert.equal((await fetch(`${base}/api-docs/`)).status, 200);
 });

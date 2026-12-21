@@ -5,6 +5,7 @@ import type {
   TransactionStatus,
 } from "../../generated/prisma/enums.ts";
 import type { Transaction } from "../../database/transaction.ts";
+import { pageOffset } from "../../common/pagination.ts";
 
 const orderPaymentSourceFields = {
   id: true,
@@ -340,6 +341,28 @@ export function markOrderPaid(tx: Transaction, orderId: number) {
   });
 }
 
+/** Mark every fully settled target order PAID in one statement. */
+export function markOrdersPaid(tx: Transaction, orderIds: readonly number[]) {
+  if (orderIds.length === 0) return Promise.resolve({ count: 0 });
+  return tx.order.updateMany({
+    where: { id: { in: [...orderIds] } },
+    data: { status: "PAID" },
+  });
+}
+
+/** Non-cancelled quantities of every line on each fully settled order. */
+export function findSettledItemsForOrders(
+  tx: Transaction,
+  orderIds: readonly number[],
+) {
+  if (orderIds.length === 0) return Promise.resolve([]);
+  return tx.orderItem.findMany({
+    where: { orderId: { in: [...orderIds] } },
+    orderBy: { id: "asc" },
+    select: { id: true, quantity: true, cancelledQuantity: true },
+  });
+}
+
 /** Non-cancelled quantities of every line on an order being settled. */
 export function findOrderSettledItems(tx: Transaction, orderId: number) {
   return tx.orderItem.findMany({
@@ -453,5 +476,111 @@ export function createReconciliationTransactionRow(
       reconciliationNote: input.reconciliationNote,
     },
     select: { id: true, status: true },
+  });
+}
+
+const reconciliationItemFields = {
+  id: true,
+  method: true,
+  amount: true,
+  bankReference: true,
+  transferContent: true,
+  receivedInShiftId: true,
+  reconciliationNote: true,
+  createdAt: true,
+  updatedAt: true,
+} as const;
+
+export type ReconciliationItemRow = Prisma.PaymentTransactionGetPayload<{
+  select: typeof reconciliationItemFields;
+}>;
+
+const reconciliationResolutionFields = {
+  ...reconciliationItemFields,
+  status: true,
+  paymentAllocations: {
+    orderBy: { id: "asc" as const },
+    select: {
+      id: true,
+      amount: true,
+      orderId: true,
+      eventSurchargeId: true,
+      roomRentalId: true,
+    },
+  },
+} as const;
+
+export type ReconciliationResolutionRow = Prisma.PaymentTransactionGetPayload<{
+  select: typeof reconciliationResolutionFields;
+}>;
+
+/**
+ * One newest-first page of unresolved reconciliation cases and the matching
+ * total. The caller reads both inside one `RepeatableRead` transaction so the
+ * page and total share a snapshot, and the unique ID tie-breaker keeps
+ * consecutive pages stable when timestamps match.
+ */
+export async function findReconciliationPage(
+  tx: Transaction,
+  query: { page: number; pageSize: number },
+) {
+  const where = { status: "RECONCILIATION_REQUIRED" as const };
+  const rows = await tx.paymentTransaction.findMany({
+    where,
+    select: reconciliationItemFields,
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    skip: pageOffset(query),
+    take: query.pageSize,
+  });
+  const count = await tx.paymentTransaction.count({ where });
+  return { rows, count };
+}
+
+export function findEventSurchargeOrderIds(
+  tx: Transaction,
+  eventSurchargeIds: readonly number[],
+) {
+  if (eventSurchargeIds.length === 0) return Promise.resolve([]);
+  return tx.eventSurcharge.findMany({
+    where: { id: { in: [...eventSurchargeIds] } },
+    select: { id: true, orderId: true },
+  });
+}
+
+export function findRoomRentalChargeOrderIds(
+  tx: Transaction,
+  roomRentalIds: readonly number[],
+) {
+  if (roomRentalIds.length === 0) return Promise.resolve([]);
+  return tx.roomRental.findMany({
+    where: { id: { in: [...roomRentalIds] } },
+    select: { id: true, roomChargeOrderId: true },
+  });
+}
+
+export type ResolveReconciliationInput = {
+  transactionId: number;
+  receivedInShiftId: number;
+  reconciliationNote: string;
+  allocations: Prisma.PaymentAllocationUncheckedCreateWithoutTransactionInput[];
+};
+
+/**
+ * Mark one locked reconciliation case `SUCCEEDED`, stamp its final shift and
+ * staff note, and attach its source allocations in the caller's transaction.
+ */
+export function resolveReconciliationTransactionRow(
+  tx: Transaction,
+  input: ResolveReconciliationInput,
+): Promise<ReconciliationResolutionRow> {
+  return tx.paymentTransaction.update({
+    where: { id: input.transactionId },
+    data: {
+      status: "SUCCEEDED",
+      receivedInShiftId: input.receivedInShiftId,
+      reconciliationNote: input.reconciliationNote,
+      paymentAllocations: { create: input.allocations },
+    },
+    select: reconciliationResolutionFields,
   });
 }
