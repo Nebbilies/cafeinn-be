@@ -137,6 +137,22 @@ export const cashCollectionOutput = z.strictObject({
   replayed: z.boolean(),
 });
 
+export const qrIntentInput = z.strictObject({
+  requestKey: requestKeyValue,
+  amount: positiveMoney.optional(),
+});
+
+export const qrIntentOutput = z.strictObject({
+  transactionId: id,
+  orderId: id,
+  orderCode: z.string(),
+  amount: positiveMoney,
+  status: z.literal("PENDING"),
+  transferContent: z.string(),
+  qrPayload: z.string(),
+  expiresAt: instant,
+});
+
 export type ItemPaymentSourceDto = z.infer<typeof itemPaymentSourceDto>;
 export type EventSurchargePaymentSourceDto = z.infer<
   typeof eventSurchargePaymentSourceDto
@@ -148,3 +164,5 @@ export type PaymentSourcesDto = z.infer<typeof paymentSourcesOutput>;
 export type CashCollectionInput = z.infer<typeof cashCollectionInput>;
 export type CashAllocationInput = z.infer<typeof cashAllocationInput>;
 export type CashCollectionDto = z.infer<typeof cashCollectionOutput>;
+export type QrIntentInput = z.infer<typeof qrIntentInput>;
+export type QrIntentDto = z.infer<typeof qrIntentOutput>;

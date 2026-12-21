@@ -8,8 +8,15 @@ import { acquirePaymentLocks } from "../src/modules/payments/payments.locks.ts";
 import type { OrderPaymentSourcesRecord } from "../src/modules/payments/payments.repository.ts";
 import { summarizePaymentSources } from "../src/modules/payments/payments.summary.ts";
 import {
+  DEFAULT_PAYMENT_QR_TTL_SECONDS,
+  DEFAULT_PAYMENT_WEBHOOK_MAX_DRIFT_SECONDS,
+  readEnvironment,
+} from "../src/config/env.ts";
+import { buildVietQrPayload, crc16CcittFalse } from "../src/modules/payments/vietqr.ts";
+import {
   assertCashTenderSufficient,
   cashCollectionFingerprint,
+  qrIntentFingerprint,
 } from "../src/modules/payments/payments.service.ts";
 
 const CHECKED_IN = new Date("2026-12-21T02:00:00.000Z");
@@ -369,4 +376,174 @@ test("assertCashTenderSufficient rejects under-tender with CASH_INSUFFICIENT and
   assert.doesNotThrow(() =>
     assertCashTenderSufficient({ amount: 50_000, cashTendered: 100_000 }),
   );
+});
+
+function parseTlv(value: string): { tag: string; length: number; value: string }[] {
+  const fields: { tag: string; length: number; value: string }[] = [];
+  let offset = 0;
+  while (offset < value.length) {
+    const tag = value.slice(offset, offset + 2);
+    const length = Number(value.slice(offset + 2, offset + 4));
+    const start = offset + 4;
+    const content = value.slice(start, start + length);
+    assert.equal(content.length, length, `TLV ${tag} length`);
+    fields.push({ tag, length, value: content });
+    offset = start + length;
+  }
+  assert.equal(offset, value.length);
+  return fields;
+}
+
+test("crc16CcittFalse matches the standard CCITT-FALSE test vectors", () => {
+  assert.equal(crc16CcittFalse("123456789"), "29B1");
+  assert.equal(crc16CcittFalse(""), "FFFF");
+});
+
+test("buildVietQrPayload encodes the EMVCo NAPAS 247 TLV structure and trailing CRC", () => {
+  const payload = buildVietQrPayload({
+    bankBin: "970422",
+    accountNumber: "0123456789",
+    amount: 125_000,
+    transferContent: "DH007",
+  });
+  const fields = parseTlv(payload);
+  assert.deepEqual(
+    fields.map((field) => field.tag),
+    ["00", "01", "38", "53", "54", "58", "62", "63"],
+  );
+  const byTag = Object.fromEntries(fields.map((field) => [field.tag, field.value]));
+  assert.equal(byTag["00"], "01");
+  assert.equal(byTag["01"], "12");
+  assert.equal(byTag["53"], "704");
+  assert.equal(byTag["54"], "125000");
+  assert.equal(byTag["58"], "VN");
+
+  const merchant = parseTlv(byTag["38"]);
+  assert.deepEqual(
+    merchant.map((field) => field.tag),
+    ["00", "01", "02"],
+  );
+  const merchantByTag = Object.fromEntries(
+    merchant.map((field) => [field.tag, field.value]),
+  );
+  assert.equal(merchantByTag["00"], "A000000727");
+  assert.equal(merchantByTag["02"], "QRIBFTTA");
+
+  const beneficiary = parseTlv(merchantByTag["01"]);
+  assert.deepEqual(
+    beneficiary.map((field) => field.tag),
+    ["00", "01"],
+  );
+  const beneficiaryByTag = Object.fromEntries(
+    beneficiary.map((field) => [field.tag, field.value]),
+  );
+  assert.equal(beneficiaryByTag["00"], "970422");
+  assert.equal(beneficiaryByTag["01"], "0123456789");
+
+  const additional = parseTlv(byTag["62"]);
+  assert.deepEqual(
+    additional.map((field) => field.tag),
+    ["08"],
+  );
+  assert.equal(additional[0].value, "DH007");
+
+  assert.match(byTag["63"], /^[0-9A-F]{4}$/);
+  assert.equal(byTag["63"], crc16CcittFalse(payload.slice(0, -4)));
+  assert.ok(payload.endsWith("6304" + byTag["63"]));
+});
+
+test("buildVietQrPayload rejects malformed bank, account, amount, and transfer content", () => {
+  const valid = {
+    bankBin: "970422",
+    accountNumber: "0123456789",
+    amount: 50_000,
+    transferContent: "DH007",
+  };
+  assert.throws(() => buildVietQrPayload({ ...valid, bankBin: "97042" }), /bank BIN/i);
+  assert.throws(
+    () => buildVietQrPayload({ ...valid, accountNumber: "ACCT-123" }),
+    /account number/i,
+  );
+  assert.throws(() => buildVietQrPayload({ ...valid, amount: 0 }), /amount/i);
+  assert.throws(() => buildVietQrPayload({ ...valid, amount: 1.5 }), /amount/i);
+  assert.throws(
+    () => buildVietQrPayload({ ...valid, transferContent: "ĐH007" }),
+    /transfer content/i,
+  );
+});
+
+test("environment keeps payment settings optional with QR TTL and webhook drift defaults", () => {
+  const defaults = readEnvironment({});
+  assert.equal(defaults.VIETQR_BANK_BIN, undefined);
+  assert.equal(defaults.VIETQR_ACCOUNT_NUMBER, undefined);
+  assert.equal(defaults.VIETQR_ACCOUNT_NAME, undefined);
+  assert.equal(defaults.PAYMENT_WEBHOOK_SECRET, undefined);
+  assert.equal(defaults.PAYMENT_QR_TTL_SECONDS, DEFAULT_PAYMENT_QR_TTL_SECONDS);
+  assert.equal(defaults.PAYMENT_QR_TTL_SECONDS, 900);
+  assert.equal(
+    defaults.PAYMENT_WEBHOOK_MAX_DRIFT_SECONDS,
+    DEFAULT_PAYMENT_WEBHOOK_MAX_DRIFT_SECONDS,
+  );
+  assert.equal(defaults.PAYMENT_WEBHOOK_MAX_DRIFT_SECONDS, 300);
+
+  const configured = readEnvironment({
+    VIETQR_BANK_BIN: "970422",
+    VIETQR_ACCOUNT_NUMBER: "0123456789",
+    VIETQR_ACCOUNT_NAME: "CafeInn",
+    PAYMENT_QR_TTL_SECONDS: "600",
+    PAYMENT_WEBHOOK_SECRET: "a".repeat(16),
+    PAYMENT_WEBHOOK_MAX_DRIFT_SECONDS: "120",
+  });
+  assert.equal(configured.VIETQR_BANK_BIN, "970422");
+  assert.equal(configured.VIETQR_ACCOUNT_NUMBER, "0123456789");
+  assert.equal(configured.VIETQR_ACCOUNT_NAME, "CafeInn");
+  assert.equal(configured.PAYMENT_QR_TTL_SECONDS, 600);
+  assert.equal(configured.PAYMENT_WEBHOOK_SECRET, "a".repeat(16));
+  assert.equal(configured.PAYMENT_WEBHOOK_MAX_DRIFT_SECONDS, 120);
+});
+
+test("environment rejects malformed payment settings when present", () => {
+  for (const value of ["97042", "9704220", "abcdef", "97042a", ""]) {
+    assert.throws(
+      () => readEnvironment({ VIETQR_BANK_BIN: value }),
+      /VIETQR_BANK_BIN/,
+      `VIETQR_BANK_BIN=${value}`,
+    );
+  }
+  for (const value of ["ACCT-123", "tài khoản", ""]) {
+    assert.throws(
+      () => readEnvironment({ VIETQR_ACCOUNT_NUMBER: value }),
+      /VIETQR_ACCOUNT_NUMBER/,
+      value,
+    );
+  }
+  assert.throws(
+    () => readEnvironment({ VIETQR_ACCOUNT_NAME: "   " }),
+    /VIETQR_ACCOUNT_NAME/,
+  );
+  for (const value of ["0", "-1", "1.5", "abc", ""]) {
+    assert.throws(
+      () => readEnvironment({ PAYMENT_QR_TTL_SECONDS: value }),
+      /PAYMENT_QR_TTL_SECONDS/,
+      value,
+    );
+    assert.throws(
+      () => readEnvironment({ PAYMENT_WEBHOOK_MAX_DRIFT_SECONDS: value }),
+      /PAYMENT_WEBHOOK_MAX_DRIFT_SECONDS/,
+      value,
+    );
+  }
+  assert.throws(
+    () => readEnvironment({ PAYMENT_WEBHOOK_SECRET: "too-short" }),
+    /PAYMENT_WEBHOOK_SECRET/,
+  );
+});
+
+test("qrIntentFingerprint is stable and distinguishes order and explicit versus default amount", () => {
+  const explicit = qrIntentFingerprint(7, { amount: 50_000 });
+  assert.equal(explicit, qrIntentFingerprint(7, { amount: 50_000 }));
+  assert.equal(explicit.length, 64);
+  assert.notEqual(explicit, qrIntentFingerprint(7, {}));
+  assert.notEqual(explicit, qrIntentFingerprint(7, { amount: 40_000 }));
+  assert.notEqual(explicit, qrIntentFingerprint(8, { amount: 50_000 }));
 });

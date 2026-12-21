@@ -33,6 +33,18 @@ const bookingHorizonDaysSchema = z.coerce
   .min(MIN_ROOM_BOOKING_HORIZON_DAYS)
   .max(MAX_ROOM_BOOKING_HORIZON_DAYS);
 
+export const DEFAULT_PAYMENT_QR_TTL_SECONDS = 900;
+export const DEFAULT_PAYMENT_WEBHOOK_MAX_DRIFT_SECONDS = 300;
+export const MIN_PAYMENT_WEBHOOK_SECRET_LENGTH = 16;
+export const vietQrBankBinSchema = z.string().regex(/^\d{6}$/);
+export const vietQrAccountNumberSchema = z.string().regex(/^[A-Za-z0-9]{1,55}$/);
+const paymentQrTtlSecondsSchema = z.coerce.number().int().min(1);
+const paymentWebhookMaxDriftSecondsSchema = z.coerce.number().int().min(1);
+const vietQrAccountNameSchema = z
+  .string()
+  .min(1)
+  .refine((value) => value.trim().length > 0);
+
 const environmentSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().min(1).max(65535).default(4000),
@@ -57,6 +69,19 @@ const environmentSchema = z.object({
   ROOM_BOOKING_HORIZON_DAYS: bookingHorizonDaysSchema.default(
     DEFAULT_ROOM_BOOKING_HORIZON_DAYS,
   ),
+  VIETQR_BANK_BIN: vietQrBankBinSchema.optional(),
+  VIETQR_ACCOUNT_NUMBER: vietQrAccountNumberSchema.optional(),
+  VIETQR_ACCOUNT_NAME: vietQrAccountNameSchema.optional(),
+  PAYMENT_QR_TTL_SECONDS: paymentQrTtlSecondsSchema.default(
+    DEFAULT_PAYMENT_QR_TTL_SECONDS,
+  ),
+  PAYMENT_WEBHOOK_SECRET: z
+    .string()
+    .min(MIN_PAYMENT_WEBHOOK_SECRET_LENGTH)
+    .optional(),
+  PAYMENT_WEBHOOK_MAX_DRIFT_SECONDS: paymentWebhookMaxDriftSecondsSchema.default(
+    DEFAULT_PAYMENT_WEBHOOK_MAX_DRIFT_SECONDS,
+  ),
   DATABASE_URL: databaseUrlSchema.optional(),
   CLOUDINARY_URL: z.url().refine((value) => {
     const url = new URL(value);
@@ -65,6 +90,49 @@ const environmentSchema = z.object({
 });
 
 export type Environment = z.infer<typeof environmentSchema>;
+
+/** Resolved payment settings; optional values are only required when a feature uses them. */
+export type PaymentConfig = {
+  vietQrBankBin?: string;
+  vietQrAccountNumber?: string;
+  vietQrAccountName?: string;
+  qrTtlSeconds: number;
+  webhookSecret?: string;
+  webhookMaxDriftSeconds: number;
+};
+
+export const defaultPaymentConfig: PaymentConfig = {
+  qrTtlSeconds: DEFAULT_PAYMENT_QR_TTL_SECONDS,
+  webhookMaxDriftSeconds: DEFAULT_PAYMENT_WEBHOOK_MAX_DRIFT_SECONDS,
+};
+
+export function resolvePaymentConfig(
+  override: Partial<PaymentConfig> = {},
+): PaymentConfig {
+  return {
+    vietQrBankBin: override.vietQrBankBin,
+    vietQrAccountNumber: override.vietQrAccountNumber,
+    vietQrAccountName: override.vietQrAccountName,
+    qrTtlSeconds: override.qrTtlSeconds ?? defaultPaymentConfig.qrTtlSeconds,
+    webhookSecret: override.webhookSecret,
+    webhookMaxDriftSeconds:
+      override.webhookMaxDriftSeconds ??
+      defaultPaymentConfig.webhookMaxDriftSeconds,
+  };
+}
+
+export function paymentConfigFromEnvironment(
+  environment: Environment,
+): PaymentConfig {
+  return {
+    vietQrBankBin: environment.VIETQR_BANK_BIN,
+    vietQrAccountNumber: environment.VIETQR_ACCOUNT_NUMBER,
+    vietQrAccountName: environment.VIETQR_ACCOUNT_NAME,
+    qrTtlSeconds: environment.PAYMENT_QR_TTL_SECONDS,
+    webhookSecret: environment.PAYMENT_WEBHOOK_SECRET,
+    webhookMaxDriftSeconds: environment.PAYMENT_WEBHOOK_MAX_DRIFT_SECONDS,
+  };
+}
 
 export function readEnvironment(source: NodeJS.ProcessEnv = process.env): Environment {
   const result = environmentSchema.safeParse(source);

@@ -1,6 +1,12 @@
 import { createHash } from "node:crypto";
 import { ApiError } from "../../common/api-error.ts";
 import { audit } from "../../common/audit/audit.ts";
+import { formatOrderCode } from "../../common/utils/order-code.ts";
+import {
+  vietQrAccountNumberSchema,
+  vietQrBankBinSchema,
+  type PaymentConfig,
+} from "../../config/env.ts";
 import { transaction, type Transaction } from "../../database/transaction.ts";
 import { Prisma } from "../../generated/prisma/client.ts";
 import { authorize } from "../auth/auth.service.ts";
@@ -9,22 +15,29 @@ import { buildPaymentConfirmedAudit } from "./payments.audit.ts";
 import { acquirePaymentLocks } from "./payments.locks.ts";
 import {
   createCashCollectionRow,
+  createQrIntentRow,
   findCashCollectionByRequestKey,
   findOrderPaymentSources,
   findOrderSettledItems,
+  findQrIntentByRequestKey,
   markOrderPaid,
   type CashCollectionRow,
   type OrderPaymentSourcesRecord,
+  type QrIntentRow,
 } from "./payments.repository.ts";
 import type {
   CashAllocationInput,
   CashCollectionDto,
   CashCollectionInput,
   PaymentSourcesDto,
+  QrIntentDto,
+  QrIntentInput,
 } from "./payments.schema.ts";
 import { summarizePaymentSources } from "./payments.summary.ts";
+import { buildVietQrPayload } from "./vietqr.ts";
 
 const CASH_COLLECTION_SCOPE = "CASH_COLLECTION";
+const QR_INTENT_SCOPE = "QR_INTENT";
 
 type CanonicalAllocation = {
   orderId: number | null;
@@ -33,9 +46,19 @@ type CanonicalAllocation = {
   amount: number;
 };
 
-type CashRequestKey = {
+type PaymentRequestKey = {
   requestKey: string;
   fingerprint: string;
+};
+
+type ResolvedVietQrConfig = {
+  bankBin: string;
+  accountNumber: string;
+};
+
+export type QrPaymentIntentResult = {
+  intent: QrIntentDto;
+  replayed: boolean;
 };
 
 /**
@@ -125,6 +148,26 @@ export function cashCollectionFingerprint(
         amount: input.amount,
         cashTendered: input.cashTendered,
         allocations,
+      }),
+    )
+    .digest("hex");
+}
+
+/**
+ * Stable SHA-256 of the canonical QR payment intent payload. The request key is
+ * excluded so replays hash identically; an explicit amount is distinguished
+ * from the omitted default so the same key cannot change its request shape.
+ */
+export function qrIntentFingerprint(
+  orderId: number,
+  input: { amount?: number; requestKey?: string },
+): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        operation: QR_INTENT_SCOPE,
+        orderId,
+        amount: input.amount ?? null,
       }),
     )
     .digest("hex");
@@ -272,25 +315,29 @@ function presentCashCollection(
   };
 }
 
-function conflictReplay(row: CashCollectionRow): ApiError {
-  if (!isSucceededCashCollection(row)) {
+function paymentRequestConflict(isSameOperation: boolean): ApiError {
+  if (isSameOperation) {
     return new ApiError(
       409,
       "PAYMENT_REQUEST_CONFLICT",
-      "The request key already belongs to a different payment request.",
+      "The request key was already used with a different payload.",
     );
   }
   return new ApiError(
     409,
     "PAYMENT_REQUEST_CONFLICT",
-    "The request key was already used with a different payload.",
+    "The request key already belongs to a different payment request.",
   );
+}
+
+function conflictReplay(row: CashCollectionRow): ApiError {
+  return paymentRequestConflict(isSucceededCashCollection(row));
 }
 
 async function loadCashReplay(
   tx: Transaction,
   orderId: number,
-  key: CashRequestKey,
+  key: PaymentRequestKey,
 ): Promise<CashCollectionDto | null> {
   const existing = await findCashCollectionByRequestKey(tx, key.requestKey);
   if (existing === null) return null;
@@ -305,7 +352,7 @@ async function loadCashReplay(
   return presentCashCollection(existing, summarizePaymentSources(record), true);
 }
 
-function validateOrderForCollection(
+function validateOrderPayable(
   record: OrderPaymentSourcesRecord,
   orderId: number,
 ): PaymentSourcesDto {
@@ -323,6 +370,27 @@ function validateOrderForCollection(
     throw new ApiError(404, "ORDER_NOT_FOUND");
   }
   return summary;
+}
+
+async function lockOrderForPayment(
+  tx: Transaction,
+  orderId: number,
+): Promise<number> {
+  const locks = await acquirePaymentLocks(tx, {
+    requireShift: true,
+    orderIds: [orderId],
+  });
+  if (locks.shift === null) throw new ApiError(409, "SHIFT_NOT_OPEN");
+  return locks.shift.id;
+}
+
+async function loadPayableOrder(
+  tx: Transaction,
+  orderId: number,
+): Promise<PaymentSourcesDto> {
+  const record = await findOrderPaymentSources(tx, orderId);
+  if (record === null) throw new ApiError(404, "ORDER_NOT_FOUND");
+  return validateOrderPayable(record, orderId);
 }
 
 async function recordCashCollection(
@@ -368,30 +436,24 @@ async function collectCashInTransaction(
   token: string,
   orderId: number,
   input: CashCollectionInput,
-  key: CashRequestKey,
+  key: PaymentRequestKey,
 ): Promise<CashCollectionDto> {
   const actor = await authorize(tx, token, PAYMENTS_MANAGE_PERMISSION);
   assertCashTenderSufficient(input);
   const earlyReplay = await loadCashReplay(tx, orderId, key);
   if (earlyReplay !== null) return earlyReplay;
 
-  const locks = await acquirePaymentLocks(tx, {
-    requireShift: true,
-    orderIds: [orderId],
-  });
+  const shiftId = await lockOrderForPayment(tx, orderId);
   const lockedReplay = await loadCashReplay(tx, orderId, key);
   if (lockedReplay !== null) return lockedReplay;
-  const record = await findOrderPaymentSources(tx, orderId);
-  if (record === null) throw new ApiError(404, "ORDER_NOT_FOUND");
-  const summary = validateOrderForCollection(record, orderId);
+  const summary = await loadPayableOrder(tx, orderId);
   validateAllocations(orderId, input.amount, input.allocations, summary);
-  if (locks.shift === null) throw new ApiError(409, "SHIFT_NOT_OPEN");
 
   const row = await recordCashCollection(
     tx,
     actor.id,
     orderId,
-    locks.shift.id,
+    shiftId,
     input,
     key.fingerprint,
     summary,
@@ -416,15 +478,182 @@ function isShiftNotOpen(error: unknown): boolean {
   );
 }
 
-async function loadReplayAfterConflict(
+function loadReplayAfterConflict<T>(
   token: string,
-  orderId: number,
-  key: CashRequestKey,
-): Promise<CashCollectionDto | null> {
+  load: (tx: Transaction) => Promise<T | null>,
+): Promise<T | null> {
   return transaction(async (tx) => {
     await authorize(tx, token, PAYMENTS_MANAGE_PERMISSION);
-    return loadCashReplay(tx, orderId, key);
+    return load(tx);
   });
+}
+
+async function runWithReplay<T>(
+  create: () => Promise<T>,
+  loadReplay: () => Promise<T | null>,
+): Promise<T> {
+  try {
+    return await create();
+  } catch (error) {
+    if (!isUniqueConflict(error) && !isShiftNotOpen(error)) throw error;
+    const replay = await loadReplay();
+    if (replay !== null) return replay;
+    throw error;
+  }
+}
+
+function requireVietQrConfig(config: PaymentConfig): ResolvedVietQrConfig {
+  const bankBin = vietQrBankBinSchema.safeParse(config.vietQrBankBin);
+  const accountNumber = vietQrAccountNumberSchema.safeParse(
+    config.vietQrAccountNumber,
+  );
+  if (!bankBin.success || !accountNumber.success) {
+    throw new ApiError(
+      503,
+      "PAYMENT_QR_UNAVAILABLE",
+      "VietQR payment configuration is unavailable.",
+    );
+  }
+  return { bankBin: bankBin.data, accountNumber: accountNumber.data };
+}
+
+function isPendingQrIntent(row: QrIntentRow): boolean {
+  return (
+    row.kind === "COLLECTION" &&
+    row.method === "BANK_TRANSFER" &&
+    row.status === "PENDING"
+  );
+}
+
+function presentQrIntent(
+  row: QrIntentRow,
+  orderId: number,
+  config: ResolvedVietQrConfig,
+): QrIntentDto {
+  if (
+    row.receivedInShiftId === null ||
+    row.targetOrderId === null ||
+    row.requestKey === null ||
+    row.transferContent === null ||
+    row.expiresAt === null
+  ) {
+    throw new Error(`QR payment intent transaction ${row.id} is incomplete.`);
+  }
+  if (!isPendingQrIntent(row) || row.targetOrderId !== orderId) {
+    throw new Error(`Payment transaction ${row.id} is not a pending QR intent.`);
+  }
+  return {
+    transactionId: row.id,
+    orderId,
+    orderCode: formatOrderCode(orderId),
+    amount: row.amount,
+    status: "PENDING",
+    transferContent: row.transferContent,
+    qrPayload: buildVietQrPayload({
+      bankBin: config.bankBin,
+      accountNumber: config.accountNumber,
+      amount: row.amount,
+      transferContent: row.transferContent,
+    }),
+    expiresAt: row.expiresAt.toISOString(),
+  };
+}
+
+async function loadQrReplay(
+  tx: Transaction,
+  orderId: number,
+  key: PaymentRequestKey,
+  config: ResolvedVietQrConfig,
+): Promise<QrIntentDto | null> {
+  const existing = await findQrIntentByRequestKey(tx, key.requestKey);
+  if (existing === null) return null;
+  if (existing.requestFingerprint !== key.fingerprint) {
+    throw paymentRequestConflict(isPendingQrIntent(existing));
+  }
+  if (!isPendingQrIntent(existing) || existing.targetOrderId !== orderId) {
+    throw paymentRequestConflict(false);
+  }
+  return presentQrIntent(existing, orderId, config);
+}
+
+async function createQrIntentInTransaction(
+  tx: Transaction,
+  token: string,
+  orderId: number,
+  input: QrIntentInput,
+  key: PaymentRequestKey,
+  paymentConfig: PaymentConfig,
+): Promise<QrPaymentIntentResult> {
+  await authorize(tx, token, PAYMENTS_MANAGE_PERMISSION);
+  const config = requireVietQrConfig(paymentConfig);
+  const earlyReplay = await loadQrReplay(tx, orderId, key, config);
+  if (earlyReplay !== null) return { intent: earlyReplay, replayed: true };
+
+  const shiftId = await lockOrderForPayment(tx, orderId);
+  const lockedReplay = await loadQrReplay(tx, orderId, key, config);
+  if (lockedReplay !== null) return { intent: lockedReplay, replayed: true };
+  const summary = await loadPayableOrder(tx, orderId);
+  const amount = input.amount ?? summary.dueAmount;
+  if (amount > summary.dueAmount) {
+    throw new ApiError(409, "PAYMENT_EXCEEDS_DUE");
+  }
+
+  const row = await createQrIntentRow(tx, {
+    receivedInShiftId: shiftId,
+    amount,
+    requestKey: key.requestKey,
+    requestFingerprint: key.fingerprint,
+    targetOrderId: orderId,
+    transferContent: formatOrderCode(orderId),
+    expiresAt: new Date(Date.now() + paymentConfig.qrTtlSeconds * 1000),
+  });
+  return { intent: presentQrIntent(row, orderId, config), replayed: false };
+}
+
+function loadQrReplayAfterConflict(
+  token: string,
+  orderId: number,
+  key: PaymentRequestKey,
+  paymentConfig: PaymentConfig,
+): Promise<QrPaymentIntentResult | null> {
+  return loadReplayAfterConflict(token, async (tx) => {
+    const config = requireVietQrConfig(paymentConfig);
+    const intent = await loadQrReplay(tx, orderId, key, config);
+    return intent === null ? null : { intent, replayed: true };
+  });
+}
+
+/**
+ * Create a pending bank-transfer QR intent for an order's remaining due or an
+ * explicit positive amount. Repeating the same request key and payload replays
+ * the committed intent; a different payload under the same key is rejected with
+ * `409 PAYMENT_REQUEST_CONFLICT`. Never marks the order paid or writes
+ * allocations.
+ */
+export function createQrPaymentIntent(
+  token: string,
+  orderId: number,
+  input: QrIntentInput,
+  paymentConfig: PaymentConfig,
+): Promise<QrPaymentIntentResult> {
+  const key: PaymentRequestKey = {
+    requestKey: input.requestKey,
+    fingerprint: qrIntentFingerprint(orderId, input),
+  };
+  return runWithReplay(
+    () =>
+      transaction((tx) =>
+        createQrIntentInTransaction(
+          tx,
+          token,
+          orderId,
+          input,
+          key,
+          paymentConfig,
+        ),
+      ),
+    () => loadQrReplayAfterConflict(token, orderId, key, paymentConfig),
+  );
 }
 
 /**
@@ -432,24 +661,24 @@ async function loadReplayAfterConflict(
  * the same request key replays the committed result; a different payload under
  * the same key is rejected with `409 PAYMENT_REQUEST_CONFLICT`.
  */
-export async function collectCash(
+export function collectCash(
   token: string,
   orderId: number,
   input: CashCollectionInput,
 ): Promise<CashCollectionDto> {
   assertCashTenderSufficient(input);
-  const key: CashRequestKey = {
+  const key: PaymentRequestKey = {
     requestKey: input.requestKey,
     fingerprint: cashCollectionFingerprint(orderId, input),
   };
-  try {
-    return await transaction((tx) =>
-      collectCashInTransaction(tx, token, orderId, input, key),
-    );
-  } catch (error) {
-    if (!isUniqueConflict(error) && !isShiftNotOpen(error)) throw error;
-    const replay = await loadReplayAfterConflict(token, orderId, key);
-    if (replay !== null) return replay;
-    throw error;
-  }
+  return runWithReplay(
+    () =>
+      transaction((tx) =>
+        collectCashInTransaction(tx, token, orderId, input, key),
+      ),
+    () =>
+      loadReplayAfterConflict(token, (tx) =>
+        loadCashReplay(tx, orderId, key),
+      ),
+  );
 }

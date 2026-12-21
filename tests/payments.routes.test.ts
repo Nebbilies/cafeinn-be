@@ -6,21 +6,26 @@ import { disconnectDatabase, getPrisma } from "../src/database/prisma.ts";
 import {
   cashCollectionOutput,
   paymentSourcesOutput,
+  qrIntentOutput,
 } from "../src/modules/payments/payments.schema.ts";
-import { cashCollectionFingerprint } from "../src/modules/payments/payments.service.ts";
+import {
+  cashCollectionFingerprint,
+  qrIntentFingerprint,
+} from "../src/modules/payments/payments.service.ts";
+import { buildVietQrPayload } from "../src/modules/payments/vietqr.ts";
 import { fakeAuthTx, staff } from "./support/auth-fixture.ts";
 import {
   assertOperationResponses,
   assertZodSchemaMatches,
-  expectForeignOriginRejected,
-  expectInvalidBodies,
   expectInvalidIds,
   expectStaffSessionRequired,
+  expectStaffWriteBoundaries,
   fetchOpenApiDocument,
   INVALID_RESOURCE_IDS,
   openApiStaffOnlyOperations,
   sortedKeys,
   TEST_STAFF_COOKIE,
+  type OpenApiOperation,
 } from "./support/http-contract.ts";
 import { serve } from "./support/http-fixture.ts";
 
@@ -28,6 +33,56 @@ const paymentSourcesPath = (orderId: string | number) =>
   `/api/v1/orders/${orderId}/payment-sources`;
 const cashCollectionPath = (orderId: string | number) =>
   `/api/v1/orders/${orderId}/payments/cash`;
+const qrIntentPath = (orderId: string | number) =>
+  `/api/v1/orders/${orderId}/payments/qr-intents`;
+
+const qrPaymentConfig = {
+  vietQrBankBin: "970422",
+  vietQrAccountNumber: "0123456789",
+  qrTtlSeconds: 600,
+};
+
+const validQrIntentBody = {
+  requestKey: "qr-request-0001",
+  amount: 50_000,
+};
+
+const PAYMENT_CONFLICT_CODES = [
+  "SHIFT_NOT_OPEN",
+  "ORDER_CANCELLED",
+  "ORDER_ALREADY_PAID",
+  "PAYMENT_EXCEEDS_DUE",
+  "PAYMENT_REQUEST_CONFLICT",
+] as const;
+
+function paymentPostOpenApiOperation(
+  document: Awaited<ReturnType<typeof fetchOpenApiDocument>>,
+  routePath: string,
+): OpenApiOperation {
+  const operation = openApiStaffOnlyOperations(document, routePath, ["post"]).post;
+  assert.ok(operation);
+  assert.match(operation.description ?? "", /sales\.manage/);
+  return operation;
+}
+
+function assertCommonPaymentResponses(operation: OpenApiOperation) {
+  assert.match(operation.responses["401"].description ?? "", /SESSION_REQUIRED/);
+  assert.match(operation.responses["403"].description ?? "", /ORIGIN_REJECTED/);
+  assert.match(operation.responses["403"].description ?? "", /FORBIDDEN/);
+  assert.match(operation.responses["404"].description ?? "", /ORDER_NOT_FOUND/);
+  for (const code of PAYMENT_CONFLICT_CODES) {
+    assert.match(operation.responses["409"].description ?? "", new RegExp(code), code);
+  }
+}
+
+function assertStrictBodyProperties(
+  operation: OpenApiOperation,
+  expected: readonly string[],
+) {
+  const schema = operation.requestBody?.content?.["application/json"]?.schema;
+  assert.deepEqual(sortedKeys(schema?.properties ?? {}), expected);
+  assert.equal(schema?.additionalProperties, false);
+}
 
 const validCashBody = {
   requestKey: "cash-request-0001",
@@ -155,18 +210,21 @@ test("OpenAPI documents the payment sources endpoint and its response schema", a
   assert.equal((await fetch(`${base}/api-docs/`)).status, 200);
 });
 
-type CashRowStub = {
+type PaymentRowBaseStub = {
   id: number;
   receivedInShiftId: number | null;
   kind: "COLLECTION" | "REFUND";
   method: "CASH" | "BANK_TRANSFER";
   amount: number;
   status: "PENDING" | "SUCCEEDED" | "RECONCILIATION_REQUIRED";
-  cashTendered: number | null;
   requestKey: string | null;
   requestFingerprint: string | null;
   targetOrderId: number | null;
   createdAt: Date;
+};
+
+type CashRowStub = PaymentRowBaseStub & {
+  cashTendered: number | null;
   paymentAllocations: {
     id: number;
     amount: number;
@@ -296,22 +354,11 @@ const invalidCashBodies = [
 
 test("cash collection requires a staff session, trusted origin, valid IDs, and valid body before storage", async (context) => {
   const base = await serve(createApp(), context);
-  await expectStaffSessionRequired(base, [
-    ["POST", cashCollectionPath(7), validCashBody],
-  ]);
-  await expectForeignOriginRejected(base, [["POST", cashCollectionPath(7)]]);
-  await expectInvalidIds(
+  await expectStaffWriteBoundaries(
     base,
-    [...INVALID_RESOURCE_IDS, "01"],
-    [{ path: cashCollectionPath, method: "POST", body: validCashBody }],
-    { cookie: TEST_STAFF_COOKIE },
-  );
-  await expectInvalidBodies(
-    base,
-    "POST",
-    cashCollectionPath(7),
+    cashCollectionPath,
+    validCashBody,
     invalidCashBodies,
-    TEST_STAFF_COOKIE,
   );
 });
 
@@ -386,9 +433,7 @@ test("OpenAPI documents the cash collection endpoint and its response schema", a
   const base = await serve(createApp(), context);
   const document = await fetchOpenApiDocument(base);
   const routePath = "/api/v1/orders/{orderId}/payments/cash";
-  const operation = openApiStaffOnlyOperations(document, routePath, ["post"]).post;
-  assert.ok(operation);
-  assert.match(operation.description ?? "", /sales\.manage/);
+  const operation = paymentPostOpenApiOperation(document, routePath);
   assertOperationResponses(
     operation,
     ["200", "201", "400", "401", "403", "404", "409", "500"],
@@ -397,31 +442,309 @@ test("OpenAPI documents the cash collection endpoint and its response schema", a
   for (const code of ["INVALID_INPUT", "CASH_INSUFFICIENT"]) {
     assert.match(operation.responses["400"].description ?? "", new RegExp(code));
   }
-  assert.match(operation.responses["401"].description ?? "", /SESSION_REQUIRED/);
-  assert.match(operation.responses["403"].description ?? "", /ORIGIN_REJECTED/);
-  assert.match(operation.responses["403"].description ?? "", /FORBIDDEN/);
-  assert.match(operation.responses["404"].description ?? "", /ORDER_NOT_FOUND/);
-  for (const code of [
-    "SHIFT_NOT_OPEN",
-    "ORDER_CANCELLED",
-    "ORDER_ALREADY_PAID",
-    "PAYMENT_EXCEEDS_DUE",
-    "PAYMENT_REQUEST_CONFLICT",
-  ]) {
-    assert.match(operation.responses["409"].description ?? "", new RegExp(code), code);
-  }
+  assertCommonPaymentResponses(operation);
   const responseSchema =
     operation.responses["201"].content?.["application/json"]?.schema;
   assertZodSchemaMatches(responseSchema, cashCollectionOutput);
-  assert.deepEqual(
-    sortedKeys(
-      operation.requestBody?.content?.["application/json"]?.schema?.properties ?? {},
-    ),
-    ["allocations", "amount", "cashTendered", "requestKey"],
+  assertStrictBodyProperties(operation, [
+    "allocations",
+    "amount",
+    "cashTendered",
+    "requestKey",
+  ]);
+  assert.equal((await fetch(`${base}/api-docs/`)).status, 200);
+});
+
+const invalidQrIntentBodies = [
+  {},
+  { requestKey: "" },
+  { requestKey: " qr-request-0001" },
+  { requestKey: "a".repeat(129) },
+  { ...validQrIntentBody, amount: 0 },
+  { ...validQrIntentBody, amount: -1 },
+  { ...validQrIntentBody, amount: 1.5 },
+  { ...validQrIntentBody, amount: "50000" },
+  { ...validQrIntentBody, amount: null },
+  { ...validQrIntentBody, amount: MAX_UNSIGNED_INT + 1 },
+  { ...validQrIntentBody, unexpected: true },
+  "not-an-object",
+];
+
+type QrIntentRowStub = PaymentRowBaseStub & {
+  transferContent: string | null;
+  expiresAt: Date | null;
+};
+
+function existingQrIntentRow(
+  overrides: Partial<QrIntentRowStub> = {},
+): QrIntentRowStub {
+  const amount = overrides.amount ?? 50_000;
+  return {
+    id: 91,
+    receivedInShiftId: 3,
+    kind: "COLLECTION",
+    method: "BANK_TRANSFER",
+    status: "PENDING",
+    amount,
+    transferContent: "DH007",
+    requestKey: "qr-request-0001",
+    requestFingerprint: qrIntentFingerprint(7, { amount }),
+    targetOrderId: 7,
+    expiresAt: new Date("2026-12-21T03:10:00.000Z"),
+    createdAt: new Date("2026-12-21T03:00:00.000Z"),
+    ...overrides,
+  };
+}
+
+function stubQrIntentDb(
+  permissions: string[],
+  options: {
+    existing?: QrIntentRowStub | null;
+    order?: {
+      id: number;
+      serviceType: "DINE_IN" | "STUDY_ROOM" | "TAKEAWAY";
+      status: "OPEN" | "PAID" | "CANCELLED";
+      orderItems: { quantity: number; cancelledQuantity: number; unitPrice: number }[];
+      eventSurcharges: { id: number; checkInId: number; unitPrice: number; amount: number }[];
+      roomRentals: {
+        id: number;
+        roomId: number;
+        checkedInAt: Date;
+        checkedOutAt: Date | null;
+        amount: number | null;
+      }[];
+    } | null;
+    shift?: { id: number } | null;
+  } = {},
+) {
+  const client = getPrisma("mysql://user:password@localhost:3306/unused");
+  const auth = fakeAuthTx(staff(permissions)).tx;
+  const existing = options.existing ?? null;
+  const order =
+    options.order === undefined
+      ? {
+          id: 7,
+          serviceType: "DINE_IN" as const,
+          status: "OPEN" as const,
+          orderItems: [{ quantity: 2, cancelledQuantity: 0, unitPrice: 25_000 }],
+          eventSurcharges: [],
+          roomRentals: [],
+        }
+      : options.order;
+  const shiftId = options.shift === undefined ? 3 : options.shift?.id ?? null;
+  const state: {
+    creates: number;
+    createdData?: Record<string, unknown>;
+  } = { creates: 0 };
+  const tx = {
+    ...auth,
+    $queryRaw: (
+      query: TemplateStringsArray | { sql: string; values: unknown[] },
+      ...args: unknown[]
+    ) => {
+      const sql = "sql" in query ? query.sql : query.join("?");
+      void args;
+      if (sql.includes("auth_sessions")) return Promise.resolve([{ id: 7 }]);
+      if (sql.includes("cashier_shifts")) {
+        return Promise.resolve(shiftId === null ? [] : [{ id: shiftId }]);
+      }
+      if (sql.includes("FROM orders")) {
+        return Promise.resolve(
+          order === null ? [] : [{ id: order.id, status: order.status }],
+        );
+      }
+      return Promise.resolve([]);
+    },
+    cashierShift: {
+      findUnique: async () =>
+        shiftId === null
+          ? null
+          : {
+              id: shiftId,
+              employeeId: 2,
+              previousShiftId: null,
+              openedAt: new Date("2026-12-21T02:00:00.000Z"),
+              closedAt: null,
+              openingCashAdjustment: 0,
+              countedCash: null,
+              explanation: null,
+            },
+    },
+    order: { findUnique: async () => order },
+    paymentAllocation: { findMany: async () => [] },
+    paymentTransaction: {
+      findUnique: async () => existing,
+      create: async ({ data }: { data: Record<string, unknown> }) => {
+        state.creates += 1;
+        state.createdData = data;
+        return {
+          id: 101,
+          receivedInShiftId: data.receivedInShiftId,
+          kind: data.kind,
+          method: data.method,
+          status: data.status,
+          amount: data.amount,
+          transferContent: data.transferContent,
+          requestKey: data.requestKey,
+          requestFingerprint: data.requestFingerprint,
+          targetOrderId: data.targetOrderId,
+          expiresAt: data.expiresAt,
+          createdAt: new Date("2026-12-21T03:00:00.000Z"),
+        };
+      },
+    },
+  };
+  Object.defineProperty(client, "$transaction", {
+    configurable: true,
+    value: async (work: (transactionClient: typeof tx) => Promise<unknown>) =>
+      work(tx),
+  });
+  return state;
+}
+
+test("qr intent creation requires a staff session, trusted origin, valid IDs, and valid body before storage", async (context) => {
+  const base = await serve(createApp({ paymentConfig: qrPaymentConfig }), context);
+  await expectStaffWriteBoundaries(
+    base,
+    qrIntentPath,
+    validQrIntentBody,
+    invalidQrIntentBodies,
   );
+});
+
+test("qr intent creation enforces sales.manage, reports unavailable QR configuration, and returns 404 for unknown orders", async (context) => {
+  context.after(disconnectDatabase);
+  const configuredBase = await serve(
+    createApp({ paymentConfig: qrPaymentConfig }),
+    context,
+  );
+  const headers = {
+    cookie: TEST_STAFF_COOKIE,
+    "content-type": "application/json",
+  };
+  stubQrIntentDb(["events.manage"]);
+  const denied = await fetch(configuredBase + qrIntentPath(7), {
+    method: "POST",
+    headers,
+    body: JSON.stringify(validQrIntentBody),
+  });
+  assert.equal(denied.status, 403);
+  assert.equal((await denied.json()).error.code, "FORBIDDEN");
+
+  const unconfiguredBase = await serve(createApp(), context);
+  stubQrIntentDb(["sales.manage"]);
+  const unavailable = await fetch(unconfiguredBase + qrIntentPath(7), {
+    method: "POST",
+    headers,
+    body: JSON.stringify(validQrIntentBody),
+  });
+  assert.equal(unavailable.status, 503);
+  assert.equal((await unavailable.json()).error.code, "PAYMENT_QR_UNAVAILABLE");
+
+  stubQrIntentDb(["sales.manage"], { order: null });
+  const missing = await fetch(configuredBase + qrIntentPath(999), {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ ...validQrIntentBody, requestKey: "qr-missing-0001" }),
+  });
+  assert.equal(missing.status, 404);
+  assert.equal((await missing.json()).error.code, "ORDER_NOT_FOUND");
+});
+
+test("qr intent creation commits a pending bank transfer intent and replay returns it without writing", async (context) => {
+  context.after(disconnectDatabase);
+  const base = await serve(createApp({ paymentConfig: qrPaymentConfig }), context);
+  const headers = {
+    cookie: TEST_STAFF_COOKIE,
+    "content-type": "application/json",
+  };
+  const state = stubQrIntentDb(["sales.manage"]);
+  const created = await fetch(base + qrIntentPath(7), {
+    method: "POST",
+    headers,
+    body: JSON.stringify(validQrIntentBody),
+  });
+  assert.equal(created.status, 201);
+  assert.equal(created.headers.get("cache-control"), "private, no-store");
+  const body = qrIntentOutput.parse(await created.json());
+  assert.equal(state.creates, 1);
+  assert.equal(body.transactionId, 101);
+  assert.equal(body.orderId, 7);
+  assert.equal(body.orderCode, "DH007");
+  assert.equal(body.amount, 50_000);
+  assert.equal(body.status, "PENDING");
+  assert.equal(body.transferContent, "DH007");
   assert.equal(
-    operation.requestBody?.content?.["application/json"]?.schema?.additionalProperties,
-    false,
+    body.qrPayload,
+    buildVietQrPayload({
+      bankBin: qrPaymentConfig.vietQrBankBin,
+      accountNumber: qrPaymentConfig.vietQrAccountNumber,
+      amount: body.amount,
+      transferContent: body.transferContent,
+    }),
   );
+  assert.equal(state.createdData?.kind, "COLLECTION");
+  assert.equal(state.createdData?.method, "BANK_TRANSFER");
+  assert.equal(state.createdData?.status, "PENDING");
+  assert.equal(state.createdData?.receivedInShiftId, 3);
+  assert.equal(state.createdData?.targetOrderId, 7);
+  assert.equal(state.createdData?.transferContent, "DH007");
+  assert.equal(state.createdData?.requestKey, "qr-request-0001");
+  assert.equal(state.createdData?.requestFingerprint, qrIntentFingerprint(7, { amount: 50_000 }));
+  const createdExpiresAt = state.createdData?.expiresAt;
+  assert.ok(createdExpiresAt instanceof Date);
+  assert.equal(body.expiresAt, createdExpiresAt.toISOString());
+
+  const replayState = stubQrIntentDb(["sales.manage"], {
+    existing: existingQrIntentRow(),
+  });
+  const replay = await fetch(base + qrIntentPath(7), {
+    method: "POST",
+    headers,
+    body: JSON.stringify(validQrIntentBody),
+  });
+  assert.equal(replay.status, 200);
+  const replayed = qrIntentOutput.parse(await replay.json());
+  assert.equal(replayState.creates, 0);
+  assert.equal(replayed.transactionId, 91);
+  assert.equal(replayed.amount, 50_000);
+  assert.equal(replayed.expiresAt, "2026-12-21T03:10:00.000Z");
+  assert.equal(replayed.transferContent, "DH007");
+
+  const conflictState = stubQrIntentDb(["sales.manage"], {
+    existing: existingQrIntentRow({ requestFingerprint: "0".repeat(64) }),
+  });
+  const conflict = await fetch(base + qrIntentPath(7), {
+    method: "POST",
+    headers,
+    body: JSON.stringify(validQrIntentBody),
+  });
+  assert.equal(conflict.status, 409);
+  assert.equal((await conflict.json()).error.code, "PAYMENT_REQUEST_CONFLICT");
+  assert.equal(conflictState.creates, 0);
+});
+
+test("OpenAPI documents the QR payment intent endpoint and its response schema", async (context) => {
+  const base = await serve(createApp(), context);
+  const document = await fetchOpenApiDocument(base);
+  const routePath = "/api/v1/orders/{orderId}/payments/qr-intents";
+  const operation = paymentPostOpenApiOperation(document, routePath);
+  assertOperationResponses(
+    operation,
+    ["200", "201", "400", "401", "403", "404", "409", "500", "503"],
+    `POST ${routePath}`,
+  );
+  assert.match(operation.responses["400"].description ?? "", /INVALID_INPUT/);
+  assertCommonPaymentResponses(operation);
+  assert.match(operation.responses["503"].description ?? "", /PAYMENT_QR_UNAVAILABLE/);
+  assertZodSchemaMatches(
+    operation.responses["201"].content?.["application/json"]?.schema,
+    qrIntentOutput,
+  );
+  assertZodSchemaMatches(
+    operation.responses["200"].content?.["application/json"]?.schema,
+    qrIntentOutput,
+  );
+  assertStrictBodyProperties(operation, ["amount", "requestKey"]);
   assert.equal((await fetch(`${base}/api-docs/`)).status, 200);
 });

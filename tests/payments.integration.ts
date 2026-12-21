@@ -10,7 +10,10 @@ import {
 import {
   cashCollectionOutput,
   paymentSourcesOutput,
+  qrIntentOutput,
 } from "../src/modules/payments/payments.schema.ts";
+import { buildVietQrPayload } from "../src/modules/payments/vietqr.ts";
+import { formatOrderCode } from "../src/common/utils/order-code.ts";
 import {
   currentShiftOutput,
   handoverPreviewOutput,
@@ -27,6 +30,7 @@ import {
   seedEventSurcharge,
   seedOrder,
   seedOrderItem,
+  seedOrderLine,
   seedOrdersBase,
   seedOrderStaff,
   seedRental,
@@ -41,6 +45,11 @@ process.env.DATABASE_URL = paymentsTestDatabaseUrl(
 );
 
 const db = getPrisma();
+const QR_PAYMENT_CONFIG = {
+  vietQrBankBin: "970422",
+  vietQrAccountNumber: "0123456789",
+  qrTtlSeconds: 600,
+};
 
 type CashAllocationInput = {
   orderId?: number;
@@ -73,6 +82,32 @@ function postCash(
   );
 }
 
+function postQrIntent(
+  base: string,
+  cookie: string,
+  orderId: number,
+  body: { requestKey: string; amount?: number },
+) {
+  return requestJson(
+    base,
+    "POST",
+    `/api/v1/orders/${orderId}/payments/qr-intents`,
+    cookie,
+    body,
+  );
+}
+
+function pendingQrIntentCount(orderId: number) {
+  return db.paymentTransaction.count({
+    where: {
+      targetOrderId: orderId,
+      kind: "COLLECTION",
+      method: "BANK_TRANSFER",
+      status: "PENDING",
+    },
+  });
+}
+
 function readPaymentConfirmedAudit(transactionId: number) {
   return db.auditLog.findFirstOrThrow({
     where: {
@@ -85,7 +120,10 @@ function readPaymentConfirmedAudit(transactionId: number) {
 
 test("payment migration, null-shift handover, per-source breakdown, and public read seam", async (context) => {
   context.after(disconnectDatabase);
-  const base = await serve(createApp(), context);
+  const base = await serve(
+    createApp({ paymentConfig: QR_PAYMENT_CONFIG }),
+    context,
+  );
   const fixture = await seedOrdersBase(db);
   const { cashier, floor } = await seedOrderStaff(db);
   const cashierSession = await login(base, cashier.username, ORDERS_STAFF_PASSWORD);
@@ -667,16 +705,12 @@ test("payment migration, null-shift handover, per-source breakdown, and public r
       assert.equal(under.status, 400);
       assert.equal(under.body.error.code, "CASH_INSUFFICIENT");
 
-      const cancelledOrder = await seedOrder(db, {
+      const { order: cancelledOrder } = await seedOrderLine(db, {
         shiftId: fixture.shift.id,
-        status: "CANCELLED",
-        totalAmount: 50_000,
-      });
-      await seedOrderItem(db, {
-        orderId: cancelledOrder.id,
         menuItemId: fixture.menuItem.id,
         quantity: 1,
         unitPrice: 50_000,
+        status: "CANCELLED",
       });
       const cancelled = await postCash(
         base,
@@ -802,6 +836,245 @@ test("payment migration, null-shift handover, per-source breakdown, and public r
       assert.equal(
         await db.paymentAllocation.count({ where: { orderId: duplicateOrder.id } }),
         1,
+      );
+    },
+  );
+
+  await context.test(
+    "qr intent creation uses remaining due after partial cash, is idempotent, and never mutates order status or allocations",
+    async () => {
+      const { order } = await seedOrderLine(db, {
+        shiftId: fixture.shift.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 2,
+        unitPrice: 50_000,
+      });
+      const partial = await postCash(
+        base,
+        cashierSession.cookie,
+        order.id,
+        cashBody(
+          30_000,
+          30_000,
+          [{ orderId: order.id, amount: 30_000 }],
+          "cash-qr-partial-0001",
+        ),
+      );
+      assert.equal(partial.status, 201);
+      const allocationsBefore = await db.paymentAllocation.count({
+        where: { orderId: order.id },
+      });
+      assert.equal(allocationsBefore, 1);
+
+      const before = Date.now();
+      const response = await postQrIntent(base, cashierSession.cookie, order.id, {
+        requestKey: "qr-intent-0001",
+      });
+      const receivedAfter = Date.now();
+      assert.equal(response.status, 201);
+      const intent = qrIntentOutput.parse(response.body);
+      assert.equal(intent.orderId, order.id);
+      assert.equal(intent.orderCode, formatOrderCode(order.id));
+      assert.equal(intent.amount, 70_000);
+      assert.equal(intent.status, "PENDING");
+      assert.equal(intent.transferContent, formatOrderCode(order.id));
+      assert.equal(intent.transferContent, intent.orderCode);
+      assert.equal(
+        intent.qrPayload,
+        buildVietQrPayload({
+          bankBin: QR_PAYMENT_CONFIG.vietQrBankBin,
+          accountNumber: QR_PAYMENT_CONFIG.vietQrAccountNumber,
+          amount: 70_000,
+          transferContent: intent.transferContent,
+        }),
+      );
+      const expiresAt = Date.parse(intent.expiresAt);
+      assert.ok(expiresAt >= before + QR_PAYMENT_CONFIG.qrTtlSeconds * 1000);
+      assert.ok(expiresAt <= receivedAfter + QR_PAYMENT_CONFIG.qrTtlSeconds * 1000);
+
+      const stored = await db.paymentTransaction.findUniqueOrThrow({
+        where: { id: intent.transactionId },
+        include: { paymentAllocations: true },
+      });
+      assert.equal(stored.kind, "COLLECTION");
+      assert.equal(stored.method, "BANK_TRANSFER");
+      assert.equal(stored.status, "PENDING");
+      assert.equal(stored.amount, 70_000);
+      assert.equal(stored.receivedInShiftId, fixture.shift.id);
+      assert.equal(stored.targetOrderId, order.id);
+      assert.equal(stored.transferContent, formatOrderCode(order.id));
+      assert.equal(stored.requestKey, "qr-intent-0001");
+      assert.equal(stored.requestFingerprint?.length, 64);
+      assert.equal(stored.expiresAt?.toISOString(), intent.expiresAt);
+      assert.equal(stored.paymentAllocations.length, 0);
+      assert.equal(stored.bankReference, null);
+
+      const orderAfter = await db.order.findUniqueOrThrow({
+        where: { id: order.id },
+      });
+      assert.equal(orderAfter.status, "OPEN");
+      assert.equal(orderAfter.totalAmount, 100_000);
+      assert.equal(
+        await db.paymentAllocation.count({ where: { orderId: order.id } }),
+        allocationsBefore,
+      );
+      assert.equal(await pendingQrIntentCount(order.id), 1);
+
+      const replay = await postQrIntent(base, cashierSession.cookie, order.id, {
+        requestKey: "qr-intent-0001",
+      });
+      assert.equal(replay.status, 200);
+      const replayed = qrIntentOutput.parse(replay.body);
+      assert.deepEqual(replayed, intent);
+      assert.equal(await pendingQrIntentCount(order.id), 1);
+      assert.equal(
+        await db.paymentAllocation.count({ where: { orderId: order.id } }),
+        allocationsBefore,
+      );
+
+      const conflict = await postQrIntent(base, cashierSession.cookie, order.id, {
+        requestKey: "qr-intent-0001",
+        amount: 60_000,
+      });
+      assert.equal(conflict.status, 409);
+      assert.equal(conflict.body.error.code, "PAYMENT_REQUEST_CONFLICT");
+      assert.equal(await pendingQrIntentCount(order.id), 1);
+
+      const explicit = await postQrIntent(base, cashierSession.cookie, order.id, {
+        requestKey: "qr-intent-0002",
+        amount: 20_000,
+      });
+      assert.equal(explicit.status, 201);
+      const explicitIntent = qrIntentOutput.parse(explicit.body);
+      assert.equal(explicitIntent.amount, 20_000);
+      assert.equal(intent.transferContent, explicitIntent.transferContent);
+      const explicitReplay = await postQrIntent(base, cashierSession.cookie, order.id, {
+        requestKey: "qr-intent-0002",
+        amount: 20_000,
+      });
+      assert.equal(explicitReplay.status, 200);
+      assert.deepEqual(qrIntentOutput.parse(explicitReplay.body), explicitIntent);
+
+      const over = await postQrIntent(base, cashierSession.cookie, order.id, {
+        requestKey: "qr-intent-over",
+        amount: 70_001,
+      });
+      assert.equal(over.status, 409);
+      assert.equal(over.body.error.code, "PAYMENT_EXCEEDS_DUE");
+      assert.equal(
+        await db.paymentTransaction.findUnique({
+          where: { requestKey: "qr-intent-over" },
+        }),
+        null,
+      );
+      assert.equal(await pendingQrIntentCount(order.id), 2);
+      const orderStillOpen = await db.order.findUniqueOrThrow({
+        where: { id: order.id },
+      });
+      assert.equal(orderStillOpen.status, "OPEN");
+      assert.equal(
+        await db.paymentAllocation.count({ where: { orderId: order.id } }),
+        allocationsBefore,
+      );
+    },
+  );
+
+  await context.test(
+    "qr intent creation rejects forbidden staff, missing orders, closed shifts, cancelled orders, and settled dues",
+    async () => {
+      const { order } = await seedOrderLine(db, {
+        shiftId: fixture.shift.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 1,
+        unitPrice: 50_000,
+      });
+
+      const forbidden = await postQrIntent(base, floorSession.cookie, order.id, {
+        requestKey: "qr-forbidden-0001",
+      });
+      assert.equal(forbidden.status, 403);
+      assert.equal(forbidden.body.error.code, "FORBIDDEN");
+
+      const missing = await postQrIntent(base, cashierSession.cookie, 999_999, {
+        requestKey: "qr-missing-order",
+      });
+      assert.equal(missing.status, 404);
+      assert.equal(missing.body.error.code, "ORDER_NOT_FOUND");
+
+      const { order: cancelledOrder } = await seedOrderLine(db, {
+        shiftId: fixture.shift.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 1,
+        unitPrice: 50_000,
+        status: "CANCELLED",
+      });
+      const cancelled = await postQrIntent(base, cashierSession.cookie, cancelledOrder.id, {
+        requestKey: "qr-cancelled-0001",
+      });
+      assert.equal(cancelled.status, 409);
+      assert.equal(cancelled.body.error.code, "ORDER_CANCELLED");
+
+      const { order: paidOrder } = await seedOrderLine(db, {
+        shiftId: fixture.shift.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 1,
+        unitPrice: 50_000,
+        status: "PAID",
+      });
+      const paid = await postQrIntent(base, cashierSession.cookie, paidOrder.id, {
+        requestKey: "qr-paid-0001",
+      });
+      assert.equal(paid.status, 409);
+      assert.equal(paid.body.error.code, "ORDER_ALREADY_PAID");
+
+      const { order: settledOrder } = await seedOrderLine(db, {
+        shiftId: fixture.shift.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 1,
+        unitPrice: 30_000,
+      });
+      await seedCollection(db, {
+        shiftId: fixture.shift.id,
+        amount: 30_000,
+        allocations: [{ orderId: settledOrder.id, amount: 30_000 }],
+      });
+      const settled = await postQrIntent(base, cashierSession.cookie, settledOrder.id, {
+        requestKey: "qr-settled-0001",
+      });
+      assert.equal(settled.status, 409);
+      assert.equal(settled.body.error.code, "ORDER_ALREADY_PAID");
+
+      await withClosedShift(db, fixture.shift.id, async () => {
+        const noShift = await postQrIntent(base, cashierSession.cookie, order.id, {
+          requestKey: "qr-no-shift-0001",
+        });
+        assert.equal(noShift.status, 409);
+        assert.equal(noShift.body.error.code, "SHIFT_NOT_OPEN");
+      });
+      assert.equal(
+        await db.paymentTransaction.count({
+          where: {
+            requestKey: {
+              in: [
+                "qr-forbidden-0001",
+                "qr-missing-order",
+                "qr-cancelled-0001",
+                "qr-paid-0001",
+                "qr-settled-0001",
+                "qr-no-shift-0001",
+              ],
+            },
+          },
+        }),
+        0,
+      );
+      assert.equal(
+        await db.paymentAllocation.count({ where: { orderId: order.id } }),
+        0,
+      );
+      assert.equal(
+        (await db.order.findUniqueOrThrow({ where: { id: order.id } })).status,
+        "OPEN",
       );
     },
   );

@@ -160,6 +160,28 @@ export async function expectInvalidBodies(
   );
 }
 
+/**
+ * Shared boundary checks for one staff-only JSON POST route addressed by an
+ * order-style path identifier: missing session, foreign origin, malformed IDs,
+ * and malformed bodies are all refused before storage access.
+ */
+export async function expectStaffWriteBoundaries(
+  base: string,
+  path: (id: string | number) => string,
+  validBody: unknown,
+  invalidBodies: readonly unknown[],
+) {
+  await expectStaffSessionRequired(base, [['POST', path(7), validBody]]);
+  await expectForeignOriginRejected(base, [['POST', path(7)]]);
+  await expectInvalidIds(
+    base,
+    [...INVALID_RESOURCE_IDS, '01'],
+    [{ path, method: 'POST', body: validBody }],
+    { cookie: TEST_STAFF_COOKIE },
+  );
+  await expectInvalidBodies(base, 'POST', path(7), invalidBodies, TEST_STAFF_COOKIE);
+}
+
 export type InvalidIdCase = {
   /** Builds the request path of one malformed identifier. */
   path: (id: string) => string;

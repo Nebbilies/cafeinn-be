@@ -230,6 +230,68 @@ export function findCashCollectionByRequestKey(
   });
 }
 
+const qrIntentFields = {
+  id: true,
+  receivedInShiftId: true,
+  kind: true,
+  method: true,
+  status: true,
+  amount: true,
+  transferContent: true,
+  requestKey: true,
+  requestFingerprint: true,
+  targetOrderId: true,
+  expiresAt: true,
+  createdAt: true,
+} as const;
+
+export type QrIntentRow = Prisma.PaymentTransactionGetPayload<{
+  select: typeof qrIntentFields;
+}>;
+
+/** One committed QR payment intent looked up by its unique client request key. */
+export function findQrIntentByRequestKey(
+  tx: Transaction,
+  requestKey: string,
+): Promise<QrIntentRow | null> {
+  return tx.paymentTransaction.findUnique({
+    where: { requestKey },
+    select: qrIntentFields,
+  });
+}
+
+export type CreateQrIntentInput = {
+  receivedInShiftId: number;
+  amount: number;
+  requestKey: string;
+  requestFingerprint: string;
+  targetOrderId: number;
+  transferContent: string;
+  expiresAt: Date;
+};
+
+/** Insert one pending bank-transfer QR payment intent without creating allocations. */
+export function createQrIntentRow(
+  tx: Transaction,
+  input: CreateQrIntentInput,
+): Promise<QrIntentRow> {
+  return tx.paymentTransaction.create({
+    data: {
+      receivedInShiftId: input.receivedInShiftId,
+      kind: "COLLECTION",
+      method: "BANK_TRANSFER",
+      amount: input.amount,
+      status: "PENDING",
+      transferContent: input.transferContent,
+      requestKey: input.requestKey,
+      requestFingerprint: input.requestFingerprint,
+      targetOrderId: input.targetOrderId,
+      expiresAt: input.expiresAt,
+    },
+    select: qrIntentFields,
+  });
+}
+
 export type CreateCashCollectionInput = {
   receivedInShiftId: number;
   amount: number;

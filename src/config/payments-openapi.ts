@@ -4,6 +4,8 @@ import {
   cashCollectionInput,
   cashCollectionOutput,
   paymentSourcesOutput,
+  qrIntentInput,
+  qrIntentOutput,
 } from "../modules/payments/payments.schema.ts";
 import { errorResponses, jsonContent } from "./openapi-helpers.ts";
 
@@ -12,6 +14,7 @@ const security = [{ staffCookie: [] }];
 
 const paymentSourcesPath = "/api/v1/orders/{orderId}/payment-sources";
 const cashCollectionPath = "/api/v1/orders/{orderId}/payments/cash";
+const qrIntentPath = "/api/v1/orders/{orderId}/payments/qr-intents";
 
 export const paymentPaths = {
   [paymentSourcesPath]: {
@@ -94,6 +97,58 @@ export const paymentPaths = {
           404: "ORDER_NOT_FOUND. No order has the requested identifier.",
           409: "SHIFT_NOT_OPEN, ORDER_CANCELLED, ORDER_ALREADY_PAID, PAYMENT_EXCEEDS_DUE (allocation exceeds a source's remaining due), or PAYMENT_REQUEST_CONFLICT (requestKey reused with a different payload).",
           500: "INTERNAL_ERROR. Details are withheld.",
+        }),
+      },
+    },
+  },
+  [qrIntentPath]: {
+    post: {
+      tags,
+      security,
+      summary: "Create a VietQR bank-transfer payment intent for an order",
+      description:
+        `Creates a PENDING COLLECTION/BANK_TRANSFER transaction with a dynamic EMVCo NAPAS 247 VietQR payload ` +
+        `for one order in integer VND. When \`amount\` is omitted the intent covers the order's remaining due; ` +
+        `an explicit positive \`amount\` must not exceed that due. The intent records the current open shift, ` +
+        `the order code as transfer content, and an expiry of \`PAYMENT_QR_TTL_SECONDS\` from creation. ` +
+        `It never marks the order PAID and never writes payment allocations. ` +
+        `Requires an open cashier shift, a non-cancelled unpaid order, and configured VietQR bank BIN and ` +
+        `account number; missing or invalid QR configuration returns 503 PAYMENT_QR_UNAVAILABLE. ` +
+        `Repeating \`requestKey\` with the same canonical payload returns the original intent without writing; ` +
+        `reusing it with a different payload or a different payment flow returns 409 PAYMENT_REQUEST_CONFLICT. ` +
+        `Requires ${PAYMENTS_MANAGE_PERMISSION}.`,
+      parameters: [
+        {
+          in: "path",
+          name: "orderId",
+          required: true,
+          description: "Positive 32-bit identifier of the order.",
+          schema: { type: "integer", minimum: 1, maximum: MAX_SIGNED_INT },
+        },
+      ],
+      requestBody: {
+        required: true,
+        content: jsonContent(qrIntentInput, "input"),
+      },
+      responses: {
+        "200": {
+          description:
+            "Replayed pending QR payment intent for an existing requestKey and identical payload.",
+          content: jsonContent(qrIntentOutput),
+        },
+        "201": {
+          description:
+            "Created pending bank-transfer QR payment intent with its VietQR payload and expiry.",
+          content: jsonContent(qrIntentOutput),
+        },
+        ...errorResponses([400, 401, 403, 404, 409, 500, 503], {
+          400: "INVALID_INPUT (malformed requestKey or amount, or non-integer orderId).",
+          401: "SESSION_REQUIRED. Missing or expired staff session.",
+          403: `ORIGIN_REJECTED on a foreign origin, or FORBIDDEN without ${PAYMENTS_MANAGE_PERMISSION}.`,
+          404: "ORDER_NOT_FOUND. No order has the requested identifier.",
+          409: "SHIFT_NOT_OPEN, ORDER_CANCELLED, ORDER_ALREADY_PAID, PAYMENT_EXCEEDS_DUE (explicit amount exceeds remaining due), or PAYMENT_REQUEST_CONFLICT (requestKey reused with a different payload or payment flow).",
+          500: "INTERNAL_ERROR. Details are withheld.",
+          503: "PAYMENT_QR_UNAVAILABLE. VietQR bank BIN or account number is not configured validly.",
         }),
       },
     },

@@ -17,6 +17,8 @@ import {
   DEFAULT_ROOM_AVAILABILITY_STAFF_RATE_LIMIT,
   DEFAULT_ROOM_BOOKING_HORIZON_DAYS,
   localPortalOrigin,
+  resolvePaymentConfig,
+  type PaymentConfig,
 } from "./config/env.ts";
 import {
   programsRoutes,
@@ -135,6 +137,7 @@ export function createApp({
   bookingMailer,
   roomAvailabilityRateLimits = defaultRoomAvailabilityRateLimits,
   roomBookingHorizonDays = DEFAULT_ROOM_BOOKING_HORIZON_DAYS,
+  paymentConfig,
 }: {
   corsOrigin?: string;
   trustedProxyIp?: string;
@@ -142,7 +145,9 @@ export function createApp({
   bookingMailer?: BookingMailer;
   roomAvailabilityRateLimits?: RoomAvailabilityRateLimits;
   roomBookingHorizonDays?: number;
+  paymentConfig?: Partial<PaymentConfig>;
 } = {}) {
+  const resolvedPaymentConfig = resolvePaymentConfig(paymentConfig);
   const { roomRoutes, publicRoomRoutes } = createRoomRoutes({
     ...roomAvailabilityRateLimits,
     bookingHorizonDays: roomBookingHorizonDays,
@@ -295,7 +300,7 @@ export function createApp({
   app.use("/api/v1/bookings", bookingRoutes());
   app.use("/api/v1/room-rentals", rentalRoutes);
   app.use("/api/v1/preparation-queue", preparationRoutes);
-  app.use("/api/v1/orders", paymentOrderRoutes);
+  app.use("/api/v1/orders", paymentOrderRoutes(resolvedPaymentConfig));
   app.use("/api/v1/orders", orderRoutes);
   app.use("/api/v1/shifts", shiftRoutes);
   app.use((_request, response) => {
