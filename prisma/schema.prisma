@@ -862,10 +862,11 @@ model Order {
   createdInShift     CashierShift        @relation("Order_createdInShiftId", fields: [createdInShiftId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   diningTable        DiningTable?        @relation("Order_diningTableId", fields: [diningTableId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   roomRental         RoomRental?         @relation("Order_roomRentalId", fields: [roomRentalId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  eventSurcharges    EventSurcharge[]    @relation("EventSurcharge_orderId")
-  roomRentals        RoomRental[]        @relation("RoomRental_roomChargeOrderId")
-  paymentAllocations PaymentAllocation[] @relation("PaymentAllocation_orderId")
-  idempotencyKeys    OrderIdempotencyKey[] @relation("OrderIdempotencyKey_orderId")
+  eventSurcharges     EventSurcharge[]      @relation("EventSurcharge_orderId")
+  roomRentals         RoomRental[]          @relation("RoomRental_roomChargeOrderId")
+  paymentAllocations  PaymentAllocation[]   @relation("PaymentAllocation_orderId")
+  paymentTransactions PaymentTransaction[]  @relation("PaymentTransaction_targetOrderId")
+  idempotencyKeys     OrderIdempotencyKey[] @relation("OrderIdempotencyKey_orderId")
 
   @@index([createdInShiftId, status])
   @@index([diningTableId, status])
@@ -914,24 +915,33 @@ model OrderIdempotencyKey {
 
 /// Source ERD: GIAO_DICH
 model PaymentTransaction {
-  id                Int               @id @default(autoincrement()) @db.Int
-  receivedInShiftId Int               @map("received_in_shift_id") @db.Int
-  kind              TransactionKind
-  method            PaymentMethod
-  amount            Int               @db.UnsignedInt
-  status            TransactionStatus
-  cashTendered      Int?              @map("cash_tendered") @db.UnsignedInt
-  transferContent   String?           @map("transfer_content") @db.VarChar(255)
-  bankReference     String?           @unique @map("bank_reference") @db.VarChar(50)
-  createdAt         DateTime          @default(now()) @map("created_at") @db.Timestamp(3)
-  updatedAt         DateTime          @default(now()) @updatedAt @map("updated_at") @db.Timestamp(3)
+  id                 Int               @id @default(autoincrement()) @db.Int
+  receivedInShiftId  Int?              @map("received_in_shift_id") @db.Int
+  kind               TransactionKind
+  method             PaymentMethod
+  amount             Int               @db.UnsignedInt
+  status             TransactionStatus
+  cashTendered       Int?              @map("cash_tendered") @db.UnsignedInt
+  transferContent    String?           @map("transfer_content") @db.VarChar(255)
+  bankReference      String?           @unique @map("bank_reference") @db.VarChar(50)
+  requestKey         String?           @unique @map("request_key") @db.VarChar(128)
+  requestFingerprint String?           @map("request_fingerprint") @db.VarChar(64)
+  targetOrderId      Int?              @map("target_order_id") @db.Int
+  expiresAt          DateTime?         @map("expires_at") @db.Timestamp(3)
+  webhookPayloadHash String?           @map("webhook_payload_hash") @db.Char(64)
+  reconciliationNote String?           @map("reconciliation_note") @db.VarChar(255)
+  createdAt          DateTime          @default(now()) @map("created_at") @db.Timestamp(3)
+  updatedAt          DateTime          @default(now()) @updatedAt @map("updated_at") @db.Timestamp(3)
 
   receipt            Receipt?            @relation("Receipt_transactionId")
-  receivedInShift    CashierShift        @relation("PaymentTransaction_receivedInShiftId", fields: [receivedInShiftId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  receivedInShift    CashierShift?       @relation("PaymentTransaction_receivedInShiftId", fields: [receivedInShiftId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  targetOrder        Order?              @relation("PaymentTransaction_targetOrderId", fields: [targetOrderId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   paymentAllocations PaymentAllocation[] @relation("PaymentAllocation_transactionId")
   refundRequest      RefundRequest?      @relation("RefundRequest_refundTransactionId")
 
   @@index([receivedInShiftId, status, createdAt])
+  @@index([targetOrderId])
+  @@index([status])
   @@map("payment_transactions")
 }
 

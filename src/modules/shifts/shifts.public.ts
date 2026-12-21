@@ -7,6 +7,8 @@ import {
   type ShiftRecord,
 } from "./shifts.repository.ts";
 
+export type { ShiftRecord };
+
 /**
  * Read the current open cashier shift inside the caller's transaction.
  * Orders, collections, and refunds call this before attaching money to a

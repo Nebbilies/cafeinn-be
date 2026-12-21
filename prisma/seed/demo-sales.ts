@@ -206,6 +206,12 @@ function addDemoCollection(
     cashTendered: cash ? Math.ceil(order.totalAmount / 100000) * 100000 : null,
     transferContent: cash ? null : `CAFEINN ORDER ${id}`,
     bankReference: cash ? null : `DEMO-BANK-${id}`,
+    requestKey: null,
+    requestFingerprint: null,
+    targetOrderId: null,
+    expiresAt: null,
+    webhookPayloadHash: null,
+    reconciliationNote: null,
     ...meta(paidAt),
   });
   const allocate = (

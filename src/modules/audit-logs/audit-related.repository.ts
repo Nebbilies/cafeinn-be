@@ -1,6 +1,6 @@
 import type { Transaction } from '../../database/transaction.ts';
 
-type TransactionReference = { orderId: number | null; transactionId: number | null; shiftId: number };
+type TransactionReference = { orderId: number | null; transactionId: number | null; shiftId: number | null };
 
 export function findTransactionReferences(tx: Transaction, id: number) {
   return tx.$queryRaw<TransactionReference[]>`
@@ -33,7 +33,7 @@ export function findShiftReferences(tx: Transaction, id: number) {
 
 export async function findRefundReferences(tx: Transaction, id: number) {
   const [row] = await tx.$queryRaw<{
-    orderId: number | null; transactionId: number; shiftId: number;
+    orderId: number | null; transactionId: number; shiftId: number | null;
     refundTransactionId: number | null; refundShiftId: number | null;
   }[]>`
     SELECT a.original_order_id AS orderId, original.id AS transactionId, original.received_in_shift_id AS shiftId,

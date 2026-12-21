@@ -817,3 +817,29 @@ test("OpenAPI documents the shift history list and detail paths", async (context
   }
   assert.equal((await fetch(base + "/api-docs/")).status, 200);
 });
+
+test("handover schemas and OpenAPI accept nullable receivedInShiftId for reconciliation rows", async (context) => {
+  const nullShiftHandover = {
+    ...pendingHandover,
+    reconciliationTransactions: [
+      {
+        ...pendingHandover.reconciliationTransactions[0],
+        receivedInShiftId: null,
+      },
+    ],
+  };
+  const parsed = currentShiftOutput.parse({
+    ...validCurrentShift,
+    pendingHandover: nullShiftHandover,
+  });
+  assert.equal(parsed.pendingHandover.reconciliationTransactions[0].receivedInShiftId, null);
+
+  const base = await serve(createApp(), context);
+  const document = await (await fetch(base + "/api-docs.json")).json();
+  const currentSchema =
+    document.paths["/api/v1/shifts/current"].get.responses["200"].content["application/json"].schema;
+  const txField =
+    currentSchema.properties.pendingHandover.properties.reconciliationTransactions.items.properties
+      .receivedInShiftId;
+  assert.equal(txField.nullable, true);
+});

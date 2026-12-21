@@ -59,6 +59,12 @@ export function addPendingCollections(
       cashTendered: null,
       transferContent: `CAFEINN ORDER ${order.id}`,
       bankReference: `DEMO-UNSETTLED-${id}`,
+      requestKey: null,
+      requestFingerprint: null,
+      targetOrderId: null,
+      expiresAt: null,
+      webhookPayloadHash: null,
+      reconciliationNote: null,
       ...meta(at(0, 10, 30)),
     });
     data.paymentAllocation.push({

@@ -17,6 +17,7 @@ import { roomPaths } from "./rooms-openapi.ts";
 import { bookingPaths, roomBookingSecuritySchemes } from "./bookings-openapi.ts";
 import { preparationPaths } from "./preparation-queue-openapi.ts";
 import { orderPaths } from "./orders-openapi.ts";
+import { paymentPaths } from "./payments-openapi.ts";
 import { rentalPaths } from "./rentals-openapi.ts";
 import { shiftPaths } from "./shifts-openapi.ts";
 
@@ -66,6 +67,11 @@ export const openApiDocument = {
       description:
         "Counter orders across dine-in, study-room, and takeaway service contexts.",
     },
+    {
+      name: "Payments",
+      description:
+        "Order payable sources, collections, payment intents, and reconciliation.",
+    },
   ],
   components: {
     securitySchemes: {
@@ -95,6 +101,7 @@ export const openApiDocument = {
     ...rentalPaths,
     ...preparationPaths,
     ...orderPaths,
+    ...paymentPaths,
     ...shiftPaths,
     "/api/v1/health": {
       get: {
