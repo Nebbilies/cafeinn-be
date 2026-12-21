@@ -333,14 +333,6 @@ export function createCashCollectionRow(
   });
 }
 
-export function markOrderPaid(tx: Transaction, orderId: number) {
-  return tx.order.update({
-    where: { id: orderId },
-    data: { status: "PAID" },
-    select: { id: true, status: true },
-  });
-}
-
 /** Mark every fully settled target order PAID in one statement. */
 export function markOrdersPaid(tx: Transaction, orderIds: readonly number[]) {
   if (orderIds.length === 0) return Promise.resolve({ count: 0 });
@@ -358,15 +350,6 @@ export function findSettledItemsForOrders(
   if (orderIds.length === 0) return Promise.resolve([]);
   return tx.orderItem.findMany({
     where: { orderId: { in: [...orderIds] } },
-    orderBy: { id: "asc" },
-    select: { id: true, quantity: true, cancelledQuantity: true },
-  });
-}
-
-/** Non-cancelled quantities of every line on an order being settled. */
-export function findOrderSettledItems(tx: Transaction, orderId: number) {
-  return tx.orderItem.findMany({
-    where: { orderId },
     orderBy: { id: "asc" },
     select: { id: true, quantity: true, cancelledQuantity: true },
   });

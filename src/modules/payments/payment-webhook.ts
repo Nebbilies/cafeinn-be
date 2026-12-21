@@ -21,10 +21,16 @@ const ORDER_CODE_PATTERN = new RegExp(
   "gi",
 );
 
-export const sePayWebhookPayloadSchema = z.object({
+const INCOMING_TRANSFER_TYPE = "in";
+
+/** Fields every SePay webhook carries; outgoing transfers need nothing more. */
+const sePayWebhookEnvelopeSchema = z.object({
+  transferType: z.string().min(1),
+});
+
+export const sePayWebhookPayloadSchema = sePayWebhookEnvelopeSchema.extend({
   id: z.union([z.number().int().finite(), z.string().min(1)]),
   referenceCode: z.string().trim().min(1).max(MAX_BANK_REFERENCE_LENGTH),
-  transferType: z.string().min(1),
   transferAmount: z.int().positive().max(MAX_UNSIGNED_INT),
   code: z.string().nullable().optional(),
   content: z
@@ -120,10 +126,15 @@ export function verifySePayWebhookSignature(
 }
 
 /**
- * Parse and validate an already-authenticated SePay webhook body from its exact
- * raw wire bytes.
+ * Parse an already-authenticated SePay webhook body from its exact raw wire
+ * bytes. Reads the `transferType` envelope first and returns `null` for any
+ * transfer that is not incoming, before incoming-only fields (`referenceCode`,
+ * `transferAmount`) are validated. Incoming transfers return the fully
+ * validated payload.
  */
-export function parseSePayWebhookPayload(rawBody: Buffer): SePayWebhookPayload {
+export function parseIncomingSePayWebhook(
+  rawBody: Buffer,
+): SePayWebhookPayload | null {
   let decoded: unknown;
   try {
     decoded = JSON.parse(rawBody.toString("utf8"));
@@ -134,6 +145,8 @@ export function parseSePayWebhookPayload(rawBody: Buffer): SePayWebhookPayload {
       "Send a valid JSON request body.",
     );
   }
+  const envelope = sePayWebhookEnvelopeSchema.parse(decoded);
+  if (envelope.transferType !== INCOMING_TRANSFER_TYPE) return null;
   return sePayWebhookPayloadSchema.parse(decoded);
 }
 

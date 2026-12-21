@@ -1,6 +1,7 @@
 import type { Transaction } from "../../database/transaction.ts";
 import type { OrderStatus } from "../../generated/prisma/enums.ts";
 import { lockOrderRows } from "../orders/orders.public.ts";
+import { lockRoomRentalRows } from "../rentals/rentals.public.ts";
 import {
   lockOpenShiftIfOpen,
   requireOpenShift,
@@ -18,7 +19,9 @@ export type PaymentLockRequest = {
   lockOpenShift?: boolean;
   /** Payment transaction row to lock `FOR UPDATE` after the shift lock. */
   transactionId?: number;
-  /** Order rows to lock `FOR UPDATE` in one ascending batch after any transaction lock. */
+  /** Room rental rows to lock `FOR UPDATE` in one ascending batch after any transaction lock. */
+  roomRentalIds?: readonly number[];
+  /** Order rows to lock `FOR UPDATE` in one ascending batch after any rental lock. */
   orderIds?: readonly number[];
 };
 
@@ -39,10 +42,12 @@ function acquireShiftLock(
 
 /**
  * Deadlock-free lock ordering shared by cash collection, QR confirmation, and
- * bank reconciliation:
+ * bank reconciliation. It matches the rental-before-order order of order entry
+ * and checkout:
  *   1. Open cashier shift (shared lock via `requireOpenShift` or `lockOpenShiftIfOpen`)
  *   2. Payment transaction row (`FOR UPDATE`, when applicable)
- *   3. Order rows (one ordered batch `FOR UPDATE` sorted ascending by ID)
+ *   3. Room rental rows (one ordered batch `FOR UPDATE` sorted ascending by ID)
+ *   4. Order rows (one ordered batch `FOR UPDATE` sorted ascending by ID)
  */
 export async function acquirePaymentLocks(
   tx: Transaction,
@@ -53,6 +58,7 @@ export async function acquirePaymentLocks(
     request.transactionId === undefined
       ? null
       : await lockPaymentTransactionRow(tx, request.transactionId);
+  await lockRoomRentalRows(tx, request.roomRentalIds ?? []);
   const sortedOrderIds = [...new Set(request.orderIds ?? [])].toSorted(
     (left, right) => left - right,
   );

@@ -2216,6 +2216,28 @@ test("payment migration, null-shift handover, per-source breakdown, and public r
       );
       assert.equal(unknownSource.status, 400);
       assert.equal(unknownSource.body.error.code, "INVALID_INPUT");
+      const paidOrder = await seedOrder(db, {
+        shiftId: fixture.shift.id,
+        status: "PAID",
+        totalAmount: 40_000,
+      });
+      await seedOrderItem(db, {
+        orderId: paidOrder.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 1,
+        unitPrice: 40_000,
+      });
+      const paidTarget = await postReconcile(
+        base,
+        approverSession.cookie,
+        reconciliation.id,
+        {
+          reconciliationNote: "Already paid target",
+          allocations: [{ orderId: paidOrder.id, amount: 40_000 }],
+        },
+      );
+      assert.equal(paidTarget.status, 409);
+      assert.equal(paidTarget.body.error.code, "ORDER_ALREADY_PAID");
       assert.equal(
         (await db.paymentTransaction.findUniqueOrThrow({
           where: { id: reconciliation.id },

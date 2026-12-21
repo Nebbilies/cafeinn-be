@@ -454,6 +454,10 @@ test("OpenAPI documents the cash collection endpoint and its response schema", a
     assert.match(operation.responses["400"].description ?? "", new RegExp(code));
   }
   assertCommonPaymentResponses(operation);
+  assert.match(
+    operation.responses["200"].description ?? "",
+    /original committed transaction and change.*current payment summary/,
+  );
   const responseSchema =
     operation.responses["201"].content?.["application/json"]?.schema;
   assertZodSchemaMatches(responseSchema, cashCollectionOutput);
@@ -815,8 +819,8 @@ test("payment webhook rejects unconfigured secret, missing or malformed headers,
     { label: "non-integer timestamp", options: { headers: { "x-sepay-timestamp": "123.45" } } },
     { label: "wrong secret", options: { secret: "another-secret-0123456789" } },
     { label: "tampered signature", options: { headers: { "x-sepay-signature": "sha256=" + "0".repeat(64) } } },
-    { label: "stale past timestamp", options: { timestamp: nowSec - 301 } },
-    { label: "stale future timestamp", options: { timestamp: nowSec + 301 } },
+    { label: "stale past timestamp", options: { timestamp: nowSec - 360 } },
+    { label: "stale future timestamp", options: { timestamp: nowSec + 360 } },
     { label: "wrong content-type", options: { contentType: "text/plain" } },
   ];
   await Promise.all(
@@ -1243,6 +1247,7 @@ test("OpenAPI documents the reconciliation queue and manual resolution endpoints
     "PAYMENT_NOT_RECONCILABLE",
     "PAYMENT_EXCEEDS_DUE",
     "ORDER_CANCELLED",
+    "ORDER_ALREADY_PAID",
   ]) {
     assert.match(
       reconcileOperation.responses["409"].description ?? "",

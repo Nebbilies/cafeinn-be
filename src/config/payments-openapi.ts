@@ -115,7 +115,7 @@ export const paymentPaths = {
       responses: {
         "200": {
           description:
-            "Replayed committed cash collection for an existing requestKey and identical payload.",
+            "Replayed cash collection for an existing requestKey and identical payload. Returns the original committed transaction and change alongside the order's current payment summary, which can differ from the summary at commit time.",
           content: jsonContent(cashCollectionOutput),
         },
         "201": {
@@ -195,7 +195,7 @@ export const paymentPaths = {
         `Verifies the raw request body using \`X-SePay-Signature\` (\`sha256=<hex>\`) and \`X-SePay-Timestamp\` ` +
         `over \`<timestamp>.<raw_body>\` with HMAC-SHA256 before any database access. ` +
         `Mounted outside browser origin checks with a 64 KiB raw JSON body limit. ` +
-        `Non-incoming transfers (\`transferType !== "in"\`) are ignored with 200 \`{"success": true}\` and no writes. ` +
+        `Non-incoming transfers (\`transferType !== "in"\`) are ignored with 200 \`{"success": true}\` and no writes, before \`referenceCode\` and \`transferAmount\` are validated. ` +
         `Duplicate \`referenceCode\` deliveries are idempotent no-ops returning 200 \`{"success": true}\`. ` +
         `Exact matches against an active PENDING bank-transfer intent confirm the transaction, allocate across remaining unpaid order sources, ` +
         `mark the order PAID when all sources settle, and record a \`PAYMENT_CONFIRMED\` audit row without releasing tables, rooms, or items. ` +
@@ -260,7 +260,7 @@ export const paymentPaths = {
         `payable source allocations and recording a mandatory reconciliation note. Allocations must target ` +
         `distinct sources, sum to the transaction amount, and not exceed each source's remaining due. ` +
         `Locks follow the shared payment order: open shift shared lock when open, payment transaction row, ` +
-        `then target order rows ascending. Resolution without an open shift is allowed only when the case ` +
+        `allocated room rental rows ascending, then target order rows ascending. Resolution without an open shift is allowed only when the case ` +
         `already has a received shift; otherwise \`receivedInShiftId\` is stamped from the open shift. Works uniformly ` +
         `for \`CASH\` and \`BANK_TRANSFER\` cases. A successful resolution transitions the transaction to ` +
         `\`SUCCEEDED\`, saves the note, writes allocations, marks fully settled target orders \`PAID\`, and ` +
@@ -291,7 +291,7 @@ export const paymentPaths = {
           401: "SESSION_REQUIRED. Missing or expired staff session.",
           403: `ORIGIN_REJECTED on a foreign origin, or FORBIDDEN without ${PAYMENTS_RECONCILE_PERMISSION}.`,
           404: "PAYMENT_TRANSACTION_NOT_FOUND. No transaction has the requested identifier.",
-          409: "SHIFT_NOT_OPEN (null-shift case with no open cashier shift), PAYMENT_NOT_RECONCILABLE (already SUCCEEDED or PENDING or not a collection), ORDER_CANCELLED, or PAYMENT_EXCEEDS_DUE (allocation exceeds a source's remaining due).",
+          409: "SHIFT_NOT_OPEN (null-shift case with no open cashier shift), PAYMENT_NOT_RECONCILABLE (already SUCCEEDED or PENDING or not a collection), ORDER_CANCELLED, ORDER_ALREADY_PAID (a target order is already PAID), or PAYMENT_EXCEEDS_DUE (allocation exceeds a source's remaining due).",
           500: "INTERNAL_ERROR. Details are withheld.",
         }),
       },
