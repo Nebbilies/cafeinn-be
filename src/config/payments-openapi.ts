@@ -1,9 +1,11 @@
 import { MAX_SIGNED_INT } from "../common/constants/database-limits.constants.ts";
 import { PAYMENTS_MANAGE_PERMISSION } from "../modules/payments/payments.constants.ts";
+import { sePayWebhookPayloadSchema } from "../modules/payments/payment-webhook.ts";
 import {
   cashCollectionInput,
   cashCollectionOutput,
   paymentSourcesOutput,
+  paymentWebhookOutput,
   qrIntentInput,
   qrIntentOutput,
 } from "../modules/payments/payments.schema.ts";
@@ -12,9 +14,27 @@ import { errorResponses, jsonContent } from "./openapi-helpers.ts";
 const tags = ["Payments"];
 const security = [{ staffCookie: [] }];
 
+export const paymentSecuritySchemes = {
+  sePaySignature: {
+    type: "apiKey",
+    in: "header",
+    name: "X-SePay-Signature",
+    description:
+      "HMAC-SHA256 digest formatted as `sha256=<hex>` over `<X-SePay-Timestamp>.<raw_body>` using `PAYMENT_WEBHOOK_SECRET`.",
+  },
+  sePayTimestamp: {
+    type: "apiKey",
+    in: "header",
+    name: "X-SePay-Timestamp",
+    description:
+      "Unix timestamp in seconds used in the signed payload and enforced against `PAYMENT_WEBHOOK_MAX_DRIFT_SECONDS`.",
+  },
+} as const;
+
 const paymentSourcesPath = "/api/v1/orders/{orderId}/payment-sources";
 const cashCollectionPath = "/api/v1/orders/{orderId}/payments/cash";
 const qrIntentPath = "/api/v1/orders/{orderId}/payments/qr-intents";
+const paymentWebhookPath = "/api/v1/webhooks/payments";
 
 export const paymentPaths = {
   [paymentSourcesPath]: {
@@ -149,6 +169,40 @@ export const paymentPaths = {
           409: "SHIFT_NOT_OPEN, ORDER_CANCELLED, ORDER_ALREADY_PAID, PAYMENT_EXCEEDS_DUE (explicit amount exceeds remaining due), or PAYMENT_REQUEST_CONFLICT (requestKey reused with a different payload or payment flow).",
           500: "INTERNAL_ERROR. Details are withheld.",
           503: "PAYMENT_QR_UNAVAILABLE. VietQR bank BIN or account number is not configured validly.",
+        }),
+      },
+    },
+  },
+  [paymentWebhookPath]: {
+    post: {
+      tags,
+      security: [{ sePaySignature: [], sePayTimestamp: [] }],
+      summary: "Ingest an authenticated SePay-compatible bank-transfer webhook",
+      description:
+        `Verifies the raw request body using \`X-SePay-Signature\` (\`sha256=<hex>\`) and \`X-SePay-Timestamp\` ` +
+        `over \`<timestamp>.<raw_body>\` with HMAC-SHA256 before any database access. ` +
+        `Mounted outside browser origin checks with a 64 KiB raw JSON body limit. ` +
+        `Non-incoming transfers (\`transferType !== "in"\`) are ignored with 200 \`{"success": true}\` and no writes. ` +
+        `Duplicate \`referenceCode\` deliveries are idempotent no-ops returning 200 \`{"success": true}\`. ` +
+        `Exact matches against an active PENDING bank-transfer intent confirm the transaction, allocate across remaining unpaid order sources, ` +
+        `mark the order PAID when all sources settle, and record a \`PAYMENT_CONFIRMED\` audit row without releasing tables, rooms, or items. ` +
+        `Any unmatched, mismatched, expired, already-paid, cancelled, or unapplied transfer is recorded as \`RECONCILIATION_REQUIRED\` ` +
+        `with a \`PAYMENT_MISMATCH\` audit row and still returns 200 \`{"success": true}\` so the processor stops retrying.`,
+      requestBody: {
+        required: true,
+        content: jsonContent(sePayWebhookPayloadSchema, "input"),
+      },
+      responses: {
+        "200": {
+          description:
+            "Authenticated webhook accepted (confirmed, ignored outgoing transfer, duplicate reference, or recorded for reconciliation).",
+          content: jsonContent(paymentWebhookOutput),
+        },
+        ...errorResponses([400, 401, 413, 500], {
+          400: "INVALID_INPUT. Valid signature over malformed JSON or invalid webhook payload fields.",
+          401: "WEBHOOK_AUTH_FAILED. Missing or unconfigured secret, malformed headers, stale timestamp, or invalid HMAC signature.",
+          413: "REQUEST_TOO_LARGE. Request body exceeds 64 KiB.",
+          500: "INTERNAL_ERROR. Details are withheld.",
         }),
       },
     },

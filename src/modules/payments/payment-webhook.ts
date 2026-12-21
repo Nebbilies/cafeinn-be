@@ -1,0 +1,255 @@
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { z } from "zod";
+import { ApiError } from "../../common/api-error.ts";
+import {
+  MAX_SIGNED_INT,
+  MAX_UNSIGNED_INT,
+} from "../../common/constants/database-limits.constants.ts";
+import { ORDER_CODE_PREFIX } from "../../common/constants/order-code.constants.ts";
+import { MIN_PAYMENT_WEBHOOK_SECRET_LENGTH } from "../../config/env.ts";
+import {
+  MAX_BANK_REFERENCE_LENGTH,
+  MAX_RECONCILIATION_NOTE_LENGTH,
+  MAX_TRANSFER_CONTENT_LENGTH,
+} from "./payments.constants.ts";
+import type { PaymentSourcesDto } from "./payments.schema.ts";
+
+const SIGNATURE_PATTERN = /^sha256=([0-9a-fA-F]{64})$/;
+const TIMESTAMP_PATTERN = /^(?:0|[1-9]\d*)$/;
+const ORDER_CODE_PATTERN = new RegExp(
+  `(?:^|[^A-Za-z0-9])${ORDER_CODE_PREFIX}[-_\\s]*0*(\\d{1,10})(?=$|[^A-Za-z0-9])`,
+  "gi",
+);
+
+export const sePayWebhookPayloadSchema = z.object({
+  id: z.union([z.number().int().finite(), z.string().min(1)]),
+  referenceCode: z.string().trim().min(1).max(MAX_BANK_REFERENCE_LENGTH),
+  transferType: z.string().min(1),
+  transferAmount: z.int().positive().max(MAX_UNSIGNED_INT),
+  code: z.string().nullable().optional(),
+  content: z.string().default(""),
+});
+
+export type SePayWebhookPayload = z.infer<typeof sePayWebhookPayloadSchema>;
+
+export type WebhookVerificationInput = {
+  rawBody: Buffer | undefined;
+  signatureHeader: string | string[] | undefined;
+  timestampHeader: string | string[] | undefined;
+  secret: string | undefined;
+  maxDriftSeconds: number;
+  nowMs?: number;
+};
+
+export type WebhookAllocationDraft = {
+  amount: number;
+  orderId: number | null;
+  eventSurchargeId: number | null;
+  roomRentalId: number | null;
+};
+
+function singleHeaderValue(
+  header: string | string[] | undefined,
+): string | null {
+  return typeof header === "string" ? header.trim() : null;
+}
+
+function webhookAuthError(): ApiError {
+  return new ApiError(
+    401,
+    "WEBHOOK_AUTH_FAILED",
+    "Webhook authentication failed.",
+  );
+}
+
+/**
+ * Compute the lowercase SHA-256 hex digest of the exact raw webhook wire bytes.
+ */
+export function hashWebhookPayload(rawBody: Buffer): string {
+  return createHash("sha256").update(rawBody).digest("hex");
+}
+
+/**
+ * Verify SePay HMAC-SHA256 authentication over `<timestamp>.<raw_body>` with a
+ * constant-time digest comparison and timestamp drift window check. Returns the
+ * raw-body SHA-256 hash on success and throws `401 WEBHOOK_AUTH_FAILED` on any
+ * missing secret, malformed header, stale timestamp, or signature mismatch.
+ */
+export function verifySePayWebhookSignature(
+  input: WebhookVerificationInput,
+): { timestamp: number; payloadHash: string } {
+  const { secret, rawBody, maxDriftSeconds } = input;
+  if (secret === undefined || secret.length < MIN_PAYMENT_WEBHOOK_SECRET_LENGTH) {
+    throw webhookAuthError();
+  }
+  const signatureValue = singleHeaderValue(input.signatureHeader);
+  const timestampValue = singleHeaderValue(input.timestampHeader);
+  if (
+    signatureValue === null ||
+    timestampValue === null ||
+    !Buffer.isBuffer(rawBody)
+  ) {
+    throw webhookAuthError();
+  }
+  const signatureMatch = SIGNATURE_PATTERN.exec(signatureValue);
+  if (signatureMatch === null || !TIMESTAMP_PATTERN.test(timestampValue)) {
+    throw webhookAuthError();
+  }
+  const timestamp = Number(timestampValue);
+  if (!Number.isSafeInteger(timestamp)) {
+    throw webhookAuthError();
+  }
+  const nowSec = Math.floor((input.nowMs ?? Date.now()) / 1000);
+  if (Math.abs(nowSec - timestamp) > maxDriftSeconds) {
+    throw webhookAuthError();
+  }
+  const signedPayload = Buffer.concat([
+    Buffer.from(`${timestampValue}.`, "utf8"),
+    rawBody,
+  ]);
+  const expected = createHmac("sha256", secret).update(signedPayload).digest();
+  const provided = Buffer.from(signatureMatch[1], "hex");
+  if (provided.length !== expected.length || !timingSafeEqual(expected, provided)) {
+    throw webhookAuthError();
+  }
+  return { timestamp, payloadHash: hashWebhookPayload(rawBody) };
+}
+
+/**
+ * Parse and validate an already-authenticated SePay webhook body from its exact
+ * raw wire bytes.
+ */
+export function parseSePayWebhookPayload(rawBody: Buffer): SePayWebhookPayload {
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(rawBody.toString("utf8"));
+  } catch {
+    throw new ApiError(
+      400,
+      "INVALID_INPUT",
+      "Send a valid JSON request body.",
+    );
+  }
+  return sePayWebhookPayloadSchema.parse(decoded);
+}
+
+function extractUniqueOrderId(text: string): {
+  orderId: number | null;
+  ambiguous: boolean;
+} {
+  ORDER_CODE_PATTERN.lastIndex = 0;
+  const matched = new Set<number>();
+  let match = ORDER_CODE_PATTERN.exec(text);
+  while (match !== null) {
+    const parsed = Number(match[1]);
+    if (
+      Number.isSafeInteger(parsed) &&
+      parsed >= 1 &&
+      parsed <= MAX_SIGNED_INT
+    ) {
+      matched.add(parsed);
+    }
+    match = ORDER_CODE_PATTERN.exec(text);
+  }
+  if (matched.size === 1) {
+    const [only] = matched;
+    return { orderId: only, ambiguous: false };
+  }
+  return { orderId: null, ambiguous: matched.size > 1 };
+}
+
+/**
+ * Extract the target CafeInn order ID from SePay's nullable `code` field and
+ * transfer memo `content`, handling case differences, bank-stripped hyphens,
+ * and surrounding memo text. Returns `null` when absent or ambiguous.
+ */
+export function extractOrderIdFromWebhook(input: {
+  code?: string | null;
+  content: string;
+}): number | null {
+  const code = input.code?.trim() ?? "";
+  if (code.length > 0) {
+    const fromCode = extractUniqueOrderId(code);
+    if (fromCode.orderId !== null) return fromCode.orderId;
+    if (fromCode.ambiguous) return null;
+  }
+  const content = input.content.trim();
+  if (content.length === 0) return null;
+  return extractUniqueOrderId(content).orderId;
+}
+
+/** Normalize raw memo text for storage in `payment_transactions.transfer_content`. */
+export function normalizeWebhookTransferContent(input: {
+  code?: string | null;
+  content: string;
+}): string | null {
+  const content = input.content.trim();
+  if (content.length > 0) return content.slice(0, MAX_TRANSFER_CONTENT_LENGTH);
+  const code = input.code?.trim() ?? "";
+  if (code.length > 0) return code.slice(0, MAX_TRANSFER_CONTENT_LENGTH);
+  return null;
+}
+
+/** Truncate a reconciliation note to the column width. */
+export function truncateReconciliationNote(note: string): string {
+  return note.slice(0, MAX_RECONCILIATION_NOTE_LENGTH);
+}
+
+function appendSourceAllocation(
+  allocations: WebhookAllocationDraft[],
+  remaining: number,
+  due: number,
+  target: Omit<WebhookAllocationDraft, "amount">,
+): number {
+  if (remaining <= 0 || due <= 0) return remaining;
+  const allocated = Math.min(remaining, due);
+  allocations.push({ amount: allocated, ...target });
+  return remaining - allocated;
+}
+
+/**
+ * Allocate an exact bank-transfer amount across an order's remaining unpaid
+ * sources (items, attached event surcharges, attached room rentals) without
+ * exceeding any source's remaining due.
+ */
+export function buildWebhookAllocations(
+  orderId: number,
+  amount: number,
+  summary: PaymentSourcesDto,
+): WebhookAllocationDraft[] {
+  const allocations: WebhookAllocationDraft[] = [];
+  let remaining = appendSourceAllocation(
+    allocations,
+    amount,
+    summary.sources.items.dueAmount,
+    { orderId, eventSurchargeId: null, roomRentalId: null },
+  );
+  for (const surcharge of summary.sources.eventSurcharges) {
+    remaining = appendSourceAllocation(
+      allocations,
+      remaining,
+      surcharge.dueAmount,
+      {
+        orderId: null,
+        eventSurchargeId: surcharge.eventSurchargeId,
+        roomRentalId: null,
+      },
+    );
+  }
+  for (const rental of summary.sources.roomRentals) {
+    remaining = appendSourceAllocation(
+      allocations,
+      remaining,
+      rental.dueAmount,
+      {
+        orderId: null,
+        eventSurchargeId: null,
+        roomRentalId: rental.roomRentalId,
+      },
+    );
+  }
+  if (remaining !== 0) {
+    throw new Error("Transfer amount exceeds order remaining due.");
+  }
+  return allocations;
+}

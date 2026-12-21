@@ -3,8 +3,18 @@ import test from "node:test";
 import { ApiError } from "../src/common/api-error.ts";
 import type { Transaction } from "../src/database/transaction.ts";
 import { itemContributions } from "../src/modules/collection-refunds/collection-refunds.items.ts";
-import { buildPaymentConfirmedAudit } from "../src/modules/payments/payments.audit.ts";
+import {
+  buildPaymentConfirmedAudit,
+  buildPaymentMismatchAudit,
+} from "../src/modules/payments/payments.audit.ts";
+import { auditFailureDetails } from "../src/modules/audit-logs/audit-logs.schema.ts";
 import { acquirePaymentLocks } from "../src/modules/payments/payments.locks.ts";
+import {
+  buildWebhookAllocations,
+  extractOrderIdFromWebhook,
+  parseSePayWebhookPayload,
+  verifySePayWebhookSignature,
+} from "../src/modules/payments/payment-webhook.ts";
 import type { OrderPaymentSourcesRecord } from "../src/modules/payments/payments.repository.ts";
 import { summarizePaymentSources } from "../src/modules/payments/payments.summary.ts";
 import {
@@ -12,12 +22,18 @@ import {
   DEFAULT_PAYMENT_WEBHOOK_MAX_DRIFT_SECONDS,
   readEnvironment,
 } from "../src/config/env.ts";
+import { disconnectDatabase, getPrisma } from "../src/database/prisma.ts";
 import { buildVietQrPayload, crc16CcittFalse } from "../src/modules/payments/vietqr.ts";
 import {
   assertCashTenderSufficient,
   cashCollectionFingerprint,
+  ingestPaymentWebhook,
   qrIntentFingerprint,
 } from "../src/modules/payments/payments.service.ts";
+import {
+  signSePayPayload,
+  TEST_WEBHOOK_SECRET,
+} from "./support/payment-webhook-fixture.ts";
 
 const CHECKED_IN = new Date("2026-12-21T02:00:00.000Z");
 const CHECKED_OUT = new Date("2026-12-21T04:00:00.000Z");
@@ -546,4 +562,346 @@ test("qrIntentFingerprint is stable and distinguishes order and explicit versus 
   assert.notEqual(explicit, qrIntentFingerprint(7, {}));
   assert.notEqual(explicit, qrIntentFingerprint(7, { amount: 40_000 }));
   assert.notEqual(explicit, qrIntentFingerprint(8, { amount: 50_000 }));
+});
+
+test("acquirePaymentLocks supports non-throwing shared shift locking when no shift is open", async () => {
+  const calls: string[] = [];
+  const closedShiftTx = {
+    $queryRaw: (query: TemplateStringsArray | { sql: string }) => {
+      const sql = "sql" in query ? query.sql : query.join("?");
+      calls.push(sql);
+      return Promise.resolve([]);
+    },
+    cashierShift: {
+      findUnique: () => Promise.resolve(null),
+    },
+  } as unknown as Transaction;
+
+  const locked = await acquirePaymentLocks(closedShiftTx, {
+    requireShift: false,
+    lockOpenShift: true,
+    transactionId: 42,
+  });
+  assert.equal(locked.shift, null);
+  assert.equal(locked.transaction, null);
+  assert.equal(calls.length, 2);
+  assert.match(calls[0], /cashier_shifts.*LOCK IN SHARE MODE/s);
+  assert.match(calls[1], /FROM payment_transactions.*FOR UPDATE/s);
+});
+
+test("verifySePayWebhookSignature verifies raw wire bytes with drift boundary and rejects tampered inputs", () => {
+  const nowSec = 1_766_000_000;
+  const rawBody = Buffer.from('{"id": 1, "transferAmount": 50000}', "utf8");
+  const valid = signSePayPayload(rawBody, { timestamp: nowSec });
+  const verified = verifySePayWebhookSignature({
+    rawBody,
+    signatureHeader: valid.signature,
+    timestampHeader: valid.timestamp,
+    secret: TEST_WEBHOOK_SECRET,
+    maxDriftSeconds: 300,
+    nowMs: nowSec * 1000,
+  });
+  assert.equal(verified.timestamp, nowSec);
+  assert.equal(verified.payloadHash.length, 64);
+
+  const upper = signSePayPayload(rawBody, { timestamp: nowSec - 300, uppercaseHex: true });
+  assert.equal(
+    verifySePayWebhookSignature({
+      rawBody,
+      signatureHeader: upper.signature,
+      timestampHeader: upper.timestamp,
+      secret: TEST_WEBHOOK_SECRET,
+      maxDriftSeconds: 300,
+      nowMs: nowSec * 1000,
+    }).payloadHash,
+    verified.payloadHash,
+  );
+
+  // Re-serialized JSON without whitespace must fail signature verification.
+  const reserialized = Buffer.from('{"id":1,"transferAmount":50000}', "utf8");
+  assert.throws(
+    () =>
+      verifySePayWebhookSignature({
+        rawBody: reserialized,
+        signatureHeader: valid.signature,
+        timestampHeader: valid.timestamp,
+        secret: TEST_WEBHOOK_SECRET,
+        maxDriftSeconds: 300,
+        nowMs: nowSec * 1000,
+      }),
+    (error: unknown) =>
+      error instanceof ApiError &&
+      error.status === 401 &&
+      error.code === "WEBHOOK_AUTH_FAILED",
+  );
+
+  assert.throws(
+    () =>
+      verifySePayWebhookSignature({
+        rawBody,
+        signatureHeader: valid.signature,
+        timestampHeader: String(nowSec - 301),
+        secret: TEST_WEBHOOK_SECRET,
+        maxDriftSeconds: 300,
+        nowMs: nowSec * 1000,
+      }),
+    (error: unknown) => error instanceof ApiError && error.status === 401,
+  );
+  assert.throws(
+    () =>
+      verifySePayWebhookSignature({
+        rawBody,
+        signatureHeader: valid.signature,
+        timestampHeader: valid.timestamp,
+        secret: "short",
+        maxDriftSeconds: 300,
+        nowMs: nowSec * 1000,
+      }),
+    (error: unknown) => error instanceof ApiError && error.status === 401,
+  );
+});
+
+test("parseSePayWebhookPayload accepts extra provider fields, string or number IDs, and nullable code", () => {
+  const parsed = parseSePayWebhookPayload(
+    Buffer.from(
+      JSON.stringify({
+        id: "tx-99",
+        referenceCode: " FT26092212345 ",
+        transferType: "in",
+        transferAmount: 50_000,
+        code: null,
+        content: "MBVCB.123456.DH042.CT tu A",
+        gateway: "Vietcombank",
+      }),
+      "utf8",
+    ),
+  );
+  assert.equal(parsed.id, "tx-99");
+  assert.equal(parsed.referenceCode, "FT26092212345");
+  assert.equal(parsed.code, null);
+
+  assert.throws(
+    () => parseSePayWebhookPayload(Buffer.from("{not-json", "utf8")),
+    (error: unknown) =>
+      error instanceof ApiError &&
+      error.status === 400 &&
+      error.code === "INVALID_INPUT",
+  );
+  assert.throws(() =>
+    parseSePayWebhookPayload(
+      Buffer.from(
+        JSON.stringify({
+          id: 1,
+          referenceCode: "FT1",
+          transferType: "in",
+          transferAmount: 0,
+          content: "DH001",
+        }),
+        "utf8",
+      ),
+    ),
+  );
+});
+
+test("extractOrderIdFromWebhook normalizes CafeInn order codes across bank memo formats", () => {
+  assert.equal(extractOrderIdFromWebhook({ code: "DH042", content: "" }), 42);
+  assert.equal(extractOrderIdFromWebhook({ code: "dh-042", content: "" }), 42);
+  assert.equal(
+    extractOrderIdFromWebhook({
+      code: null,
+      content: "MBVCB.123456.DH042.CT tu NGUYEN VAN A",
+    }),
+    42,
+  );
+  assert.equal(
+    extractOrderIdFromWebhook({
+      code: "",
+      content: "PAY-dh 0007 chuyen khoan",
+    }),
+    7,
+  );
+  assert.equal(
+    extractOrderIdFromWebhook({
+      code: "UNRELATED",
+      content: "MBVCB.123456.DH1234.CT",
+    }),
+    1234,
+  );
+  assert.equal(
+    extractOrderIdFromWebhook({ code: null, content: "DH042 repeat DH042" }),
+    42,
+  );
+  assert.equal(
+    extractOrderIdFromWebhook({ code: null, content: "DH042 and DH043" }),
+    null,
+  );
+  assert.equal(extractOrderIdFromWebhook({ code: null, content: "ABDH042" }), null);
+  assert.equal(extractOrderIdFromWebhook({ code: null, content: "DH042X" }), null);
+  assert.equal(extractOrderIdFromWebhook({ code: null, content: "DH000" }), null);
+  assert.equal(
+    extractOrderIdFromWebhook({ code: null, content: "ORD-000042" }),
+    null,
+  );
+});
+
+test("buildWebhookAllocations allocates sequentially across items, surcharges, and rentals without exceeding due", () => {
+  const summary = summarizePaymentSources(buildSampleRecord());
+  const full = buildWebhookAllocations(12, 45_000, summary);
+  assert.deepEqual(full, [
+    { amount: 15_000, orderId: null, eventSurchargeId: 101, roomRentalId: null },
+    { amount: 30_000, orderId: null, eventSurchargeId: 102, roomRentalId: null },
+  ]);
+
+  const partialRecord = buildSampleRecord();
+  partialRecord.allocations = [];
+  const partialSummary = summarizePaymentSources(partialRecord);
+  const partial = buildWebhookAllocations(12, 110_000, partialSummary);
+  assert.deepEqual(partial, [
+    { amount: 80_000, orderId: 12, eventSurchargeId: null, roomRentalId: null },
+    { amount: 25_000, orderId: null, eventSurchargeId: 101, roomRentalId: null },
+    { amount: 5_000, orderId: null, eventSurchargeId: 102, roomRentalId: null },
+  ]);
+  assert.throws(() => buildWebhookAllocations(12, 45_001, summary), /exceeds/);
+});
+
+test("buildPaymentMismatchAudit conforms to auditFailureDetails", () => {
+  const entry = buildPaymentMismatchAudit({
+    transactionId: 55,
+    reasonCode: "AMOUNT_MISMATCH",
+    amount: 40_000,
+  });
+  assert.equal(entry.action, "PAYMENT_MISMATCH");
+  assert.equal(entry.entityType, "PaymentTransaction");
+  assert.deepEqual(entry.entityKey, { id: 55 });
+  assert.equal(entry.employeeId, null);
+  assert.deepEqual(auditFailureDetails.parse(entry.details), {
+    reasonCode: "AMOUNT_MISMATCH",
+    transactionId: 55,
+    amount: 40_000,
+  });
+});
+
+test("ingestPaymentWebhook records RECONCILIATION_REQUIRED when post-confirmation order update fails", async (context) => {
+  context.after(disconnectDatabase);
+  const client = getPrisma("mysql://user:password@localhost:3306/unused");
+  const createdReconciliation: Record<string, unknown>[] = [];
+  const audits: Record<string, unknown>[] = [];
+  let txCount = 0;
+
+  const tx = {
+    $queryRaw: (query: TemplateStringsArray | { sql: string }) => {
+      const sql = "sql" in query ? query.sql : query.join("?");
+      if (sql.includes("cashier_shifts")) return Promise.resolve([{ id: 3 }]);
+      if (sql.includes("payment_transactions")) {
+        return Promise.resolve([
+          {
+            id: 77n,
+            receivedInShiftId: 3n,
+            kind: "COLLECTION",
+            method: "BANK_TRANSFER",
+            amount: 50_000n,
+            status: "PENDING",
+            targetOrderId: 42n,
+            bankReference: null,
+            expiresAt: new Date(Date.now() + 60_000),
+          },
+        ]);
+      }
+      if (sql.includes("FROM orders")) {
+        return Promise.resolve([{ id: 42n, status: "OPEN" }]);
+      }
+      return Promise.resolve([]);
+    },
+    cashierShift: {
+      findUnique: async () => ({
+        id: 3,
+        employeeId: 2,
+        previousShiftId: null,
+        openedAt: CHECKED_IN,
+        closedAt: null,
+        openingCashAdjustment: 0,
+        countedCash: null,
+        explanation: null,
+      }),
+    },
+    paymentTransaction: {
+      findUnique: async () => null,
+      findMany: async () => [
+        {
+          id: 77,
+          amount: 50_000,
+          expiresAt: new Date(Date.now() + 60_000),
+          receivedInShiftId: 3,
+        },
+      ],
+      update: async () => ({ id: 77, status: "SUCCEEDED" }),
+      create: async ({ data }: { data: Record<string, unknown> }) => {
+        createdReconciliation.push(data);
+        return { id: 88, status: "RECONCILIATION_REQUIRED" };
+      },
+    },
+    order: {
+      findUnique: async () => ({
+        id: 42,
+        serviceType: "DINE_IN",
+        status: "OPEN",
+        orderItems: [{ quantity: 1, cancelledQuantity: 0, unitPrice: 50_000 }],
+        eventSurcharges: [],
+        roomRentals: [],
+      }),
+      update: async () => {
+        throw new Error("simulated post-confirmation order update failure");
+      },
+    },
+    paymentAllocation: {
+      findMany: async () => [],
+    },
+    auditLog: {
+      create: async ({ data }: { data: Record<string, unknown> }) => {
+        audits.push(data);
+        return data;
+      },
+    },
+  };
+  Object.defineProperty(client, "$transaction", {
+    configurable: true,
+    value: async (work: (transactionClient: typeof tx) => Promise<unknown>) => {
+      txCount += 1;
+      return work(tx);
+    },
+  });
+
+  const rawBody = JSON.stringify({
+    id: 1,
+    referenceCode: "FT_POST_FAIL_01",
+    transferType: "in",
+    transferAmount: 50_000,
+    code: null,
+    content: "MBVCB.1.DH042.CT",
+  });
+  const signed = signSePayPayload(rawBody);
+  const result = await ingestPaymentWebhook({
+    rawBody: signed.rawBody,
+    signatureHeader: signed.signature,
+    timestampHeader: signed.timestamp,
+    paymentConfig: {
+      qrTtlSeconds: 900,
+      webhookSecret: TEST_WEBHOOK_SECRET,
+      webhookMaxDriftSeconds: 300,
+    },
+  });
+  assert.deepEqual(result, { outcome: "reconciliation" });
+  assert.equal(txCount, 2);
+  assert.equal(createdReconciliation.length, 1);
+  assert.equal(createdReconciliation[0].status, "RECONCILIATION_REQUIRED");
+  assert.equal(createdReconciliation[0].bankReference, "FT_POST_FAIL_01");
+  assert.equal(createdReconciliation[0].targetOrderId, 42);
+  assert.equal(createdReconciliation[0].receivedInShiftId, 3);
+  assert.equal(audits.length, 1);
+  assert.equal(audits[0].action, "PAYMENT_MISMATCH");
+  assert.deepEqual(audits[0].details, {
+    reasonCode: "POST_CONFIRMATION_UPDATE_FAILED",
+    transactionId: 88,
+    amount: 50_000,
+  });
 });

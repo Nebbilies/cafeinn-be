@@ -55,7 +55,10 @@ import {
 import { ROOM_BOOKING_BODY_LIMIT_BYTES } from "./modules/bookings/bookings.online.constants.ts";
 import { preparationRoutes } from "./modules/preparation-queue/preparation-queue.routes.ts";
 import { orderRoutes } from "./modules/orders/orders.routes.ts";
-import { paymentOrderRoutes } from "./modules/payments/payments.routes.ts";
+import {
+  paymentOrderRoutes,
+  paymentWebhookRoutes,
+} from "./modules/payments/payments.routes.ts";
 import { rentalRoutes } from "./modules/rentals/rentals.routes.ts";
 import { shiftRoutes } from "./modules/shifts/shifts.routes.ts";
 import {
@@ -228,6 +231,10 @@ export function createApp({
     swaggerUi.setup(undefined, swaggerOptions),
   );
   app.use("/api/v1", healthRoutes);
+  app.use(
+    "/api/v1/webhooks/payments",
+    paymentWebhookRoutes(resolvedPaymentConfig),
+  );
   app.use(
     [
       "/api/v1/auth",

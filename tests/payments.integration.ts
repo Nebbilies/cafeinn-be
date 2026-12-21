@@ -14,12 +14,18 @@ import {
 } from "../src/modules/payments/payments.schema.ts";
 import { buildVietQrPayload } from "../src/modules/payments/vietqr.ts";
 import { formatOrderCode } from "../src/common/utils/order-code.ts";
+import { hashWebhookPayload } from "../src/modules/payments/payment-webhook.ts";
 import {
   currentShiftOutput,
   handoverPreviewOutput,
 } from "../src/modules/shifts/shifts.schema.ts";
 import { login, requestJson } from "./support/db-integration.ts";
 import { serve } from "./support/http-fixture.ts";
+import {
+  postSignedWebhook,
+  TEST_WEBHOOK_SECRET,
+  type SePayTestPayload,
+} from "./support/payment-webhook-fixture.ts";
 import {
   addHours,
   linkRentalToOrder,
@@ -49,6 +55,8 @@ const QR_PAYMENT_CONFIG = {
   vietQrBankBin: "970422",
   vietQrAccountNumber: "0123456789",
   qrTtlSeconds: 600,
+  webhookSecret: TEST_WEBHOOK_SECRET,
+  webhookMaxDriftSeconds: 300,
 };
 
 type CashAllocationInput = {
@@ -116,6 +124,31 @@ function readPaymentConfirmedAudit(transactionId: number) {
       entityKey: { path: "$.id", equals: transactionId },
     },
   });
+}
+
+function readPaymentMismatchAudit(transactionId: number) {
+  return db.auditLog.findFirstOrThrow({
+    where: {
+      action: "PAYMENT_MISMATCH",
+      entityType: "PaymentTransaction",
+      entityKey: { path: "$.id", equals: transactionId },
+    },
+  });
+}
+
+function webhookBody(
+  overrides: Partial<SePayTestPayload> & {
+    referenceCode: string;
+    transferAmount: number;
+  },
+): SePayTestPayload {
+  return {
+    id: Math.floor(Math.random() * 1_000_000) + 1,
+    transferType: "in",
+    code: null,
+    content: "",
+    ...overrides,
+  };
 }
 
 test("payment migration, null-shift handover, per-source breakdown, and public read seam", async (context) => {
@@ -1076,6 +1109,453 @@ test("payment migration, null-shift handover, per-source breakdown, and public r
         (await db.order.findUniqueOrThrow({ where: { id: order.id } })).status,
         "OPEN",
       );
+    },
+  );
+
+  await context.test(
+    "payment webhook confirms exact match across sources, keeps table/room/items untouched, and preserves QR intent replay",
+    async () => {
+      const extraRoom = await seedRoom(db, "W1", "Webhook room");
+      const rental = await seedRental(db, {
+        roomId: extraRoom.id,
+        checkedInAt: addHours(POS_NOON, -2),
+        checkedOutAt: POS_NOON,
+        amount: 40_000,
+      });
+      const order = await seedOrder(db, {
+        shiftId: fixture.shift.id,
+        roomRentalId: rental.id,
+        totalAmount: 110_000,
+      });
+      await linkRentalToOrder(db, rental.id, order.id);
+      const item = await seedOrderItem(db, {
+        orderId: order.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 2,
+        unitPrice: 25_000,
+      });
+      const surcharge = await seedEventSurcharge(db, {
+        areaId: fixture.area.id,
+        orderId: order.id,
+        amount: 20_000,
+      });
+
+      const created = await postQrIntent(base, cashierSession.cookie, order.id, {
+        requestKey: "wh-intent-full-0001",
+      });
+      assert.equal(created.status, 201);
+      const intent = qrIntentOutput.parse(created.body);
+      const raw = JSON.stringify(
+        webhookBody({
+          referenceCode: "FT_WH_FULL_0001",
+          transferAmount: 110_000,
+          code: null,
+          content: `MBVCB.123456.${intent.orderCode.toLowerCase().replace("dh", "dh-")}.CT tu NGUYEN VAN A`,
+        }),
+      );
+      const response = await postSignedWebhook(base, raw);
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), { success: true });
+
+      const stored = await db.paymentTransaction.findUniqueOrThrow({
+        where: { id: intent.transactionId },
+        include: { paymentAllocations: { orderBy: { id: "asc" } } },
+      });
+      assert.equal(stored.status, "SUCCEEDED");
+      assert.equal(stored.bankReference, "FT_WH_FULL_0001");
+      assert.equal(stored.receivedInShiftId, fixture.shift.id);
+      assert.equal(stored.transferContent, intent.orderCode);
+      assert.equal(
+        stored.webhookPayloadHash,
+        hashWebhookPayload(Buffer.from(raw, "utf8")),
+      );
+      assert.equal(stored.paymentAllocations.length, 3);
+      assert.deepEqual(
+        stored.paymentAllocations.map((a) => ({
+          amount: a.amount,
+          orderId: a.orderId,
+          eventSurchargeId: a.eventSurchargeId,
+          roomRentalId: a.roomRentalId,
+        })),
+        [
+          { amount: 50_000, orderId: order.id, eventSurchargeId: null, roomRentalId: null },
+          { amount: 20_000, orderId: null, eventSurchargeId: surcharge.id, roomRentalId: null },
+          { amount: 40_000, orderId: null, eventSurchargeId: null, roomRentalId: rental.id },
+        ],
+      );
+
+      assert.equal((await db.order.findUniqueOrThrow({ where: { id: order.id } })).status, "PAID");
+      assert.equal((await db.roomRental.findUniqueOrThrow({ where: { id: rental.id } })).readyConfirmedAt, null);
+      assert.equal((await db.orderItem.findUniqueOrThrow({ where: { id: item.id } })).preparedQuantity, 0);
+
+      const confirmedAudit = await readPaymentConfirmedAudit(stored.id);
+      assert.equal(confirmedAudit.employeeId, null);
+      assert.deepEqual(confirmedAudit.details, {
+        fullyPaidOrderIds: [order.id],
+        paidItems: [{ orderItemId: item.id, quantity: 2 }],
+      });
+
+      // QR intent replay still returns valid VietQR payload after confirmation.
+      const replayIntent = await postQrIntent(base, cashierSession.cookie, order.id, {
+        requestKey: "wh-intent-full-0001",
+      });
+      assert.equal(replayIntent.status, 200);
+      assert.equal(qrIntentOutput.parse(replayIntent.body).status, "SUCCEEDED");
+
+      // Dining table stays OCCUPIED after webhook settlement.
+      const table = await seedDiningTable(db, {
+        areaId: fixture.area.id,
+        code: "W01",
+      });
+      await db.diningTable.update({
+        where: { id: table.id },
+        data: { occupancy: "OCCUPIED" },
+      });
+      const dineInOrder = await seedOrder(db, {
+        shiftId: fixture.shift.id,
+        diningTableId: table.id,
+        totalAmount: 30_000,
+      });
+      await seedOrderItem(db, {
+        orderId: dineInOrder.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 1,
+        unitPrice: 30_000,
+      });
+      const dineInIntent = qrIntentOutput.parse(
+        (
+          await postQrIntent(base, cashierSession.cookie, dineInOrder.id, {
+            requestKey: "wh-intent-table-0001",
+          })
+        ).body,
+      );
+      const dineInResponse = await postSignedWebhook(
+        base,
+        webhookBody({
+          referenceCode: "FT_WH_TABLE_0001",
+          transferAmount: 30_000,
+          content: dineInIntent.orderCode,
+        }),
+      );
+      assert.equal(dineInResponse.status, 200);
+      assert.equal(
+        (await db.order.findUniqueOrThrow({ where: { id: dineInOrder.id } })).status,
+        "PAID",
+      );
+      assert.equal(
+        (await db.diningTable.findUniqueOrThrow({ where: { id: table.id } })).occupancy,
+        "OCCUPIED",
+      );
+    },
+  );
+
+  await context.test(
+    "payment webhook deduplicates sequential and concurrent duplicate bankReference deliveries",
+    async () => {
+      const { order } = await seedOrderLine(db, {
+        shiftId: fixture.shift.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 1,
+        unitPrice: 45_000,
+      });
+      const created = await postQrIntent(base, cashierSession.cookie, order.id, {
+        requestKey: "wh-intent-dedup-0001",
+      });
+      assert.equal(created.status, 201);
+      const intent = qrIntentOutput.parse(created.body);
+      const payload = webhookBody({
+        referenceCode: "FT_WH_DUP_0001",
+        transferAmount: 45_000,
+        code: "",
+        content: `CK ${intent.orderCode}`,
+      });
+
+      const [first, second] = await Promise.all([
+        postSignedWebhook(base, payload),
+        postSignedWebhook(base, payload),
+      ]);
+      assert.equal(first.status, 200);
+      assert.equal(second.status, 200);
+      assert.deepEqual(await first.json(), { success: true });
+      assert.deepEqual(await second.json(), { success: true });
+
+      const replay = await postSignedWebhook(base, payload);
+      assert.equal(replay.status, 200);
+      assert.deepEqual(await replay.json(), { success: true });
+
+      assert.equal(
+        await db.paymentTransaction.count({
+          where: { bankReference: "FT_WH_DUP_0001" },
+        }),
+        1,
+      );
+      assert.equal(
+        await db.paymentAllocation.count({ where: { orderId: order.id } }),
+        1,
+      );
+      assert.equal(
+        await db.auditLog.count({
+          where: {
+            action: "PAYMENT_CONFIRMED",
+            entityType: "PaymentTransaction",
+            entityKey: { path: "$.id", equals: intent.transactionId },
+          },
+        }),
+        1,
+      );
+      assert.equal(
+        await db.paymentTransaction.count({
+          where: { targetOrderId: order.id, status: "RECONCILIATION_REQUIRED" },
+        }),
+        0,
+      );
+    },
+  );
+
+  await context.test(
+    "payment webhook rejects bad signature and stale timestamp with 401 without writing to DB",
+    async () => {
+      const before = await db.paymentTransaction.count();
+      const nowSec = Math.floor(Date.now() / 1000);
+      const badSig = await postSignedWebhook(
+        base,
+        webhookBody({
+          referenceCode: "FT_WH_BADSIG",
+          transferAmount: 50_000,
+          content: "DH001",
+        }),
+        { secret: "wrong-webhook-secret-0123456789" },
+      );
+      assert.equal(badSig.status, 401);
+      const stale = await postSignedWebhook(
+        base,
+        webhookBody({
+          referenceCode: "FT_WH_STALE",
+          transferAmount: 50_000,
+          content: "DH001",
+        }),
+        { timestamp: nowSec - 301 },
+      );
+      assert.equal(stale.status, 401);
+      assert.equal(await db.paymentTransaction.count(), before);
+    },
+  );
+
+  await context.test(
+    "payment webhook records reconciliation cases for wrong amount, unknown code, expired intent, paid and cancelled orders",
+    async () => {
+      const { order } = await seedOrderLine(db, {
+        shiftId: fixture.shift.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 1,
+        unitPrice: 50_000,
+      });
+      const created = await postQrIntent(base, cashierSession.cookie, order.id, {
+        requestKey: "wh-intent-mismatch-0001",
+      });
+      const intent = qrIntentOutput.parse(created.body);
+
+      // Wrong amount
+      const wrongAmountRaw = JSON.stringify(
+        webhookBody({
+          referenceCode: "FT_WH_WRONG_AMT",
+          transferAmount: 40_000,
+          content: intent.orderCode,
+        }),
+      );
+      const wrongAmount = await postSignedWebhook(base, wrongAmountRaw);
+      assert.equal(wrongAmount.status, 200);
+      assert.deepEqual(await wrongAmount.json(), { success: true });
+      const wrongRow = await db.paymentTransaction.findUniqueOrThrow({
+        where: { bankReference: "FT_WH_WRONG_AMT" },
+      });
+      assert.equal(wrongRow.status, "RECONCILIATION_REQUIRED");
+      assert.equal(wrongRow.targetOrderId, order.id);
+      assert.equal(wrongRow.receivedInShiftId, fixture.shift.id);
+      assert.equal(
+        wrongRow.webhookPayloadHash,
+        hashWebhookPayload(Buffer.from(wrongAmountRaw, "utf8")),
+      );
+      assert.equal(
+        ((await readPaymentMismatchAudit(wrongRow.id)).details as { reasonCode: string }).reasonCode,
+        "AMOUNT_MISMATCH",
+      );
+      assert.equal((await db.order.findUniqueOrThrow({ where: { id: order.id } })).status, "OPEN");
+
+      // Unknown order code
+      const unknownCode = await postSignedWebhook(
+        base,
+        webhookBody({
+          referenceCode: "FT_WH_UNKNOWN_CODE",
+          transferAmount: 50_000,
+          code: null,
+          content: "MBVCB.999999.NOORDER.CT",
+        }),
+      );
+      assert.equal(unknownCode.status, 200);
+      const unknownCodeRow = await db.paymentTransaction.findUniqueOrThrow({
+        where: { bankReference: "FT_WH_UNKNOWN_CODE" },
+      });
+      assert.equal(unknownCodeRow.status, "RECONCILIATION_REQUIRED");
+      assert.equal(unknownCodeRow.targetOrderId, null);
+      assert.equal(
+        ((await readPaymentMismatchAudit(unknownCodeRow.id)).details as { reasonCode: string }).reasonCode,
+        "ORDER_CODE_NOT_FOUND",
+      );
+
+      // Non-existent order ID
+      const unknownOrder = await postSignedWebhook(
+        base,
+        webhookBody({
+          referenceCode: "FT_WH_UNKNOWN_ORDER",
+          transferAmount: 50_000,
+          content: "DH999999",
+        }),
+      );
+      assert.equal(unknownOrder.status, 200);
+      const unknownOrderRow = await db.paymentTransaction.findUniqueOrThrow({
+        where: { bankReference: "FT_WH_UNKNOWN_ORDER" },
+      });
+      assert.equal(unknownOrderRow.status, "RECONCILIATION_REQUIRED");
+      assert.equal(unknownOrderRow.targetOrderId, null);
+      assert.equal(
+        ((await readPaymentMismatchAudit(unknownOrderRow.id)).details as { reasonCode: string }).reasonCode,
+        "ORDER_NOT_FOUND",
+      );
+
+      // Expired intent
+      await db.paymentTransaction.update({
+        where: { id: intent.transactionId },
+        data: { expiresAt: addHours(new Date(), -1) },
+      });
+      const expired = await postSignedWebhook(
+        base,
+        webhookBody({
+          referenceCode: "FT_WH_EXPIRED",
+          transferAmount: 50_000,
+          content: intent.orderCode,
+        }),
+      );
+      assert.equal(expired.status, 200);
+      const expiredRow = await db.paymentTransaction.findUniqueOrThrow({
+        where: { bankReference: "FT_WH_EXPIRED" },
+      });
+      assert.equal(expiredRow.status, "RECONCILIATION_REQUIRED");
+      assert.equal(
+        ((await readPaymentMismatchAudit(expiredRow.id)).details as { reasonCode: string }).reasonCode,
+        "INTENT_EXPIRED",
+      );
+      assert.equal(
+        (await db.paymentTransaction.findUniqueOrThrow({ where: { id: intent.transactionId } })).status,
+        "PENDING",
+      );
+
+      // Already paid order
+      const { order: paidOrder } = await seedOrderLine(db, {
+        shiftId: fixture.shift.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 1,
+        unitPrice: 50_000,
+        status: "PAID",
+      });
+      const alreadyPaid = await postSignedWebhook(
+        base,
+        webhookBody({
+          referenceCode: "FT_WH_PAID",
+          transferAmount: 50_000,
+          content: formatOrderCode(paidOrder.id),
+        }),
+      );
+      assert.equal(alreadyPaid.status, 200);
+      const paidRow = await db.paymentTransaction.findUniqueOrThrow({
+        where: { bankReference: "FT_WH_PAID" },
+      });
+      assert.equal(paidRow.status, "RECONCILIATION_REQUIRED");
+      assert.equal(
+        ((await readPaymentMismatchAudit(paidRow.id)).details as { reasonCode: string }).reasonCode,
+        "ORDER_ALREADY_PAID",
+      );
+
+      // Cancelled order
+      const { order: cancelledOrder } = await seedOrderLine(db, {
+        shiftId: fixture.shift.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 1,
+        unitPrice: 50_000,
+        status: "CANCELLED",
+      });
+      const cancelled = await postSignedWebhook(
+        base,
+        webhookBody({
+          referenceCode: "FT_WH_CANCELLED",
+          transferAmount: 50_000,
+          content: formatOrderCode(cancelledOrder.id),
+        }),
+      );
+      assert.equal(cancelled.status, 200);
+      const cancelledRow = await db.paymentTransaction.findUniqueOrThrow({
+        where: { bankReference: "FT_WH_CANCELLED" },
+      });
+      assert.equal(cancelledRow.status, "RECONCILIATION_REQUIRED");
+      assert.equal(
+        ((await readPaymentMismatchAudit(cancelledRow.id)).details as { reasonCode: string }).reasonCode,
+        "ORDER_CANCELLED",
+      );
+    },
+  );
+
+  await context.test(
+    "late webhook after shift close retains intent shift on match and uses null shift on mismatch",
+    async () => {
+      const { order } = await seedOrderLine(db, {
+        shiftId: fixture.shift.id,
+        menuItemId: fixture.menuItem.id,
+        quantity: 1,
+        unitPrice: 60_000,
+      });
+      const created = await postQrIntent(base, cashierSession.cookie, order.id, {
+        requestKey: "wh-intent-late-0001",
+      });
+      assert.equal(created.status, 201);
+      const intent = qrIntentOutput.parse(created.body);
+
+      await withClosedShift(db, fixture.shift.id, async () => {
+        const matched = await postSignedWebhook(
+          base,
+          webhookBody({
+            referenceCode: "FT_WH_LATE_MATCH",
+            transferAmount: 60_000,
+            content: intent.orderCode,
+          }),
+        );
+        assert.equal(matched.status, 200);
+        assert.deepEqual(await matched.json(), { success: true });
+
+        const mismatched = await postSignedWebhook(
+          base,
+          webhookBody({
+            referenceCode: "FT_WH_LATE_MISMATCH",
+            transferAmount: 10_000,
+            content: "UNKNOWN_MEMO",
+          }),
+        );
+        assert.equal(mismatched.status, 200);
+        assert.deepEqual(await mismatched.json(), { success: true });
+      });
+
+      const matchedRow = await db.paymentTransaction.findUniqueOrThrow({
+        where: { id: intent.transactionId },
+      });
+      assert.equal(matchedRow.status, "SUCCEEDED");
+      assert.equal(matchedRow.receivedInShiftId, fixture.shift.id);
+      assert.equal(matchedRow.bankReference, "FT_WH_LATE_MATCH");
+      assert.equal((await db.order.findUniqueOrThrow({ where: { id: order.id } })).status, "PAID");
+
+      const mismatchRow = await db.paymentTransaction.findUniqueOrThrow({
+        where: { bankReference: "FT_WH_LATE_MISMATCH" },
+      });
+      assert.equal(mismatchRow.status, "RECONCILIATION_REQUIRED");
+      assert.equal(mismatchRow.receivedInShiftId, null);
     },
   );
 });

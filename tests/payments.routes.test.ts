@@ -28,6 +28,11 @@ import {
   type OpenApiOperation,
 } from "./support/http-contract.ts";
 import { serve } from "./support/http-fixture.ts";
+import {
+  postSignedWebhook,
+  TEST_WEBHOOK_SECRET,
+  type SePayTestPayload,
+} from "./support/payment-webhook-fixture.ts";
 
 const paymentSourcesPath = (orderId: string | number) =>
   `/api/v1/orders/${orderId}/payment-sources`;
@@ -747,4 +752,149 @@ test("OpenAPI documents the QR payment intent endpoint and its response schema",
   );
   assertStrictBodyProperties(operation, ["amount", "requestKey"]);
   assert.equal((await fetch(`${base}/api-docs/`)).status, 200);
+});
+
+const webhookPaymentConfig = {
+  webhookSecret: TEST_WEBHOOK_SECRET,
+  webhookMaxDriftSeconds: 300,
+};
+
+const sampleWebhookPayload: SePayTestPayload = {
+  id: 92704,
+  gateway: "Vietcombank",
+  transactionDate: "2026-12-21 10:00:00",
+  accountNumber: "0123456789",
+  code: null,
+  content: "MBVCB.123456.DH042.CT tu NGUYEN VAN A",
+  transferType: "in",
+  transferAmount: 50_000,
+  referenceCode: "FT26092212345",
+};
+
+function stubFailIfDbTouched() {
+  const client = getPrisma("mysql://user:password@localhost:3306/unused");
+  Object.defineProperty(client, "$transaction", {
+    configurable: true,
+    value: () => {
+      throw new Error("database must not be accessed");
+    },
+  });
+}
+
+test("payment webhook rejects unconfigured secret, missing or malformed headers, bad signatures, and stale timestamps with 401 before DB access", async (context) => {
+  context.after(disconnectDatabase);
+  stubFailIfDbTouched();
+
+  const unconfiguredBase = await serve(createApp(), context);
+  const unconfigured = await postSignedWebhook(
+    unconfiguredBase,
+    sampleWebhookPayload,
+  );
+  assert.equal(unconfigured.status, 401);
+  assert.equal((await unconfigured.json()).error.code, "WEBHOOK_AUTH_FAILED");
+
+  const base = await serve(
+    createApp({ paymentConfig: webhookPaymentConfig }),
+    context,
+  );
+  const nowSec = Math.floor(Date.now() / 1000);
+  const cases: {
+    label: string;
+    options: Parameters<typeof postSignedWebhook>[2];
+  }[] = [
+    { label: "missing signature", options: { headers: { "x-sepay-signature": undefined } } },
+    { label: "missing timestamp", options: { headers: { "x-sepay-timestamp": undefined } } },
+    { label: "wrong prefix", options: { headers: { "x-sepay-signature": "sha512=" + "a".repeat(64) } } },
+    { label: "short signature", options: { headers: { "x-sepay-signature": "sha256=deadbeef" } } },
+    { label: "non-integer timestamp", options: { headers: { "x-sepay-timestamp": "123.45" } } },
+    { label: "wrong secret", options: { secret: "another-secret-0123456789" } },
+    { label: "tampered signature", options: { headers: { "x-sepay-signature": "sha256=" + "0".repeat(64) } } },
+    { label: "stale past timestamp", options: { timestamp: nowSec - 301 } },
+    { label: "stale future timestamp", options: { timestamp: nowSec + 301 } },
+    { label: "wrong content-type", options: { contentType: "text/plain" } },
+  ];
+  await Promise.all(
+    cases.map(async (testCase) => {
+      const response = await postSignedWebhook(
+        base,
+        sampleWebhookPayload,
+        testCase.options,
+      );
+      assert.equal(response.status, 401, testCase.label);
+      assert.equal(
+        (await response.json()).error.code,
+        "WEBHOOK_AUTH_FAILED",
+        testCase.label,
+      );
+    }),
+  );
+});
+
+test("payment webhook accepts raw-byte HMAC outside trustedWrites, supports uppercase hex, and ignores outgoing transfers without DB writes", async (context) => {
+  context.after(disconnectDatabase);
+  stubFailIfDbTouched();
+  const base = await serve(
+    createApp({ paymentConfig: webhookPaymentConfig }),
+    context,
+  );
+  // Pretty-printed JSON with extra whitespace proves HMAC verifies raw wire bytes, not re-serialized JSON.
+  const outgoingRaw = JSON.stringify(
+    { ...sampleWebhookPayload, transferType: "out" },
+    null,
+    2,
+  );
+  const response = await postSignedWebhook(base, outgoingRaw, {
+    uppercaseHex: true,
+    headers: { Origin: "https://sepay.example" },
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { success: true });
+});
+
+test("OpenAPI documents the payment webhook endpoint with SePay HMAC security separate from staff cookie auth", async (context) => {
+  const base = await serve(createApp(), context);
+  const document = (await fetchOpenApiDocument(base)) as {
+    components?: { securitySchemes?: Record<string, unknown> };
+    paths: Record<string, Partial<Record<"get" | "post" | "patch" | "delete", OpenApiOperation>>>;
+  };
+  const routePath = "/api/v1/webhooks/payments";
+  const operation = document.paths[routePath]?.post;
+  assert.ok(operation, `POST ${routePath}`);
+  assert.deepEqual(operation.security, [
+    { sePaySignature: [], sePayTimestamp: [] },
+  ]);
+  assert.ok(document.components?.securitySchemes?.sePaySignature);
+  assert.ok(document.components?.securitySchemes?.sePayTimestamp);
+  assertOperationResponses(
+    operation,
+    ["200", "400", "401", "413", "500"],
+    `POST ${routePath}`,
+  );
+  assert.match(operation.responses["401"].description ?? "", /WEBHOOK_AUTH_FAILED/);
+  assert.deepEqual(
+    sortedKeys(
+      operation.responses["200"].content?.["application/json"]?.schema?.properties ?? {},
+    ),
+    ["success"],
+  );
+});
+
+test("payment webhook rejects malformed JSON with 400 and oversized payloads with 413 after HMAC verification", async (context) => {
+  context.after(disconnectDatabase);
+  stubFailIfDbTouched();
+  const base = await serve(
+    createApp({ paymentConfig: webhookPaymentConfig }),
+    context,
+  );
+  const malformed = await postSignedWebhook(base, "{not-valid-json");
+  assert.equal(malformed.status, 400);
+  assert.equal((await malformed.json()).error.code, "INVALID_INPUT");
+
+  const oversized = JSON.stringify({
+    ...sampleWebhookPayload,
+    content: "x".repeat(70 * 1024),
+  });
+  const tooLarge = await postSignedWebhook(base, oversized);
+  assert.equal(tooLarge.status, 413);
+  assert.equal((await tooLarge.json()).error.code, "REQUEST_TOO_LARGE");
 });

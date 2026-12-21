@@ -153,6 +153,10 @@ export const qrIntentOutput = z.strictObject({
   expiresAt: instant,
 });
 
+export const paymentWebhookOutput = z.strictObject({
+  success: z.literal(true),
+});
+
 export type ItemPaymentSourceDto = z.infer<typeof itemPaymentSourceDto>;
 export type EventSurchargePaymentSourceDto = z.infer<
   typeof eventSurchargePaymentSourceDto

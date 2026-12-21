@@ -110,6 +110,8 @@ export type LockedPaymentTransaction = {
   amount: number;
   status: TransactionStatus;
   targetOrderId: number | null;
+  bankReference: string | null;
+  expiresAt: Date | null;
 };
 
 /**
@@ -154,6 +156,8 @@ export async function lockPaymentTransactionRow(
       amount: number | bigint;
       status: TransactionStatus;
       targetOrderId: number | bigint | null;
+      bankReference: string | null;
+      expiresAt: Date | null;
     }[]
   >`
     SELECT id,
@@ -162,7 +166,9 @@ export async function lockPaymentTransactionRow(
            method,
            amount,
            status,
-           target_order_id AS targetOrderId
+           target_order_id AS targetOrderId,
+           bank_reference AS bankReference,
+           expires_at AS expiresAt
     FROM payment_transactions
     WHERE id = ${transactionId}
     FOR UPDATE`;
@@ -177,6 +183,8 @@ export async function lockPaymentTransactionRow(
     status: row.status,
     targetOrderId:
       row.targetOrderId === null ? null : Number(row.targetOrderId),
+    bankReference: row.bankReference,
+    expiresAt: row.expiresAt,
   };
 }
 
@@ -338,5 +346,112 @@ export function findOrderSettledItems(tx: Transaction, orderId: number) {
     where: { orderId },
     orderBy: { id: "asc" },
     select: { id: true, quantity: true, cancelledQuantity: true },
+  });
+}
+
+/** Check whether a bank reference already exists in the ledger (case-sensitive unique index). */
+export function findTransactionIdByBankReference(
+  tx: Transaction,
+  bankReference: string,
+) {
+  return tx.paymentTransaction.findUnique({
+    where: { bankReference },
+    select: { id: true },
+  });
+}
+
+export type PendingQrIntentCandidate = {
+  id: number;
+  amount: number;
+  expiresAt: Date | null;
+  receivedInShiftId: number | null;
+};
+
+/** List pending bank-transfer collection intents targeting one order, oldest first. */
+export function findPendingQrIntentsForOrder(
+  tx: Transaction,
+  orderId: number,
+): Promise<PendingQrIntentCandidate[]> {
+  return tx.paymentTransaction.findMany({
+    where: {
+      targetOrderId: orderId,
+      kind: "COLLECTION",
+      method: "BANK_TRANSFER",
+      status: "PENDING",
+      bankReference: null,
+    },
+    orderBy: { id: "asc" },
+    select: {
+      id: true,
+      amount: true,
+      expiresAt: true,
+      receivedInShiftId: true,
+    },
+  });
+}
+
+export type ConfirmQrIntentInput = {
+  intentId: number;
+  receivedInShiftId: number;
+  bankReference: string;
+  webhookPayloadHash: string;
+  allocations: Prisma.PaymentAllocationUncheckedCreateWithoutTransactionInput[];
+};
+
+/**
+ * Transition a locked pending QR intent to `SUCCEEDED`, stamp its bank
+ * reference and payload hash, and attach source allocations atomically.
+ * Preserves `transferContent` so replays of the intent creation return the
+ * original VietQR payload unchanged.
+ */
+export function confirmQrIntentRow(
+  tx: Transaction,
+  input: ConfirmQrIntentInput,
+) {
+  return tx.paymentTransaction.update({
+    where: { id: input.intentId },
+    data: {
+      status: "SUCCEEDED",
+      receivedInShiftId: input.receivedInShiftId,
+      bankReference: input.bankReference,
+      webhookPayloadHash: input.webhookPayloadHash,
+      paymentAllocations: { create: input.allocations },
+    },
+    select: { id: true, status: true },
+  });
+}
+
+export type CreateReconciliationTransactionInput = {
+  receivedInShiftId: number | null;
+  amount: number;
+  bankReference: string;
+  webhookPayloadHash: string;
+  transferContent: string | null;
+  targetOrderId: number | null;
+  reconciliationNote: string;
+};
+
+/**
+ * Record an authenticated bank transfer that could not be cleanly applied to an
+ * order so staff can reconcile it manually without losing evidence.
+ */
+export function createReconciliationTransactionRow(
+  tx: Transaction,
+  input: CreateReconciliationTransactionInput,
+) {
+  return tx.paymentTransaction.create({
+    data: {
+      receivedInShiftId: input.receivedInShiftId,
+      kind: "COLLECTION",
+      method: "BANK_TRANSFER",
+      amount: input.amount,
+      status: "RECONCILIATION_REQUIRED",
+      bankReference: input.bankReference,
+      webhookPayloadHash: input.webhookPayloadHash,
+      transferContent: input.transferContent,
+      targetOrderId: input.targetOrderId,
+      reconciliationNote: input.reconciliationNote,
+    },
+    select: { id: true, status: true },
   });
 }

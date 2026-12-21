@@ -1,7 +1,11 @@
 import type { Transaction } from "../../database/transaction.ts";
 import type { OrderStatus } from "../../generated/prisma/enums.ts";
 import { lockOrderRows } from "../orders/orders.public.ts";
-import { requireOpenShift, type ShiftRecord } from "../shifts/shifts.public.ts";
+import {
+  lockOpenShiftIfOpen,
+  requireOpenShift,
+  type ShiftRecord,
+} from "../shifts/shifts.public.ts";
 import {
   lockPaymentTransactionRow,
   type LockedPaymentTransaction,
@@ -10,6 +14,8 @@ import {
 export type PaymentLockRequest = {
   /** Acquire the shared open-shift lock first (`409 SHIFT_NOT_OPEN` if none is open). */
   requireShift: boolean;
+  /** Acquire the shared open-shift lock when a shift is open, returning `null` if closed. */
+  lockOpenShift?: boolean;
   /** Payment transaction row to lock `FOR UPDATE` after the shift lock. */
   transactionId?: number;
   /** Order rows to lock `FOR UPDATE` in one ascending batch after any transaction lock. */
@@ -22,10 +28,19 @@ export type PaymentLockResult = {
   orders: { id: number; status: OrderStatus }[];
 };
 
+function acquireShiftLock(
+  tx: Transaction,
+  request: PaymentLockRequest,
+): Promise<ShiftRecord | null> {
+  if (request.requireShift) return requireOpenShift(tx);
+  if (request.lockOpenShift) return lockOpenShiftIfOpen(tx);
+  return Promise.resolve(null);
+}
+
 /**
  * Deadlock-free lock ordering shared by cash collection, QR confirmation, and
  * bank reconciliation:
- *   1. Open cashier shift (shared lock via `requireOpenShift`)
+ *   1. Open cashier shift (shared lock via `requireOpenShift` or `lockOpenShiftIfOpen`)
  *   2. Payment transaction row (`FOR UPDATE`, when applicable)
  *   3. Order rows (one ordered batch `FOR UPDATE` sorted ascending by ID)
  */
@@ -33,7 +48,7 @@ export async function acquirePaymentLocks(
   tx: Transaction,
   request: PaymentLockRequest,
 ): Promise<PaymentLockResult> {
-  const shift = request.requireShift ? await requireOpenShift(tx) : null;
+  const shift = await acquireShiftLock(tx, request);
   const transaction =
     request.transactionId === undefined
       ? null

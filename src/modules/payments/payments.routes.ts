@@ -1,6 +1,11 @@
-import { Router } from "express";
+import express, { Router } from "express";
 import type { PaymentConfig } from "../../config/env.ts";
 import { requireToken } from "../auth/auth-cookie.ts";
+import {
+  PAYMENT_WEBHOOK_BODY_LIMIT,
+  PAYMENT_WEBHOOK_SIGNATURE_HEADER,
+  PAYMENT_WEBHOOK_TIMESTAMP_HEADER,
+} from "./payments.constants.ts";
 import {
   cashCollectionInput,
   paymentOrderId,
@@ -10,6 +15,7 @@ import {
   assertCashTenderSufficient,
   collectCash,
   createQrPaymentIntent,
+  ingestPaymentWebhook,
   readOrderPaymentSources,
 } from "./payments.service.ts";
 
@@ -46,6 +52,34 @@ export function paymentOrderRoutes(paymentConfig: PaymentConfig) {
     );
     res.status(result.replayed ? 200 : 201).json(result.intent);
   });
+
+  return router;
+}
+
+/**
+ * Provider callback routes mounted outside `trustedWrites` and before global
+ * `express.json()` so HMAC-SHA256 verification runs against exact raw bytes.
+ */
+export function paymentWebhookRoutes(paymentConfig: PaymentConfig) {
+  const router = Router();
+
+  router.post(
+    "/",
+    express.raw({
+      type: "application/json",
+      limit: PAYMENT_WEBHOOK_BODY_LIMIT,
+    }),
+    async (req, res) => {
+      res.set("Cache-Control", "no-store");
+      await ingestPaymentWebhook({
+        rawBody: Buffer.isBuffer(req.body) ? req.body : undefined,
+        signatureHeader: req.headers[PAYMENT_WEBHOOK_SIGNATURE_HEADER],
+        timestampHeader: req.headers[PAYMENT_WEBHOOK_TIMESTAMP_HEADER],
+        paymentConfig,
+      });
+      res.status(200).json({ success: true });
+    },
+  );
 
   return router;
 }

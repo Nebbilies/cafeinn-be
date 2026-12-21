@@ -17,7 +17,7 @@ import { roomPaths } from "./rooms-openapi.ts";
 import { bookingPaths, roomBookingSecuritySchemes } from "./bookings-openapi.ts";
 import { preparationPaths } from "./preparation-queue-openapi.ts";
 import { orderPaths } from "./orders-openapi.ts";
-import { paymentPaths } from "./payments-openapi.ts";
+import { paymentPaths, paymentSecuritySchemes } from "./payments-openapi.ts";
 import { rentalPaths } from "./rentals-openapi.ts";
 import { shiftPaths } from "./shifts-openapi.ts";
 
@@ -78,6 +78,7 @@ export const openApiDocument = {
       staffCookie: { type: "apiKey", in: "cookie", name: "cafeinn_session" },
       ...eventBookingSecuritySchemes,
       ...roomBookingSecuritySchemes,
+      ...paymentSecuritySchemes,
     },
   },
   paths: {

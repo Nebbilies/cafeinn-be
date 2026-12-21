@@ -18,6 +18,23 @@ export type PaymentConfirmedAuditInput = {
   paidItems: readonly PaidItemEvidence[];
 };
 
+export type PaymentMismatchReason =
+  | "ORDER_CODE_NOT_FOUND"
+  | "ORDER_NOT_FOUND"
+  | "NO_MATCHING_INTENT"
+  | "AMOUNT_MISMATCH"
+  | "INTENT_EXPIRED"
+  | "ORDER_CANCELLED"
+  | "ORDER_ALREADY_PAID"
+  | "AMOUNT_EXCEEDS_DUE"
+  | "POST_CONFIRMATION_UPDATE_FAILED";
+
+export type PaymentMismatchAuditInput = {
+  transactionId: number;
+  reasonCode: PaymentMismatchReason;
+  amount: number;
+};
+
 function assertPositiveInt(value: number, label: string): void {
   if (!Number.isInteger(value) || value <= 0) {
     throw new Error(`${label} must be a positive integer.`);
@@ -65,5 +82,26 @@ export function buildPaymentConfirmedAudit(input: PaymentConfirmedAuditInput) {
       fullyPaidOrderIds,
       paidItems,
     } satisfies PaymentConfirmedAuditDetails,
+  };
+}
+
+/**
+ * Build the `PAYMENT_MISMATCH` audit entry matching `auditFailureDetails`
+ * (`entityType: "PaymentTransaction"`, `entityKey: { id }`,
+ * `details: { reasonCode, transactionId, amount }`).
+ */
+export function buildPaymentMismatchAudit(input: PaymentMismatchAuditInput) {
+  assertPositiveInt(input.transactionId, "transactionId");
+  assertPositiveInt(input.amount, "amount");
+  return {
+    action: "PAYMENT_MISMATCH" as const,
+    entityType: PAYMENT_TRANSACTION_ENTITY_TYPE,
+    entityKey: { id: input.transactionId },
+    employeeId: null,
+    details: {
+      reasonCode: input.reasonCode,
+      transactionId: input.transactionId,
+      amount: input.amount,
+    },
   };
 }
