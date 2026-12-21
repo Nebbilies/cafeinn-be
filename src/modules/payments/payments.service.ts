@@ -517,12 +517,8 @@ function requireVietQrConfig(config: PaymentConfig): ResolvedVietQrConfig {
   return { bankBin: bankBin.data, accountNumber: accountNumber.data };
 }
 
-function isPendingQrIntent(row: QrIntentRow): boolean {
-  return (
-    row.kind === "COLLECTION" &&
-    row.method === "BANK_TRANSFER" &&
-    row.status === "PENDING"
-  );
+function isQrIntentTransaction(row: QrIntentRow): boolean {
+  return row.kind === "COLLECTION" && row.method === "BANK_TRANSFER";
 }
 
 function presentQrIntent(
@@ -531,7 +527,6 @@ function presentQrIntent(
   config: ResolvedVietQrConfig,
 ): QrIntentDto {
   if (
-    row.receivedInShiftId === null ||
     row.targetOrderId === null ||
     row.requestKey === null ||
     row.transferContent === null ||
@@ -539,15 +534,15 @@ function presentQrIntent(
   ) {
     throw new Error(`QR payment intent transaction ${row.id} is incomplete.`);
   }
-  if (!isPendingQrIntent(row) || row.targetOrderId !== orderId) {
-    throw new Error(`Payment transaction ${row.id} is not a pending QR intent.`);
+  if (!isQrIntentTransaction(row) || row.targetOrderId !== orderId) {
+    throw new Error(`Payment transaction ${row.id} is not a QR intent.`);
   }
   return {
     transactionId: row.id,
     orderId,
     orderCode: formatOrderCode(orderId),
     amount: row.amount,
-    status: "PENDING",
+    status: row.status,
     transferContent: row.transferContent,
     qrPayload: buildVietQrPayload({
       bankBin: config.bankBin,
@@ -568,9 +563,9 @@ async function loadQrReplay(
   const existing = await findQrIntentByRequestKey(tx, key.requestKey);
   if (existing === null) return null;
   if (existing.requestFingerprint !== key.fingerprint) {
-    throw paymentRequestConflict(isPendingQrIntent(existing));
+    throw paymentRequestConflict(isQrIntentTransaction(existing));
   }
-  if (!isPendingQrIntent(existing) || existing.targetOrderId !== orderId) {
+  if (!isQrIntentTransaction(existing) || existing.targetOrderId !== orderId) {
     throw paymentRequestConflict(false);
   }
   return presentQrIntent(existing, orderId, config);

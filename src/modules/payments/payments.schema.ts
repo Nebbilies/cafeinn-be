@@ -147,7 +147,7 @@ export const qrIntentOutput = z.strictObject({
   orderId: id,
   orderCode: z.string(),
   amount: positiveMoney,
-  status: z.literal("PENDING"),
+  status: z.enum(["PENDING", "SUCCEEDED", "RECONCILIATION_REQUIRED"]),
   transferContent: z.string(),
   qrPayload: z.string(),
   expiresAt: instant,

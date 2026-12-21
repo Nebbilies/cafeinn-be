@@ -24,7 +24,7 @@ export type VietQrPayloadInput = {
  */
 export function crc16CcittFalse(value: string): string {
   let crc = CRC_INITIAL;
-  for (const byte of Buffer.from(value, "ascii")) {
+  for (const byte of Buffer.from(value, "utf8")) {
     crc ^= byte << 8;
     for (let bit = 0; bit < 8; bit += 1) {
       if ((crc & 0x8000) !== 0) {
@@ -38,7 +38,7 @@ export function crc16CcittFalse(value: string): string {
 }
 
 function encodeTlv(tag: string, value: string): string {
-  const length = Buffer.byteLength(value, "ascii");
+  const length = Buffer.byteLength(value, "utf8");
   if (length > MAX_TLV_VALUE_BYTES) {
     throw new Error(`VietQR TLV ${tag} value exceeds ${MAX_TLV_VALUE_BYTES} bytes.`);
   }

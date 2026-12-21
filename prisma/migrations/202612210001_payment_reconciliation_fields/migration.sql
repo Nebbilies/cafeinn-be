@@ -16,4 +16,6 @@ ALTER TABLE `payment_transactions`
 ALTER TABLE `payment_transactions`
     ADD CONSTRAINT `payment_transactions_target_order_id_fkey`
     FOREIGN KEY (`target_order_id`) REFERENCES `orders`(`id`)
-    ON DELETE RESTRICT ON UPDATE RESTRICT;
+    ON DELETE RESTRICT ON UPDATE RESTRICT,
+    ADD CONSTRAINT `chk_payment_transactions_succeeded_shift`
+    CHECK (`status` <> 'SUCCEEDED' OR `received_in_shift_id` IS NOT NULL);
