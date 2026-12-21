@@ -17,7 +17,7 @@ import type { PaymentSourcesDto } from "./payments.schema.ts";
 const SIGNATURE_PATTERN = /^sha256=([0-9a-fA-F]{64})$/;
 const TIMESTAMP_PATTERN = /^(?:0|[1-9]\d*)$/;
 const ORDER_CODE_PATTERN = new RegExp(
-  `(?:^|[^A-Za-z0-9])${ORDER_CODE_PREFIX}[-_\\s]*0*(\\d{1,10})(?=$|[^A-Za-z0-9])`,
+  String.raw`(?:^|[^A-Za-z0-9])${ORDER_CODE_PREFIX}[-_\s]*0*(\d{1,10})(?=$|[^A-Za-z0-9])`,
   "gi",
 );
 
