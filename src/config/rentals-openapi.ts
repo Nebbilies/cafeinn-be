@@ -78,7 +78,7 @@ const moveOptionsErrorDescriptions: Readonly<Record<number, string>> = {
 };
 
 const moveRentalErrorDescriptions: Readonly<Record<number, string>> = {
-  400: "Invalid rental identifier, invalid body, same-room target (INVALID_INPUT), or new expected checkout past 23:00 closing time (INVALID_TIME_RANGE).",
+  400: "Invalid rental identifier, invalid body, same-room target, rental charge or order total above the supported limit (INVALID_INPUT), or new expected checkout past 23:00 closing time (INVALID_TIME_RANGE).",
   401: "Authentication session required or expired (SESSION_REQUIRED).",
   403: `Foreign write origin (ORIGIN_REJECTED) or missing ${RENTALS_MANAGE_PERMISSION} permission (FORBIDDEN).`,
   404: "Study-room rental not found (RENTAL_NOT_FOUND).",
@@ -98,7 +98,7 @@ const checkoutPreviewErrorDescriptions: Readonly<Record<number, string>> = {
 };
 
 const checkOutErrorDescriptions: Readonly<Record<number, string>> = {
-  400: "Invalid rental identifier (INVALID_INPUT).",
+  400: "Invalid rental identifier, or rental charge or order total above the supported limit (INVALID_INPUT).",
   401: "Authentication session required or expired (SESSION_REQUIRED).",
   403:
     `Foreign write origin (ORIGIN_REJECTED) or missing ${RENTALS_MANAGE_PERMISSION} ` +
@@ -255,9 +255,9 @@ export const rentalPaths = {
       description:
         `Read-only, informative breakdown of one \`IN_USE\` rental priced at the server clock: ` +
         `\`at\`, this rental's \`actualMinutes\` and \`billableMinutes\` (minimum duration and rounding ` +
-        `step applied), \`roomCharge\` including the recorded charges of earlier rentals in the transfer ` +
-        `chain, \`itemsAmount\` from the reusable open room-charge order (or no items when check-out must ` +
-        `open a new order), and \`total\`. Nothing is locked, written, paid, or confirmed ready; the ` +
+        `step applied), \`roomCharge\`, \`itemsAmount\`, and \`total\`. Earlier transfer charges and items ` +
+        `are included only from the reused open room-charge order. If a new order is needed, the preview ` +
+        `includes only this rental's charge. Nothing is locked, written, paid, or confirmed ready; the ` +
         `confirming check-out always prices its own server instant, so the preview may differ across a ` +
         `rounding boundary. Requires ${RENTALS_MANAGE_PERMISSION}.`,
       security: [{ staffCookie: [] }],

@@ -20,6 +20,18 @@ export type RentalContext = Prisma.RoomRentalGetPayload<{
   select: typeof rentalContextFields;
 }>;
 
+/** Returns active and checked-out-unready rentals that physically block a move target. */
+export function listRoomRentalsBlockingMove(
+  tx: Transaction,
+  roomIds: number[],
+): Promise<{ roomId: number; checkedOutAt: Date | null }[]> {
+  if (roomIds.length === 0) return Promise.resolve([]);
+  return tx.roomRental.findMany({
+    where: { roomId: { in: roomIds }, readyConfirmedAt: null },
+    select: { roomId: true, checkedOutAt: true },
+  });
+}
+
 type RawRentalContextRow = {
   id: number | bigint;
   roomId: number | bigint;

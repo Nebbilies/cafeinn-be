@@ -12,6 +12,7 @@ import {
   nextHalfHourBoundary,
 } from "../rooms/rooms.public.ts";
 import {
+  assertRentalAmountWithinLimit,
   billRental,
   carryOverSnapshot,
   rentalClosingInstant,
@@ -28,6 +29,7 @@ import type {
   MoveTargetReason,
 } from "./rentals.move.schema.ts";
 import { lockRentalWithChain } from "./rentals.public.ts";
+import { listRoomRentalsBlockingMove } from "./rentals.repository.ts";
 import { loadRoomRentalDto } from "./rentals.service.ts";
 
 /** Thrown when a transfer target room cannot accept the rental at the transfer instant. */
@@ -125,13 +127,7 @@ export function readMoveOptions(
     const targetEnd = computeMoveTargetEnd(rental.expectedCheckoutAt, now);
     const candidateIds = candidateRooms.map((room) => room.id);
 
-    const openRentals =
-      candidateIds.length === 0
-        ? []
-        : await tx.roomRental.findMany({
-            where: { roomId: { in: candidateIds }, readyConfirmedAt: null },
-            select: { roomId: true, checkedOutAt: true },
-          });
+    const openRentals = await listRoomRentalsBlockingMove(tx, candidateIds);
 
     const occupiedRoomIds = new Set<number>();
     const unreadyRoomIds = new Set<number>();
@@ -294,6 +290,7 @@ export function moveRoomRental(
       snapshot,
       endReason: "MOVED",
     });
+    assertRentalAmountWithinLimit(billing.amount);
 
     await tx.roomRental.update({
       where: { id: rental.id },

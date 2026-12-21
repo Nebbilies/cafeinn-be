@@ -5,8 +5,8 @@ const minutes = z.int().min(0);
 
 /**
  * Informative checkout breakdown for one active rental at server time. `actualMinutes`
- * and `billableMinutes` describe this rental; `roomCharge` also carries the earlier
- * rentals of its transfer chain, so `total = roomCharge + itemsAmount`.
+ * and `billableMinutes` describe this rental; `roomCharge` also includes earlier
+ * charges on the reused open order. `total = roomCharge + itemsAmount`.
  */
 export const checkoutPreviewDto = z.object({
   at: z.iso.datetime(),

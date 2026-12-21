@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ApiError } from "../src/common/api-error.ts";
+import { MAX_UNSIGNED_INT } from "../src/common/constants/database-limits.constants.ts";
 import type { PrismaClient } from "../src/generated/prisma/client.ts";
 import type { RentalBilling } from "../src/modules/rentals/rentals.billing.ts";
 import type { RoomRentalDto } from "../src/modules/rentals/rentals.schema.ts";
@@ -625,4 +626,39 @@ test("checkout preview and idempotent charging across billing, transfer, shift, 
     itemsAmount: 0,
     total: 80_000,
   });
+
+  const overflowRoom = await roomFor("COBIG");
+  const overflowTarget = await roomFor("COFREE");
+  const expensiveRental = await seedRentalRecord(db, {
+    roomId: overflowRoom.id,
+    contactName: "High amount guest",
+    phone: "0900008003",
+    checkedInAt: vn("14:00:00"),
+    expectedCheckoutAt: vn("17:00:00"),
+    hourlyRate: MAX_UNSIGNED_INT,
+  });
+  const tooExpensiveAt = vn("16:00:00");
+  const before = {
+    orders: await db.order.count(),
+    rentals: await db.roomRental.count(),
+    auditLogs: await db.auditLog.count(),
+  };
+  await expectApiError(moveRoomRental(
+    salesSession.token, expensiveRental.id, { roomId: overflowTarget.id }, tooExpensiveAt,
+  ), 400, "INVALID_INPUT");
+  await expectApiError(checkOutRoomRental(
+    salesSession.token, expensiveRental.id, tooExpensiveAt,
+  ), 400, "INVALID_INPUT");
+  const unchanged = await db.roomRental.findUniqueOrThrow({ where: { id: expensiveRental.id } });
+  assert.equal(unchanged.checkedOutAt, null);
+  assert.equal(unchanged.amount, null);
+  assert.equal(unchanged.roomChargeOrderId, null);
+  assert.deepEqual({
+    orders: await db.order.count(),
+    rentals: await db.roomRental.count(),
+    auditLogs: await db.auditLog.count(),
+  }, before);
+
+  const atLimit = await checkOutRoomRental(salesSession.token, expensiveRental.id, vn("15:00:00"));
+  assert.equal(atLimit.billing?.amount, MAX_UNSIGNED_INT);
 });

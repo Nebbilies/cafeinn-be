@@ -96,7 +96,7 @@ export function staffRoomBookingDetail(token: string, id: number) {
     if (!booking) throw new ApiError(404, 'BOOKING_NOT_FOUND');
     const checkInViews = await readBookingCheckInViews(tx, [booking], clock);
     return roomBookingCalendarView(booking, { ...clock, checkInViews });
-  });
+  }, 'RepeatableRead');
 }
 
 /**

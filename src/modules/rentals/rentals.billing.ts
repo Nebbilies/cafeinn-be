@@ -1,4 +1,5 @@
 import { ApiError } from "../../common/api-error.ts";
+import { MAX_UNSIGNED_INT } from "../../common/constants/database-limits.constants.ts";
 import {
   MILLISECONDS_PER_MINUTE,
   VIETNAM_OFFSET,
@@ -91,6 +92,13 @@ export function billRental(input: {
     input.snapshot.roundingBlockMinutes;
   const amount = Math.floor((input.snapshot.hourlyRate * billableMinutes + 30) / 60);
   return { actualMinutes, billableMinutes, amount };
+}
+
+/** Validates a computed room charge before storing it in the rental's unsigned INT column. */
+export function assertRentalAmountWithinLimit(amount: number): void {
+  if (amount > MAX_UNSIGNED_INT) {
+    throw new ApiError(400, "INVALID_INPUT", "Rental amount exceeds the maximum supported amount.");
+  }
 }
 
 /** Charge estimate for an active rental at `max(expectedCheckoutAt, now)`. */

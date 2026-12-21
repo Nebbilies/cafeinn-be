@@ -13,6 +13,7 @@ import { RENTALS_MANAGE_PERMISSION } from "./rentals.constants.ts";
 import { presentRoomRental } from "./rentals.presenter.ts";
 import {
   findRentalDetailWithChain,
+  listRoomRentalsBlockingMove,
   type RentalDetailRow,
 } from "./rentals.repository.ts";
 import type { RoomRentalDto } from "./rentals.schema.ts";
@@ -70,9 +71,14 @@ async function canMoveRental(
     includeContacts: false,
     now,
   });
-  return rooms.some(
-    (room) => room.id !== rental.roomId && room.busyIntervals.length === 0,
+  const candidateRoomIds = rooms
+    .filter((room) => room.id !== rental.roomId && room.busyIntervals.length === 0)
+    .map((room) => room.id);
+  const blockingRentals = await listRoomRentalsBlockingMove(tx, candidateRoomIds);
+  const blockedRoomIds = new Set(
+    blockingRentals.map((rental) => rental.roomId),
   );
+  return candidateRoomIds.some((id) => !blockedRoomIds.has(id));
 }
 
 /**

@@ -7,7 +7,7 @@ import {
   readRentalChainOrders,
   type RentalChainOrderSummary,
 } from "../orders/orders.public.ts";
-import { billRental, rentalSnapshotFrom } from "./rentals.billing.ts";
+import { assertRentalAmountWithinLimit, billRental, rentalSnapshotFrom } from "./rentals.billing.ts";
 import type { CheckoutPreviewDto } from "./rentals.checkout.schema.ts";
 import {
   RENTAL_ENTITY_TYPE,
@@ -47,8 +47,7 @@ function resolveReusableOrder(
 /**
  * Informative server-time checkout breakdown for one `IN_USE` rental. Read-only:
  * nothing is locked or written, and a later confirmation always prices its own
- * server instant. Prior rentals of the transfer chain contribute their recorded
- * room charge, and the reusable open order contributes its item total.
+ * server instant. The reusable open order contributes its existing room charges and item total.
  */
 export function readCheckoutPreview(
   token: string,
@@ -123,6 +122,7 @@ export function checkOutRoomRental(
       snapshot: rentalSnapshotFrom(rental),
       endReason: "CHECKED_OUT",
     });
+    assertRentalAmountWithinLimit(billing.amount);
     await tx.roomRental.update({
       where: { id: rental.id },
       data: { checkedOutAt: now, amount: billing.amount },

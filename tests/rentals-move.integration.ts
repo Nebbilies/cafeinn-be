@@ -127,7 +127,7 @@ test("move-options, move lifecycle, 2-hop minimum carryover, shift rules, overst
     contactName: "Occupied Guest",
     phone: "0900001001",
     checkedInAt: vn("13:00:00"),
-    expectedCheckoutAt: vn("16:00:00"),
+    expectedCheckoutAt: vn("14:00:00"),
   });
   await seedRentalRecord(db, {
     roomId: roomUnready.id,
@@ -229,6 +229,24 @@ test("move-options, move lifecycle, 2-hop minimum carryover, shift rules, overst
   assert.equal(byCode.get("MV07")?.reason, "CAPACITY_EXCEEDED");
   assert.equal(byCode.get("MV08")?.available, false);
   assert.equal(byCode.get("MV08")?.reason, "SLOT_CONFLICT");
+
+  const freeRoomIds = [roomP2.id, roomP3.id];
+  await db.studyRoom.updateMany({
+    where: { id: { in: freeRoomIds } },
+    data: { status: "MAINTENANCE" },
+  });
+  try {
+    const at = vn("14:20:00");
+    const detail = await transaction((tx) => loadRoomRentalDto(tx, hop1.id, at));
+    assert.ok(!detail.allowedActions.includes("MOVE"));
+    const blockedOptions = await readMoveOptions(salesSession.token, hop1.id, at);
+    assert.ok(blockedOptions.rooms.every((option) => !option.available));
+  } finally {
+    await db.studyRoom.updateMany({
+      where: { id: { in: freeRoomIds } },
+      data: { status: "ACTIVE" },
+    });
+  }
 
   // 3. Same-room 400 and MOVE_TARGET_UNAVAILABLE 409 (zero persisted changes).
   const sameRoomRes = await requestJson(

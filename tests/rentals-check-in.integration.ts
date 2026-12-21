@@ -722,4 +722,57 @@ test("booked and walk-in check-in on isolated MySQL", async (context) => {
   assert.equal(loserReason.status, 409);
   assert.equal(loserReason.code, "ROOM_OCCUPIED");
   assert.equal(await db.roomRental.count({ where: { roomId: roomRace.id } }), 1);
+
+  const snapshotRoom = await seedRentalRoom(db, { code: "CISNAP" });
+  const snapshotTime = new Date();
+  const concurrentBooking = await seedHeldBooking(db, {
+    roomId: snapshotRoom.id,
+    startsAt: snapshotTime,
+    endsAt: offset(snapshotTime, 60),
+    phone: "84900000122",
+  });
+  const bookingRead = gatedSignal();
+  const detailGate = gate();
+  await withArmedTransactions((tx) => new Proxy(tx, {
+    get(target, property, receiver) {
+      if (property !== "roomBooking") return Reflect.get(target, property, receiver);
+      const delegate = target.roomBooking;
+      return new Proxy(delegate, {
+        get(model, method, modelReceiver) {
+          if (method !== "findUnique") return Reflect.get(model, method, modelReceiver);
+          return async (query: Parameters<typeof model.findUnique>[0]) => {
+            const row = await model.findUnique(query);
+            if (query.where.id === concurrentBooking.id && query.select?.room) {
+              bookingRead.signal();
+              await detailGate.opened;
+            }
+            return row;
+          };
+        },
+      });
+    },
+  }), async () => {
+    const detail = readBooking(base, salesSession.cookie, concurrentBooking.id);
+    try {
+      await waitForLockPoint(bookingRead.reached, detail, "booking detail before check-in");
+      await checkInRoomBooking(
+        secondSalesSession.token,
+        concurrentBooking.id,
+        { guestCount: 2 },
+        snapshotTime,
+      );
+    } finally {
+      detailGate.release();
+      await Promise.allSettled([detail]);
+    }
+    const beforeCheckIn = await detail;
+    assert.equal(beforeCheckIn.status, 200);
+    assert.equal(beforeCheckIn.body.status, "HELD");
+    assert.equal(beforeCheckIn.body.rental, null);
+    assert.ok(beforeCheckIn.body.allowedActions.includes("CHECK_IN"));
+  });
+  const afterCheckIn = await readBooking(base, salesSession.cookie, concurrentBooking.id);
+  assert.equal(afterCheckIn.status, 200);
+  assert.equal(afterCheckIn.body.status, "CHECKED_IN");
+  assert.equal(afterCheckIn.body.rental.status, "IN_USE");
 });
