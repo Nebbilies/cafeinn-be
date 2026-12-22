@@ -8,7 +8,10 @@ import {
   paginationQuery,
 } from "../../common/pagination.ts";
 import { positiveIntId } from "../../common/schemas/positive-int-id.schema.ts";
-import { MAX_RECONCILIATION_NOTE_LENGTH } from "./payments.constants.ts";
+import {
+  MAX_BANK_REFERENCE_LENGTH,
+  MAX_RECONCILIATION_NOTE_LENGTH,
+} from "./payments.constants.ts";
 
 const id = z.int().positive().max(MAX_SIGNED_INT);
 const money = z.int().nonnegative();
@@ -248,6 +251,16 @@ export const reconciliationResolutionOutput = reconciliationItemOutput.extend({
   fullyPaidOrderIds: z.array(id),
 });
 
+export const recordBankTransferReturnInput = z.strictObject({
+  returnReference: z.string().trim().min(1).max(MAX_BANK_REFERENCE_LENGTH)
+    .describe("Bank reference for the completed full return."),
+});
+
+export const bankTransferReturnOutput = recordBankTransferReturnInput.extend({
+  transactionId: id,
+  status: z.literal("RETURNED"),
+});
+
 export type ItemPaymentSourceDto = z.infer<typeof itemPaymentSourceDto>;
 export type EventSurchargePaymentSourceDto = z.infer<
   typeof eventSurchargePaymentSourceDto
@@ -268,3 +281,4 @@ export type ReconcilePaymentInput = z.infer<typeof reconcilePaymentInput>;
 export type ReconciliationResolutionDto = z.infer<
   typeof reconciliationResolutionOutput
 >;
+export type BankTransferReturnDto = z.infer<typeof bankTransferReturnOutput>;

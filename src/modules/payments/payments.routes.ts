@@ -14,6 +14,7 @@ import {
   qrIntentInput,
   reconcilePaymentInput,
   reconciliationQuery,
+  recordBankTransferReturnInput,
 } from "./payments.schema.ts";
 import {
   assertCashTenderSufficient,
@@ -24,6 +25,7 @@ import {
 import {
   listReconciliationTransactions,
   reconcilePaymentTransaction,
+  recordBankTransferReturn,
 } from "./payments.reconciliation.service.ts";
 import { ingestPaymentWebhook } from "./payments.webhook.service.ts";
 
@@ -82,6 +84,13 @@ export function paymentRoutes() {
     const transactionId = paymentTransactionId.parse(req.params.transactionId);
     const input = reconcilePaymentInput.parse(req.body ?? {});
     res.json(await reconcilePaymentTransaction(token, transactionId, input));
+  });
+
+  router.post("/:transactionId/record-return", async (req, res) => {
+    const token = requireToken(req);
+    const transactionId = paymentTransactionId.parse(req.params.transactionId);
+    const { returnReference } = recordBankTransferReturnInput.parse(req.body ?? {});
+    res.json(await recordBankTransferReturn(token, transactionId, returnReference));
   });
 
   return router;

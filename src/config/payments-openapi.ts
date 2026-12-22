@@ -6,6 +6,7 @@ import {
 } from "../modules/payments/payments.constants.ts";
 import { sePayWebhookRequestSchema } from "../modules/payments/payment-webhook.ts";
 import {
+  bankTransferReturnOutput,
   cashCollectionInput,
   cashCollectionOutput,
   paymentSourcesWithActivityOutput,
@@ -15,6 +16,7 @@ import {
   reconcilePaymentInput,
   reconciliationListOutput,
   reconciliationResolutionOutput,
+  recordBankTransferReturnInput,
 } from "../modules/payments/payments.schema.ts";
 import {
   errorResponses,
@@ -48,6 +50,14 @@ const qrIntentPath = "/api/v1/orders/{orderId}/payments/qr-intents";
 const paymentWebhookPath = "/api/v1/webhooks/payments";
 const reconciliationPath = "/api/v1/payments/reconciliation";
 const reconcilePath = "/api/v1/payments/{transactionId}/reconcile";
+const recordReturnPath = "/api/v1/payments/{transactionId}/record-return";
+const reconciliationTransactionParameter = {
+  in: "path",
+  name: "transactionId",
+  required: true,
+  description: "Positive 32-bit identifier of the reconciliation transaction.",
+  schema: { type: "integer", minimum: 1, maximum: MAX_SIGNED_INT },
+};
 
 export const paymentPaths = {
   [paymentSourcesPath]: {
@@ -74,7 +84,7 @@ export const paymentPaths = {
           in: "query",
           name: "transactionId",
           required: false,
-          description: "Optional QR transaction to track. A transaction outside this order returns a null QR.",
+          description: "Optional QR transaction to track. A returned QR or one outside this order returns a null QR.",
           schema: { type: "integer", minimum: 1, maximum: MAX_SIGNED_INT },
         },
       ],
@@ -155,8 +165,8 @@ export const paymentPaths = {
         `It never marks the order PAID and never writes payment allocations. ` +
         `Requires an open cashier shift, a non-cancelled unpaid order, and configured VietQR bank BIN and ` +
         `account number; missing or invalid QR configuration returns 503 PAYMENT_QR_UNAVAILABLE. ` +
-        `Repeating \`requestKey\` with the same canonical payload returns the original intent without writing; ` +
-        `reusing it with a different payload or a different payment flow returns 409 PAYMENT_REQUEST_CONFLICT. ` +
+        `Repeating \`requestKey\` with the same canonical payload returns the original intent without writing unless the transfer was returned. ` +
+        `A returned intent, a different payload, or a different payment flow returns 409 PAYMENT_REQUEST_CONFLICT on key reuse. ` +
         `Requires ${PAYMENTS_MANAGE_PERMISSION}.`,
       parameters: [
         {
@@ -187,7 +197,7 @@ export const paymentPaths = {
           401: "SESSION_REQUIRED. Missing or expired staff session.",
           403: `ORIGIN_REJECTED on a foreign origin, or FORBIDDEN without ${PAYMENTS_MANAGE_PERMISSION}.`,
           404: "ORDER_NOT_FOUND. No order has the requested identifier.",
-          409: "SHIFT_NOT_OPEN, ORDER_CANCELLED, ORDER_ALREADY_PAID, PAYMENT_RECONCILIATION_REQUIRED (a collection awaits reconciliation), PAYMENT_EXCEEDS_DUE (explicit amount exceeds remaining due), or PAYMENT_REQUEST_CONFLICT (requestKey reused with a different payload or payment flow).",
+          409: "SHIFT_NOT_OPEN, ORDER_CANCELLED, ORDER_ALREADY_PAID, PAYMENT_RECONCILIATION_REQUIRED (a collection awaits reconciliation), PAYMENT_EXCEEDS_DUE (explicit amount exceeds remaining due), or PAYMENT_REQUEST_CONFLICT (requestKey reused after return or with a different payload or payment flow).",
           500: "INTERNAL_ERROR. Details are withheld.",
           503: "PAYMENT_QR_UNAVAILABLE. VietQR bank BIN or account number is not configured validly.",
         }),
@@ -276,15 +286,7 @@ export const paymentPaths = {
         `writes the \`PAYMENT_CONFIRMED\` audit row in the same transaction without releasing tables or ` +
         `rooms or marking items prepared. Concurrent or repeated resolution returns 409. ` +
         `Requires ${PAYMENTS_RECONCILE_PERMISSION}.`,
-      parameters: [
-        {
-          in: "path",
-          name: "transactionId",
-          required: true,
-          description: "Positive 32-bit identifier of the reconciliation transaction.",
-          schema: { type: "integer", minimum: 1, maximum: MAX_SIGNED_INT },
-        },
-      ],
+      parameters: [reconciliationTransactionParameter],
       requestBody: {
         required: true,
         content: jsonContent(reconcilePaymentInput, "input"),
@@ -300,7 +302,39 @@ export const paymentPaths = {
           401: "SESSION_REQUIRED. Missing or expired staff session.",
           403: `ORIGIN_REJECTED on a foreign origin, or FORBIDDEN without ${PAYMENTS_RECONCILE_PERMISSION}.`,
           404: "PAYMENT_TRANSACTION_NOT_FOUND. No transaction has the requested identifier.",
-          409: "SHIFT_NOT_OPEN (null-shift case with no open cashier shift), PAYMENT_NOT_RECONCILABLE (already SUCCEEDED or PENDING or not a collection), ORDER_CANCELLED, ORDER_ALREADY_PAID (a target order is already PAID), or PAYMENT_EXCEEDS_DUE (allocation exceeds a source's remaining due).",
+          409: "SHIFT_NOT_OPEN (null-shift case with no open cashier shift), PAYMENT_NOT_RECONCILABLE (not an unresolved, unallocated collection), ORDER_CANCELLED, ORDER_ALREADY_PAID (a target order is already PAID), or PAYMENT_EXCEEDS_DUE (allocation exceeds a source's remaining due).",
+          500: "INTERNAL_ERROR. Details are withheld.",
+        }),
+      },
+    },
+  },
+  [recordReturnPath]: {
+    post: {
+      tags,
+      security,
+      summary: "Record a bank transfer returned outside CafeInn",
+      description:
+        `Records a full return already completed through the bank. Requires ${PAYMENTS_RECONCILE_PERMISSION}. ` +
+        `Only unresolved bank collections with an incoming bank reference and no allocations can be marked RETURNED. ` +
+        `The original transfer evidence stays in the ledger. The return reference and staff actor are recorded in the audit log. ` +
+        `CafeInn does not initiate a bank transfer or change the amount due. An order can accept new payments when all linked cases are closed. ` +
+        `No open shift is required. Repeated or concurrent resolution returns 409.`,
+      parameters: [reconciliationTransactionParameter],
+      requestBody: {
+        required: true,
+        content: jsonContent(recordBankTransferReturnInput, "input"),
+      },
+      responses: {
+        "200": {
+          description: "Bank return recorded and reconciliation case closed.",
+          content: jsonContent(bankTransferReturnOutput),
+        },
+        ...errorResponses([400, 401, 403, 404, 409, 500], {
+          400: "INVALID_INPUT. Malformed transaction ID or return reference.",
+          401: "SESSION_REQUIRED. Missing or expired staff session.",
+          403: `ORIGIN_REJECTED on a foreign origin, or FORBIDDEN without ${PAYMENTS_RECONCILE_PERMISSION}.`,
+          404: "PAYMENT_TRANSACTION_NOT_FOUND. No transaction has the requested identifier.",
+          409: "PAYMENT_NOT_RECONCILABLE. No unresolved, unallocated bank collection with a bank reference.",
           500: "INTERNAL_ERROR. Details are withheld.",
         }),
       },

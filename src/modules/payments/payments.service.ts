@@ -78,7 +78,9 @@ export function readOrderPaymentSources(
     if (record === null) throw new ApiError(404, "ORDER_NOT_FOUND");
     const now = new Date();
     const row = await findOrderQrIntent(tx, orderId, now, transactionId);
-    const intent = row === null ? null : presentQrIntent(row, orderId);
+    const intent = row === null || row.status === "RETURNED"
+      ? null
+      : presentQrIntent(row, orderId);
     const qrIntent = intent?.status === "PENDING" && Date.parse(intent.expiresAt) <= +now
       ? { ...intent, status: "EXPIRED" as const }
       : intent;
@@ -465,6 +467,10 @@ function presentQrIntent(
   row: QrIntentRow,
   orderId: number,
 ): QrIntentDto {
+  if (row.status === "RETURNED") {
+    throw new ApiError(409, "PAYMENT_REQUEST_CONFLICT",
+      "This QR transfer has been returned. Create a new QR intent with a new requestKey.");
+  }
   if (
     row.targetOrderId === null ||
     row.requestKey === null ||

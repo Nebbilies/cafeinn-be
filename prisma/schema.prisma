@@ -163,6 +163,7 @@ enum TransactionStatus {
   PENDING
   SUCCEEDED
   RECONCILIATION_REQUIRED
+  RETURNED
 }
 
 enum RefundStatus {

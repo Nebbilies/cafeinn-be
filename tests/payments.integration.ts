@@ -1898,6 +1898,91 @@ test("payment migration, null-shift handover, per-source breakdown, and public r
     } }), 1);
   });
 
+  await context.test("recording a returned bank transfer releases the order only after all cases close", async () => {
+    const { order } = await seedOrderLine(db, {
+      shiftId: fixture.shift.id,
+      menuItemId: fixture.menuItem.id,
+      quantity: 1,
+      unitPrice: 100_000,
+    });
+    const originalQr = { requestKey: "qr-before-return" };
+    const created = await postQrIntent(base, cashierSession.cookie, order.id, originalQr);
+    assert.equal(created.status, 201);
+    const intent = qrIntentOutput.parse(created.body);
+    const transfer = webhookBody({
+      referenceCode: "FT_UNALLOCATABLE_150",
+      transferAmount: 150_000,
+      content: formatOrderCode(order.id),
+    });
+    assert.equal((await postSignedWebhook(base, transfer)).status, 200);
+    const first = await db.paymentTransaction.findUniqueOrThrow({
+      where: { bankReference: transfer.referenceCode },
+    });
+    await withClosedShift(db, fixture.shift.id, async () => {
+      const matched = await postSignedWebhook(base, webhookBody({
+        transferAmount: 100_000,
+        content: intent.transferContent,
+        referenceCode: "FT_RETURNED_QR",
+      }));
+      assert.equal(matched.status, 200);
+    });
+    const charge = () => postCash(base, cashierSession.cookie, order.id,
+      cashBody(100_000, 100_000, [{ orderId: order.id, amount: 100_000 }], "cash-after-return"));
+    const createQr = () => postQrIntent(base, cashierSession.cookie, order.id, {
+      requestKey: "qr-after-return",
+    });
+    const returnCase = (transactionId: number, returnReference: string, cookie = approverSession.cookie) =>
+      requestJson(base, "POST", `/api/v1/payments/${transactionId}/record-return`, cookie, { returnReference });
+
+    assert.equal((await charge()).body.error.code, "PAYMENT_RECONCILIATION_REQUIRED");
+    assert.equal((await createQr()).body.error.code, "PAYMENT_RECONCILIATION_REQUIRED");
+    assert.equal((await returnCase(first.id, "RETURN-150", cashierSession.cookie)).status, 403);
+    assert.equal((await returnCase(first.id, "   ")).status, 400);
+
+    const returns = await Promise.all([
+      returnCase(first.id, " RETURN-150 "),
+      returnCase(first.id, " RETURN-150 ", secondApproverSession.cookie),
+    ]);
+    const winner = returns.findIndex(({ status }) => status === 200);
+    assert.notEqual(winner, -1);
+    assert.equal(returns[1 - winner].status, 409);
+    assert.equal(returns[1 - winner].body.error.code, "PAYMENT_NOT_RECONCILABLE");
+    assert.deepEqual(returns[winner].body, {
+      transactionId: first.id, status: "RETURNED", returnReference: "RETURN-150",
+    });
+    assert.equal((await charge()).body.error.code, "PAYMENT_RECONCILIATION_REQUIRED");
+    assert.equal((await postSignedWebhook(base, transfer)).status, 200);
+    const preserved = await db.paymentTransaction.findUniqueOrThrow({ where: { id: first.id } });
+    assert.equal(preserved.status, "RETURNED");
+    assert.equal(preserved.bankReference, first.bankReference);
+    assert.equal(preserved.reconciliationNote, first.reconciliationNote);
+    assert.equal(await db.paymentAllocation.count({ where: { transactionId: first.id } }), 0);
+    const audit = await db.auditLog.findFirstOrThrow({ where: {
+      action: "RECORD_UPDATED",
+      entityType: "PaymentTransaction",
+      entityKey: { path: "$.id", equals: first.id },
+    } });
+    assert.equal(audit.employeeId, [approverEmployee.id, secondApproverEmployee.id][winner]);
+    assert.equal((audit.details as { returnReference: string }).returnReference, "RETURN-150");
+
+    await withClosedShift(db, fixture.shift.id, async () => {
+      assert.equal((await returnCase(intent.transactionId, "RETURN-100")).status, 200);
+    });
+    const sources = await requestJson(base, "GET",
+      `/api/v1/orders/${order.id}/payment-sources?transactionId=${intent.transactionId}`, cashierSession.cookie);
+    const payable = paymentSourcesWithActivityOutput.parse(sources.body);
+    assert.equal(payable.status, "OPEN");
+    assert.equal(payable.dueAmount, 100_000);
+    assert.deepEqual(payable.reconciliationTransactions, []);
+    assert.equal(payable.qrIntent, null);
+    assert.equal((await postQrIntent(base, cashierSession.cookie, order.id, originalQr)).body.error.code,
+      "PAYMENT_REQUEST_CONFLICT");
+    assert.equal((await createQr()).status, 201);
+    const collected = await charge();
+    assert.equal(collected.status, 201);
+    assert.equal(cashCollectionOutput.parse(collected.body).order.status, "PAID");
+  });
+
   await context.test(
     "reconciliation queue paginates RECONCILIATION_REQUIRED cases in a stable RepeatableRead snapshot",
     async () => {

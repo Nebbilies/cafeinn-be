@@ -4,6 +4,7 @@ import { createApp } from "../src/app.ts";
 import { MAX_UNSIGNED_INT } from "../src/common/constants/database-limits.constants.ts";
 import { disconnectDatabase, getPrisma } from "../src/database/prisma.ts";
 import {
+  bankTransferReturnOutput,
   cashCollectionOutput,
   paymentSourcesWithActivityOutput,
   qrIntentOutput,
@@ -1322,5 +1323,14 @@ test("OpenAPI documents the reconciliation queue and manual resolution endpoints
     "allocations",
     "reconciliationNote",
   ]);
+  const returnPath = "/api/v1/payments/{transactionId}/record-return";
+  const returnOperation = openApiStaffOnlyOperations(document, returnPath, ["post"]).post;
+  assert.ok(returnOperation);
+  assertOperationResponses(returnOperation, ["200", "400", "401", "403", "404", "409", "500"], `POST ${returnPath}`);
+  assertStrictBodyProperties(returnOperation, ["returnReference"]);
+  assertZodSchemaMatches(
+    returnOperation.responses["200"].content?.["application/json"]?.schema,
+    bankTransferReturnOutput,
+  );
   assert.equal((await fetch(`${base}/api-docs/`)).status, 200);
 });

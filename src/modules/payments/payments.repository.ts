@@ -606,6 +606,14 @@ export function countTransactionAllocations(
   return tx.paymentAllocation.count({ where: { transactionId } });
 }
 
+export function markBankTransferReturned(tx: Transaction, transactionId: number) {
+  return tx.paymentTransaction.update({
+    where: { id: transactionId },
+    data: { status: "RETURNED" },
+    select: { id: true },
+  });
+}
+
 export function findEventSurchargeOrderIds(
   tx: Transaction,
   eventSurchargeIds: readonly number[],

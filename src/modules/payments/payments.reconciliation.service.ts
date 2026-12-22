@@ -1,10 +1,12 @@
 import { ApiError } from "../../common/api-error.ts";
+import { audit } from "../../common/audit/audit.ts";
 import { pageResult } from "../../common/pagination.ts";
 import { transaction, type Transaction } from "../../database/transaction.ts";
 import { authorize, authorizeAnyOf } from "../auth/auth.service.ts";
 import {
   PAYMENTS_RECONCILIATION_READ_PERMISSIONS,
   PAYMENTS_RECONCILE_PERMISSION,
+  PAYMENT_TRANSACTION_ENTITY_TYPE,
 } from "./payments.constants.ts";
 import { acquirePaymentLocks } from "./payments.locks.ts";
 import {
@@ -13,12 +15,15 @@ import {
   findOrderPaymentSources,
   findReconciliationPage,
   findRoomRentalChargeOrderIds,
+  markBankTransferReturned,
   resolveReconciliationTransactionRow,
+  type LockedPaymentTransaction,
   type ReconciliationItemRow,
   type ReconciliationResolutionRow,
 } from "./payments.repository.ts";
 import {
   paymentAllocationSourceKey,
+  type BankTransferReturnDto,
   type CashAllocationInput,
   type PaymentSourcesDto,
   type ReconcilePaymentInput,
@@ -224,6 +229,23 @@ async function loadReconciliationSummaries(
   return summaries;
 }
 
+async function requireUnallocatedReconciliationCase(
+  tx: Transaction,
+  payment: LockedPaymentTransaction | null,
+): Promise<LockedPaymentTransaction> {
+  if (payment === null) {
+    throw new ApiError(404, "PAYMENT_TRANSACTION_NOT_FOUND");
+  }
+  if (
+    payment.kind !== "COLLECTION" ||
+    payment.status !== "RECONCILIATION_REQUIRED" ||
+    (await countTransactionAllocations(tx, payment.id)) > 0
+  ) {
+    throw new ApiError(409, "PAYMENT_NOT_RECONCILABLE");
+  }
+  return payment;
+}
+
 /**
  * Resolve one `RECONCILIATION_REQUIRED` collection case exactly once by
  * attaching the transaction to its payable sources. Locks follow the shared
@@ -244,19 +266,7 @@ export function reconcilePaymentTransaction(
       lockOpenShift: true,
       transactionId,
     });
-    const lockedTransaction = locks.transaction;
-    if (lockedTransaction === null) {
-      throw new ApiError(404, "PAYMENT_TRANSACTION_NOT_FOUND");
-    }
-    if (
-      lockedTransaction.kind !== "COLLECTION" ||
-      lockedTransaction.status !== "RECONCILIATION_REQUIRED"
-    ) {
-      throw new ApiError(409, "PAYMENT_NOT_RECONCILABLE");
-    }
-    if ((await countTransactionAllocations(tx, transactionId)) > 0) {
-      throw new ApiError(409, "PAYMENT_NOT_RECONCILABLE");
-    }
+    const lockedTransaction = await requireUnallocatedReconciliationCase(tx, locks.transaction);
     const shiftId = resolveReconciliationShiftId(
       locks.shift?.id ?? null,
       lockedTransaction.receivedInShiftId,
@@ -298,5 +308,39 @@ export function reconcilePaymentTransaction(
       fullyPaidOrderIds,
     });
     return presentReconciliationResolution(row, fullyPaidOrderIds);
+  });
+}
+
+/** Record a full bank return already completed outside CafeInn. */
+export function recordBankTransferReturn(
+  token: string,
+  transactionId: number,
+  returnReference: string,
+): Promise<BankTransferReturnDto> {
+  return transaction(async (tx) => {
+    const actor = await authorize(tx, token, PAYMENTS_RECONCILE_PERMISSION);
+    const locks = await acquirePaymentLocks(tx, { requireShift: false, transactionId });
+    const payment = await requireUnallocatedReconciliationCase(tx, locks.transaction);
+    if (payment.method !== "BANK_TRANSFER" || payment.bankReference === null) {
+      throw new ApiError(409, "PAYMENT_NOT_RECONCILABLE");
+    }
+    await acquirePaymentLocks(tx, {
+      requireShift: false,
+      orderIds: payment.targetOrderId === null ? [] : [payment.targetOrderId],
+    });
+    await markBankTransferReturned(tx, transactionId);
+    await audit(tx, {
+      employeeId: actor.id,
+      entityType: PAYMENT_TRANSACTION_ENTITY_TYPE,
+      entityKey: { id: transactionId },
+      action: "RECORD_UPDATED",
+      details: {
+        before: { status: "RECONCILIATION_REQUIRED" },
+        after: { status: "RETURNED" },
+        amount: payment.amount,
+        returnReference,
+      },
+    });
+    return { transactionId, status: "RETURNED", returnReference };
   });
 }
