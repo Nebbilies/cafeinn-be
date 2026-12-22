@@ -231,6 +231,17 @@ function extractUniqueOrderId(text: string): {
   return { orderId: null, ambiguous: matched.size > 1 };
 }
 
+function matchFirstText<T>(
+  texts: readonly string[],
+  extract: (text: string) => { value: T | null; ambiguous: boolean },
+): { value: T | null; ambiguous: boolean } {
+  for (const text of texts) {
+    const result = extract(text);
+    if (result.value !== null || result.ambiguous) return result;
+  }
+  return { value: null, ambiguous: false };
+}
+
 /**
  * Extract the target CafeInn order ID and optional payment intent ID from
  * SePay's nullable `code` field and transfer memo `content`. Recognizes
@@ -241,27 +252,20 @@ export function extractPaymentReferenceFromWebhook(input: {
   code?: string | null;
   content: string;
 }): ExtractedWebhookReference {
-  const code = input.code?.trim() ?? "";
-  if (code.length > 0) {
-    const bound = extractUniqueIntentReference(code);
-    if (bound.reference !== null) return bound.reference;
-    if (bound.ambiguous) return { orderId: null, intentId: null };
-  }
-  const content = input.content.trim();
-  if (content.length > 0) {
-    const bound = extractUniqueIntentReference(content);
-    if (bound.reference !== null) return bound.reference;
-    if (bound.ambiguous) return { orderId: null, intentId: null };
-  }
-  if (code.length > 0) {
-    const fromCode = extractUniqueOrderId(code);
-    if (fromCode.orderId !== null) {
-      return { orderId: fromCode.orderId, intentId: null };
-    }
-    if (fromCode.ambiguous) return { orderId: null, intentId: null };
-  }
-  if (content.length === 0) return { orderId: null, intentId: null };
-  return { orderId: extractUniqueOrderId(content).orderId, intentId: null };
+  const texts = [input.code?.trim() ?? "", input.content.trim()].filter(
+    (text) => text.length > 0,
+  );
+  const bound = matchFirstText(texts, (text) => {
+    const result = extractUniqueIntentReference(text);
+    return { value: result.reference, ambiguous: result.ambiguous };
+  });
+  if (bound.value !== null) return bound.value;
+  if (bound.ambiguous) return { orderId: null, intentId: null };
+  const order = matchFirstText(texts, (text) => {
+    const result = extractUniqueOrderId(text);
+    return { value: result.orderId, ambiguous: result.ambiguous };
+  });
+  return { orderId: order.value, intentId: null };
 }
 
 /**
