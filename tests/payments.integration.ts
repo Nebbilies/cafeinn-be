@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createConnection } from "mariadb";
 import { createApp } from "../src/app.ts";
+import { createDatabaseOptions } from "../src/database/connection-options.ts";
 import { disconnectDatabase, getPrisma } from "../src/database/prisma.ts";
 import { transaction, type Transaction } from "../src/database/transaction.ts";
 import {
@@ -1171,6 +1172,32 @@ test("payment migration, null-shift handover, per-source breakdown, and public r
       const tracked = await requestJson(base, "GET",
         `${sourcesPath}?transactionId=${explicitIntent.transactionId}`, cashierSession.cookie);
       assert.equal(paymentSourcesWithActivityOutput.parse(tracked.body).qrIntent?.status, "EXPIRED");
+
+      const secondMatch = await postQrIntent(base, cashierSession.cookie, order.id, {
+        requestKey: "qr-intent-same-amount",
+      });
+      assert.equal(secondMatch.status, 201);
+      const secondIntent = qrIntentOutput.parse(secondMatch.body);
+      const ambiguous = await postSignedWebhook(base, webhookBody({
+        referenceCode: "FT_AMBIGUOUS_INTENT",
+        transferAmount: intent.amount,
+        content: intent.orderCode,
+      }));
+      assert.equal(ambiguous.status, 200);
+      const queued = await db.paymentTransaction.findUniqueOrThrow({
+        where: { bankReference: "FT_AMBIGUOUS_INTENT" },
+      });
+      assert.equal(queued.status, "RECONCILIATION_REQUIRED");
+      assert.match(queued.reconciliationNote ?? "", /multiple active qr intents/i);
+      assert.deepEqual((await readPaymentMismatchAudit(queued.id)).details, {
+        reasonCode: "AMBIGUOUS_INTENT",
+        transactionId: queued.id,
+        amount: intent.amount,
+      });
+      const matchingIds = [intent.transactionId, secondIntent.transactionId];
+      assert.equal(await db.paymentTransaction.count({
+        where: { id: { in: matchingIds }, status: "PENDING" },
+      }), 2);
     },
   );
 
@@ -1784,14 +1811,8 @@ test("payment migration, null-shift handover, per-source breakdown, and public r
       transferAmount: 60_000,
       content: intent.transferContent,
     });
-    const url = new URL(paymentsTestDatabaseUrl(process.env.PAYMENTS_TEST_DATABASE_URL));
-    const connection = await createConnection({
-      host: url.hostname,
-      port: Number(url.port),
-      user: decodeURIComponent(url.username),
-      password: decodeURIComponent(url.password),
-      database: url.pathname.slice(1),
-    });
+    const url = paymentsTestDatabaseUrl(process.env.PAYMENTS_TEST_DATABASE_URL);
+    const connection = await createConnection(createDatabaseOptions(url));
     let signalSettling!: () => void;
     let releaseSettlement!: () => void;
     const settling = new Promise<void>((resolve) => { signalSettling = resolve; });

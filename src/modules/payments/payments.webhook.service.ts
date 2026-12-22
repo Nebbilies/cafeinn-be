@@ -121,29 +121,12 @@ function isMatchingPendingIntent(
   );
 }
 
-function pickActivePendingIntent(
-  candidates: readonly PendingQrIntentCandidate[],
-  amount: number,
-  now: Date,
-  intentId: number | null,
-): PendingQrIntentCandidate | null {
-  const scoped =
-    intentId === null
-      ? candidates
-      : candidates.filter((candidate) => candidate.id === intentId);
-  const matching = scoped.filter(
-    (candidate) =>
-      candidate.amount === amount &&
-      (candidate.expiresAt === null || candidate.expiresAt > now),
-  );
-  return matching.length === 1 ? matching[0] : null;
-}
-
 function evaluateNoIntentMismatch(
   orderId: number,
   amount: number,
   record: OrderPaymentSourcesRecord,
   candidates: readonly PendingQrIntentCandidate[],
+  activeMatchCount: number,
 ): { reasonCode: PaymentMismatchReason; note: string } {
   const orderCode = formatOrderCode(orderId);
   if (record.order.status === "CANCELLED") {
@@ -161,7 +144,13 @@ function evaluateNoIntentMismatch(
       note: `Order ${orderCode} is already paid.`,
     };
   }
-  if (candidates.some((candidate) => candidate.amount === amount)) {
+  if (activeMatchCount > 1) {
+    return {
+      reasonCode: "AMBIGUOUS_INTENT",
+      note: `Multiple active QR intents match ${orderCode} for ${amount} VND.`,
+    };
+  }
+  if (activeMatchCount === 0 && candidates.some((candidate) => candidate.amount === amount)) {
     return {
       reasonCode: "INTENT_EXPIRED",
       note: `Pending QR intent for ${orderCode} (${amount} VND) has expired.`,
@@ -353,19 +342,17 @@ async function processIncomingWebhookInTransaction(
     context.intentId === null
       ? candidates
       : candidates.filter((candidate) => candidate.id === context.intentId);
-  const activeCandidate = pickActivePendingIntent(
-    scopedCandidates,
-    context.amount,
-    context.now,
-    context.intentId,
+  const activeMatches = scopedCandidates.filter(
+    (candidate) => candidate.amount === context.amount
+      && (candidate.expiresAt === null || candidate.expiresAt > context.now),
   );
-  if (activeCandidate !== null) {
+  if (activeMatches.length === 1) {
     return handleMatchedIntentInTransaction(
       tx,
       context,
       orderId,
       openShiftId,
-      activeCandidate.id,
+      activeMatches[0].id,
     );
   }
   await acquirePaymentLocks(tx, { requireShift: false, orderIds: [orderId] });
@@ -383,6 +370,7 @@ async function processIncomingWebhookInTransaction(
     context.amount,
     record,
     scopedCandidates,
+    activeMatches.length,
   );
   return recordWebhookReconciliation(tx, context, {
     receivedInShiftId: openShiftId,

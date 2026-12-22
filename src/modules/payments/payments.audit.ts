@@ -22,6 +22,7 @@ export type PaymentMismatchReason =
   | "ORDER_CODE_NOT_FOUND"
   | "ORDER_NOT_FOUND"
   | "NO_MATCHING_INTENT"
+  | "AMBIGUOUS_INTENT"
   | "AMOUNT_MISMATCH"
   | "INTENT_EXPIRED"
   | "ORDER_CANCELLED"
