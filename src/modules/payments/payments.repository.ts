@@ -563,6 +563,18 @@ export function findRoomRentalChargeOrderIds(
   });
 }
 
+/** Room rental IDs whose room charge is attached to one order. */
+export async function findOrderRoomRentalIds(
+  tx: Transaction,
+  orderId: number,
+): Promise<number[]> {
+  const rows = await tx.roomRental.findMany({
+    where: { roomChargeOrderId: orderId },
+    select: { id: true },
+  });
+  return rows.map((row) => row.id);
+}
+
 export type ResolveReconciliationInput = {
   transactionId: number;
   receivedInShiftId: number;

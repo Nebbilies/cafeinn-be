@@ -27,6 +27,7 @@ export type PaymentMismatchReason =
   | "ORDER_CANCELLED"
   | "ORDER_ALREADY_PAID"
   | "AMOUNT_EXCEEDS_DUE"
+  | "SHIFT_NOT_OPEN"
   | "POST_CONFIRMATION_UPDATE_FAILED";
 
 export type PaymentMismatchAuditInput = {

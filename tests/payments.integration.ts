@@ -1654,7 +1654,7 @@ test("payment migration, null-shift handover, per-source breakdown, and public r
   );
 
   await context.test(
-    "late webhook after shift close retains intent shift on match and uses null shift on mismatch",
+    "late webhook after shift close queues matched and mismatched transfers for reconciliation with null shift",
     async () => {
       const { order } = await seedOrderLine(db, {
         shiftId: fixture.shift.id,
@@ -1674,7 +1674,7 @@ test("payment migration, null-shift handover, per-source breakdown, and public r
           webhookBody({
             referenceCode: "FT_WH_LATE_MATCH",
             transferAmount: 60_000,
-            content: intent.orderCode,
+            content: intent.transferContent,
           }),
         );
         assert.equal(matched.status, 200);
@@ -1692,13 +1692,13 @@ test("payment migration, null-shift handover, per-source breakdown, and public r
         assert.deepEqual(await mismatched.json(), { success: true });
       });
 
-      const matchedRow = await db.paymentTransaction.findUniqueOrThrow({
-        where: { id: intent.transactionId },
+      const lateQueued = await db.paymentTransaction.findUniqueOrThrow({
+        where: { bankReference: "FT_WH_LATE_MATCH" },
       });
-      assert.equal(matchedRow.status, "SUCCEEDED");
-      assert.equal(matchedRow.receivedInShiftId, fixture.shift.id);
-      assert.equal(matchedRow.bankReference, "FT_WH_LATE_MATCH");
-      assert.equal((await db.order.findUniqueOrThrow({ where: { id: order.id } })).status, "PAID");
+      assert.equal(lateQueued.status, "RECONCILIATION_REQUIRED");
+      assert.equal(lateQueued.receivedInShiftId, null);
+      assert.equal(lateQueued.targetOrderId, order.id);
+      assert.equal((await db.order.findUniqueOrThrow({ where: { id: order.id } })).status, "OPEN");
 
       const mismatchRow = await db.paymentTransaction.findUniqueOrThrow({
         where: { bankReference: "FT_WH_LATE_MISMATCH" },

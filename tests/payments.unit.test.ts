@@ -903,6 +903,9 @@ test("ingestPaymentWebhook records RECONCILIATION_REQUIRED when post-confirmatio
         explanation: null,
       }),
     },
+    roomRental: {
+      findMany: async () => [],
+    },
     paymentTransaction: {
       findUnique: async () => null,
       findMany: async () => [
@@ -1046,6 +1049,9 @@ test("reconcilePaymentTransaction rejects a PAID target order with ORDER_ALREADY
         return { count: 1 };
       },
     },
+    roomRental: {
+      findMany: async () => [],
+    },
     paymentTransaction: {
       update: async () => {
         writes.push("paymentTransaction.update");
@@ -1163,6 +1169,9 @@ test("ingestPaymentWebhook routes an expired intent memo to reconciliation inste
         closedAt: null,
       }),
     },
+    roomRental: {
+      findMany: async () => [],
+    },
     paymentTransaction: {
       findUnique: async () => null,
       findMany: async () => [
@@ -1238,4 +1247,126 @@ test("ingestPaymentWebhook routes an expired intent memo to reconciliation inste
   assert.equal(captured.updatedIntent, false);
   assert.equal(captured.reconciliation?.status, "RECONCILIATION_REQUIRED");
   assert.equal(captured.auditDetails?.reasonCode, "INTENT_EXPIRED");
+});
+
+test("ingestPaymentWebhook locks attached room rentals before orders and queues between-shifts matches for reconciliation", async (context) => {
+  context.after(disconnectDatabase);
+  const client = getPrisma("mysql://user:password@localhost:3306/unused");
+  const nowMs = Date.parse("2026-12-22T07:00:00.000Z");
+  const lockQueries: string[] = [];
+  const captured: {
+    reconciliation: Record<string, unknown> | null;
+    auditDetails: Record<string, unknown> | null;
+  } = { reconciliation: null, auditDetails: null };
+  const tx = {
+    $queryRaw: async (sql: TemplateStringsArray | { strings?: readonly string[] }) => {
+      let text: string;
+      if (Array.isArray(sql)) {
+        text = sql.join(" ");
+      } else if ("strings" in sql && sql.strings) {
+        text = sql.strings.join(" ");
+      } else {
+        text = String(sql);
+      }
+      lockQueries.push(text);
+      if (text.includes("FROM cashier_shifts")) return [];
+      if (text.includes("FROM payment_transactions")) {
+        return [
+          {
+            id: 91,
+            receivedInShiftId: 3,
+            kind: "COLLECTION",
+            method: "BANK_TRANSFER",
+            amount: 50_000,
+            status: "PENDING",
+            bankReference: null,
+            targetOrderId: 42,
+            expiresAt: new Date("2026-12-22T07:15:00.000Z"),
+          },
+        ];
+      }
+      if (text.includes("FROM room_rentals")) return [{ id: 12 }, { id: 19 }];
+      if (text.includes("FROM orders")) return [{ id: 42, status: "OPEN" }];
+      return [];
+    },
+    roomRental: {
+      findMany: async () => [{ id: 19 }, { id: 12 }],
+    },
+    paymentTransaction: {
+      findUnique: async () => null,
+      findMany: async () => [
+        {
+          id: 91,
+          amount: 50_000,
+          expiresAt: new Date("2026-12-22T07:15:00.000Z"),
+          receivedInShiftId: 3,
+        },
+      ],
+      create: async ({ data }: { data: Record<string, unknown> }) => {
+        captured.reconciliation = data;
+        return { id: 601, status: "RECONCILIATION_REQUIRED" };
+      },
+    },
+    order: {
+      findUnique: async () => ({
+        id: 42,
+        serviceType: "STUDY_ROOM",
+        status: "OPEN",
+        orderItems: [],
+        eventSurcharges: [],
+        roomRentals: [
+          {
+            id: 12,
+            roomId: 1,
+            amount: 50_000,
+            checkedInAt: new Date("2026-12-22T05:00:00.000Z"),
+            checkedOutAt: new Date("2026-12-22T06:00:00.000Z"),
+            room: { code: "R1", name: "Room 1" },
+          },
+        ],
+      }),
+    },
+    paymentAllocation: { findMany: async () => [] },
+    auditLog: {
+      create: async ({ data }: { data: { details: Record<string, unknown> } }) => {
+        captured.auditDetails = data.details;
+        return {};
+      },
+    },
+  };
+  Object.defineProperty(client, "$transaction", {
+    configurable: true,
+    value: async (work: (transactionClient: typeof tx) => Promise<unknown>) =>
+      work(tx),
+  });
+
+  const signed = signSePayPayload(
+    JSON.stringify({
+      id: 401,
+      referenceCode: "FT_BETWEEN_SHIFTS_91",
+      transferType: "in",
+      transferAmount: 50_000,
+      code: null,
+      content: "MBVCB.999.DH042T91.CT",
+    }),
+    { timestamp: Math.floor(nowMs / 1000) },
+  );
+  const result = await ingestPaymentWebhook({
+    rawBody: signed.rawBody,
+    signatureHeader: signed.signature,
+    timestampHeader: signed.timestamp,
+    paymentConfig: {
+      qrTtlSeconds: 900,
+      webhookSecret: TEST_WEBHOOK_SECRET,
+      webhookMaxDriftSeconds: 300,
+    },
+    nowMs,
+  });
+  assert.deepEqual(result, { outcome: "reconciliation" });
+  const rentalLockIndex = lockQueries.findIndex((q) => q.includes("FROM room_rentals"));
+  const orderLockIndex = lockQueries.findIndex((q) => q.includes("FROM orders"));
+  assert.ok(rentalLockIndex >= 0 && orderLockIndex > rentalLockIndex);
+  assert.equal(captured.reconciliation?.status, "RECONCILIATION_REQUIRED");
+  assert.equal(captured.reconciliation?.receivedInShiftId, null);
+  assert.equal(captured.auditDetails?.reasonCode, "SHIFT_NOT_OPEN");
 });

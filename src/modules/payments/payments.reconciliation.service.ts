@@ -74,8 +74,9 @@ export async function listReconciliationTransactions(
 function resolveReconciliationShiftId(
   openShiftId: number | null,
   existingShiftId: number | null,
+  method: "CASH" | "BANK_TRANSFER",
 ): number {
-  if (existingShiftId !== null) return existingShiftId;
+  if (method === "CASH" && existingShiftId !== null) return existingShiftId;
   if (openShiftId === null) {
     throw new ApiError(409, "SHIFT_NOT_OPEN");
   }
@@ -259,6 +260,7 @@ export function reconcilePaymentTransaction(
     const shiftId = resolveReconciliationShiftId(
       locks.shift?.id ?? null,
       lockedTransaction.receivedInShiftId,
+      lockedTransaction.method,
     );
     const ownersBySource = await resolveAllocationOwners(tx, input.allocations);
     const orderIds = [...new Set(ownersBySource.values())].toSorted(

@@ -4,7 +4,7 @@ import {
   PAYMENTS_MANAGE_PERMISSION,
   PAYMENTS_RECONCILE_PERMISSION,
 } from "../modules/payments/payments.constants.ts";
-import { sePayWebhookPayloadSchema } from "../modules/payments/payment-webhook.ts";
+import { sePayWebhookRequestSchema } from "../modules/payments/payment-webhook.ts";
 import {
   cashCollectionInput,
   cashCollectionOutput,
@@ -197,13 +197,13 @@ export const paymentPaths = {
         `Mounted outside browser origin checks with a 64 KiB raw JSON body limit. ` +
         `Non-incoming transfers (\`transferType !== "in"\`) are ignored with 200 \`{"success": true}\` and no writes, before \`referenceCode\` and \`transferAmount\` are validated. ` +
         `Duplicate \`referenceCode\` deliveries are idempotent no-ops returning 200 \`{"success": true}\`. ` +
-        `Exact matches against an active PENDING bank-transfer intent confirm the transaction, allocate across remaining unpaid order sources, ` +
+        `Exact matches against an active PENDING bank-transfer intent confirm the transaction into the open cashier shift, allocate across remaining unpaid order sources, ` +
         `mark the order PAID when all sources settle, and record a \`PAYMENT_CONFIRMED\` audit row without releasing tables, rooms, or items. ` +
-        `Any unmatched, mismatched, expired, already-paid, cancelled, or unapplied transfer is recorded as \`RECONCILIATION_REQUIRED\` ` +
+        `Any unmatched, mismatched, expired, no-open-shift, already-paid, cancelled, or unapplied transfer is recorded as \`RECONCILIATION_REQUIRED\` ` +
         `with a \`PAYMENT_MISMATCH\` audit row and still returns 200 \`{"success": true}\` so the processor stops retrying.`,
       requestBody: {
         required: true,
-        content: jsonContent(sePayWebhookPayloadSchema, "input"),
+        content: jsonContent(sePayWebhookRequestSchema, "input"),
       },
       responses: {
         "200": {
@@ -260,8 +260,9 @@ export const paymentPaths = {
         `payable source allocations and recording a mandatory reconciliation note. Allocations must target ` +
         `distinct sources, sum to the transaction amount, and not exceed each source's remaining due. ` +
         `Locks follow the shared payment order: open shift shared lock when open, payment transaction row, ` +
-        `allocated room rental rows ascending, then target order rows ascending. Resolution without an open shift is allowed only when the case ` +
-        `already has a received shift; otherwise \`receivedInShiftId\` is stamped from the open shift. Works uniformly ` +
+        `allocated room rental rows ascending, then target order rows ascending. Bank-transfer reconciliation always requires ` +
+        `an open cashier shift and stamps \`receivedInShiftId\` from that open shift so closed shifts are never mutated; ` +
+        `cash reconciliation preserves an existing \`receivedInShiftId\` and requires an open shift only when null. Works uniformly ` +
         `for \`CASH\` and \`BANK_TRANSFER\` cases. A successful resolution transitions the transaction to ` +
         `\`SUCCEEDED\`, saves the note, writes allocations, marks fully settled target orders \`PAID\`, and ` +
         `writes the \`PAYMENT_CONFIRMED\` audit row in the same transaction without releasing tables or ` +

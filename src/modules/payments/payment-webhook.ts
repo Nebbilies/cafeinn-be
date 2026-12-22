@@ -58,6 +58,19 @@ export const sePayWebhookPayloadSchema = sePayWebhookEnvelopeSchema.extend({
 
 export type SePayWebhookPayload = z.infer<typeof sePayWebhookPayloadSchema>;
 
+/** OpenAPI request schema separating incoming transfers from ignored outgoing envelopes. */
+export const sePayWebhookRequestSchema = z.union([
+  sePayWebhookPayloadSchema.extend({ transferType: z.literal("in") }),
+  z.object({
+    transferType: z.literal("out"),
+    id: z.union([z.number().int().finite(), z.string()]).optional(),
+    referenceCode: z.string().optional(),
+    transferAmount: z.number().int().nonnegative().optional(),
+    code: z.string().nullable().optional(),
+    content: z.string().nullable().optional(),
+  }),
+]);
+
 export type WebhookVerificationInput = {
   rawBody: Buffer | undefined;
   signatureHeader: string | string[] | undefined;

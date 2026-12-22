@@ -20,6 +20,7 @@ import {
   confirmQrIntentRow,
   createReconciliationTransactionRow,
   findOrderPaymentSources,
+  findOrderRoomRentalIds,
   findPendingQrIntentsForOrder,
   findTransactionIdByBankReference,
   type OrderPaymentSourcesRecord,
@@ -227,9 +228,11 @@ async function handleMatchedIntentInTransaction(
   openShiftId: number | null,
   candidateId: number,
 ): Promise<PaymentWebhookOutcome> {
+  const roomRentalIds = await findOrderRoomRentalIds(tx, orderId);
   const locks = await acquirePaymentLocks(tx, {
     requireShift: false,
     transactionId: candidateId,
+    roomRentalIds,
     orderIds: [orderId],
   });
   const existingRef = await findTransactionIdByBankReference(
@@ -272,15 +275,15 @@ async function handleMatchedIntentInTransaction(
       note: orderCheck.note,
     });
   }
-  const receivedInShiftId = openShiftId ?? lockedIntent.receivedInShiftId;
-  if (receivedInShiftId === null) {
+  if (openShiftId === null) {
     return recordWebhookReconciliation(tx, context, {
       receivedInShiftId: null,
       targetOrderId: orderId,
-      reasonCode: "POST_CONFIRMATION_UPDATE_FAILED",
-      note: `Pending QR intent #${lockedIntent.id} has no receiving shift recorded.`,
+      reasonCode: "SHIFT_NOT_OPEN",
+      note: `No open cashier shift is available to book ${formatOrderCode(orderId)} (${context.amount} VND); reconcile in the next open shift.`,
     });
   }
+  const receivedInShiftId = openShiftId;
   const allocations = buildWebhookAllocations(
     orderId,
     context.amount,
