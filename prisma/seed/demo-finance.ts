@@ -63,6 +63,7 @@ export function addPendingCollections(
       requestFingerprint: null,
       targetOrderId: null,
       expiresAt: null,
+      qrPayload: null,
       webhookPayloadHash: null,
       reconciliationNote: null,
       ...meta(at(0, 10, 30)),

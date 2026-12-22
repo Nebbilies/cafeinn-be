@@ -928,6 +928,7 @@ model PaymentTransaction {
   requestFingerprint String?           @map("request_fingerprint") @db.VarChar(64)
   targetOrderId      Int?              @map("target_order_id") @db.Int
   expiresAt          DateTime?         @map("expires_at") @db.Timestamp(3)
+  qrPayload          String?           @map("qr_payload") @db.VarChar(512)
   webhookPayloadHash String?           @map("webhook_payload_hash") @db.Char(64)
   reconciliationNote String?           @map("reconciliation_note") @db.VarChar(255)
   createdAt          DateTime          @default(now()) @map("created_at") @db.Timestamp(3)

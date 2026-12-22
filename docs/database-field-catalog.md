@@ -480,6 +480,7 @@ Source: `GIAO_DICH`.
 | (added) | request_fingerprint | requestFingerprint | VARCHAR(64) | Yes | - | NULL |
 | (added) | target_order_id | targetOrderId | INT | Yes | FK -> orders, INDEX | NULL |
 | (added) | expires_at | expiresAt | TIMESTAMP(3) | Yes | - | NULL |
+| (added) | qr_payload | qrPayload | VARCHAR(512) | Yes | - | NULL |
 | (added) | webhook_payload_hash | webhookPayloadHash | CHAR(64) | Yes | - | NULL |
 | (added) | reconciliation_note | reconciliationNote | VARCHAR(255) | Yes | - | NULL |
 | ngay_tao | created_at | createdAt | TIMESTAMP(3) | No | - | now() |

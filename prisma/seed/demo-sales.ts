@@ -210,6 +210,7 @@ function addDemoCollection(
     requestFingerprint: null,
     targetOrderId: null,
     expiresAt: null,
+    qrPayload: null,
     webhookPayloadHash: null,
     reconciliationNote: null,
     ...meta(paidAt),

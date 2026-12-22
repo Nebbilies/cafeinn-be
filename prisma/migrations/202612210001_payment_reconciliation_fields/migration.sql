@@ -6,6 +6,7 @@ ALTER TABLE `payment_transactions`
     ADD COLUMN `request_fingerprint` VARCHAR(64) NULL,
     ADD COLUMN `target_order_id` INTEGER NULL,
     ADD COLUMN `expires_at` TIMESTAMP(3) NULL,
+    ADD COLUMN `qr_payload` VARCHAR(512) NULL,
     ADD COLUMN `webhook_payload_hash` CHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
     ADD COLUMN `reconciliation_note` VARCHAR(255) NULL,
     ADD UNIQUE INDEX `payment_transactions_request_key_key`(`request_key`),

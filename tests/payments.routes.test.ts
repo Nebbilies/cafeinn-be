@@ -487,6 +487,7 @@ const invalidQrIntentBodies = [
 
 type QrIntentRowStub = PaymentRowBaseStub & {
   transferContent: string | null;
+  qrPayload: string | null;
   expiresAt: Date | null;
 };
 
@@ -494,6 +495,7 @@ function existingQrIntentRow(
   overrides: Partial<QrIntentRowStub> = {},
 ): QrIntentRowStub {
   const amount = overrides.amount ?? 50_000;
+  const transferContent = overrides.transferContent ?? "DH007";
   return {
     id: 91,
     receivedInShiftId: 3,
@@ -501,7 +503,13 @@ function existingQrIntentRow(
     method: "BANK_TRANSFER",
     status: "PENDING",
     amount,
-    transferContent: "DH007",
+    transferContent,
+    qrPayload: buildVietQrPayload({
+      bankBin: qrPaymentConfig.vietQrBankBin,
+      accountNumber: qrPaymentConfig.vietQrAccountNumber,
+      amount,
+      transferContent,
+    }),
     requestKey: "qr-request-0001",
     requestFingerprint: qrIntentFingerprint(7, { amount }),
     targetOrderId: 7,
@@ -600,6 +608,7 @@ function stubQrIntentDb(
           status: data.status,
           amount: data.amount,
           transferContent: data.transferContent,
+          qrPayload: data.qrPayload,
           requestKey: data.requestKey,
           requestFingerprint: data.requestFingerprint,
           targetOrderId: data.targetOrderId,
@@ -737,6 +746,31 @@ test("qr intent creation commits a pending bank transfer intent and replay retur
   assert.equal(conflict.status, 409);
   assert.equal((await conflict.json()).error.code, "PAYMENT_REQUEST_CONFLICT");
   assert.equal(conflictState.creates, 0);
+
+  const originalQrPayload = buildVietQrPayload({
+    bankBin: "970436",
+    accountNumber: "9988776655",
+    amount: 50_000,
+    transferContent: "DH007",
+  });
+  const unconfiguredBase = await serve(createApp(), context);
+  const rotatedState = stubQrIntentDb(["sales.manage"], {
+    existing: existingQrIntentRow({ qrPayload: originalQrPayload }),
+  });
+  const replayedWithoutConfig = await fetch(
+    unconfiguredBase + qrIntentPath(7),
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify(validQrIntentBody),
+    },
+  );
+  assert.equal(replayedWithoutConfig.status, 200);
+  const persistedReplay = qrIntentOutput.parse(
+    await replayedWithoutConfig.json(),
+  );
+  assert.equal(rotatedState.creates, 0);
+  assert.equal(persistedReplay.qrPayload, originalQrPayload);
 });
 
 test("OpenAPI documents the QR payment intent endpoint and its response schema", async (context) => {

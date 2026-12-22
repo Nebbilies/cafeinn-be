@@ -440,12 +440,12 @@ function isQrIntentTransaction(row: QrIntentRow): boolean {
 function presentQrIntent(
   row: QrIntentRow,
   orderId: number,
-  config: ResolvedVietQrConfig,
 ): QrIntentDto {
   if (
     row.targetOrderId === null ||
     row.requestKey === null ||
     row.transferContent === null ||
+    row.qrPayload === null ||
     row.expiresAt === null
   ) {
     throw new Error(`QR payment intent transaction ${row.id} is incomplete.`);
@@ -460,12 +460,7 @@ function presentQrIntent(
     amount: row.amount,
     status: row.status,
     transferContent: row.transferContent,
-    qrPayload: buildVietQrPayload({
-      bankBin: config.bankBin,
-      accountNumber: config.accountNumber,
-      amount: row.amount,
-      transferContent: row.transferContent,
-    }),
+    qrPayload: row.qrPayload,
     expiresAt: row.expiresAt.toISOString(),
   };
 }
@@ -474,7 +469,6 @@ async function loadQrReplay(
   tx: Transaction,
   orderId: number,
   key: PaymentRequestKey,
-  config: ResolvedVietQrConfig,
 ): Promise<QrIntentDto | null> {
   const existing = await findQrIntentByRequestKey(tx, key.requestKey);
   if (existing === null) return null;
@@ -484,7 +478,7 @@ async function loadQrReplay(
   if (!isQrIntentTransaction(existing) || existing.targetOrderId !== orderId) {
     throw paymentRequestConflict(false);
   }
-  return presentQrIntent(existing, orderId, config);
+  return presentQrIntent(existing, orderId);
 }
 
 async function createQrIntentInTransaction(
@@ -496,18 +490,25 @@ async function createQrIntentInTransaction(
   paymentConfig: PaymentConfig,
 ): Promise<QrPaymentIntentResult> {
   await authorize(tx, token, PAYMENTS_MANAGE_PERMISSION);
-  const config = requireVietQrConfig(paymentConfig);
-  const earlyReplay = await loadQrReplay(tx, orderId, key, config);
+  const earlyReplay = await loadQrReplay(tx, orderId, key);
   if (earlyReplay !== null) return { intent: earlyReplay, replayed: true };
+  const config = requireVietQrConfig(paymentConfig);
 
   const shiftId = await lockOrderForPayment(tx, orderId, []);
-  const lockedReplay = await loadQrReplay(tx, orderId, key, config);
+  const lockedReplay = await loadQrReplay(tx, orderId, key);
   if (lockedReplay !== null) return { intent: lockedReplay, replayed: true };
   const summary = await loadPayableOrder(tx, orderId);
   const amount = input.amount ?? summary.dueAmount;
   if (amount > summary.dueAmount) {
     throw new ApiError(409, "PAYMENT_EXCEEDS_DUE");
   }
+  const transferContent = formatOrderCode(orderId);
+  const qrPayload = buildVietQrPayload({
+    bankBin: config.bankBin,
+    accountNumber: config.accountNumber,
+    amount,
+    transferContent,
+  });
 
   const row = await createQrIntentRow(tx, {
     receivedInShiftId: shiftId,
@@ -515,21 +516,20 @@ async function createQrIntentInTransaction(
     requestKey: key.requestKey,
     requestFingerprint: key.fingerprint,
     targetOrderId: orderId,
-    transferContent: formatOrderCode(orderId),
+    transferContent,
+    qrPayload,
     expiresAt: new Date(Date.now() + paymentConfig.qrTtlSeconds * 1000),
   });
-  return { intent: presentQrIntent(row, orderId, config), replayed: false };
+  return { intent: presentQrIntent(row, orderId), replayed: false };
 }
 
 function loadQrReplayAfterConflict(
   token: string,
   orderId: number,
   key: PaymentRequestKey,
-  paymentConfig: PaymentConfig,
 ): Promise<QrPaymentIntentResult | null> {
   return loadReplayAfterConflict(token, async (tx) => {
-    const config = requireVietQrConfig(paymentConfig);
-    const intent = await loadQrReplay(tx, orderId, key, config);
+    const intent = await loadQrReplay(tx, orderId, key);
     return intent === null ? null : { intent, replayed: true };
   });
 }
@@ -563,7 +563,7 @@ export function createQrPaymentIntent(
           paymentConfig,
         ),
       ),
-    () => loadQrReplayAfterConflict(token, orderId, key, paymentConfig),
+    () => loadQrReplayAfterConflict(token, orderId, key),
   );
 }
 

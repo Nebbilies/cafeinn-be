@@ -251,6 +251,7 @@ const qrIntentFields = {
   requestFingerprint: true,
   targetOrderId: true,
   expiresAt: true,
+  qrPayload: true,
   createdAt: true,
 } as const;
 
@@ -276,6 +277,7 @@ export type CreateQrIntentInput = {
   requestFingerprint: string;
   targetOrderId: number;
   transferContent: string;
+  qrPayload: string;
   expiresAt: Date;
 };
 
@@ -292,6 +294,7 @@ export function createQrIntentRow(
       amount: input.amount,
       status: "PENDING",
       transferContent: input.transferContent,
+      qrPayload: input.qrPayload,
       requestKey: input.requestKey,
       requestFingerprint: input.requestFingerprint,
       targetOrderId: input.targetOrderId,
