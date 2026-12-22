@@ -12,6 +12,8 @@ import { acquirePaymentLocks } from "../src/modules/payments/payments.locks.ts";
 import {
   buildWebhookAllocations,
   extractOrderIdFromWebhook,
+  extractPaymentReferenceFromWebhook,
+  formatQrIntentTransferContent,
   parseIncomingSePayWebhook,
   verifySePayWebhookSignature,
 } from "../src/modules/payments/payment-webhook.ts";
@@ -1104,4 +1106,136 @@ test("ingestPaymentWebhook acknowledges a signed outgoing transfer with empty in
     },
   });
   assert.deepEqual(result, { outcome: "ignored" });
+});
+
+test("extractPaymentReferenceFromWebhook parses intent-bound memos and falls back to plain order codes", () => {
+  assert.equal(formatQrIntentTransferContent(42, 91), "DH042T91");
+  assert.deepEqual(
+    extractPaymentReferenceFromWebhook({
+      code: null,
+      content: "MBVCB.123456.DH042T91.CT tu KH",
+    }),
+    { orderId: 42, intentId: 91 },
+  );
+  assert.deepEqual(
+    extractPaymentReferenceFromWebhook({
+      code: "dh-007-t101",
+      content: "",
+    }),
+    { orderId: 7, intentId: 101 },
+  );
+  assert.deepEqual(
+    extractPaymentReferenceFromWebhook({
+      code: null,
+      content: "DH042T91 and DH042T92",
+    }),
+    { orderId: null, intentId: null },
+  );
+  assert.deepEqual(
+    extractPaymentReferenceFromWebhook({
+      code: null,
+      content: "MBVCB.123456.DH042.CT tu KH",
+    }),
+    { orderId: 42, intentId: null },
+  );
+});
+
+test("ingestPaymentWebhook routes an expired intent memo to reconciliation instead of confirming a newer replacement intent", async (context) => {
+  context.after(disconnectDatabase);
+  const client = getPrisma("mysql://user:password@localhost:3306/unused");
+  const nowMs = Date.parse("2026-12-22T07:00:00.000Z");
+  const captured: {
+    updatedIntent: boolean;
+    reconciliation: Record<string, unknown> | null;
+    auditDetails: Record<string, unknown> | null;
+  } = {
+    updatedIntent: false,
+    reconciliation: null,
+    auditDetails: null,
+  };
+  const tx = {
+    $queryRaw: async () => [{ id: 3 }],
+    cashierShift: {
+      findUnique: async () => ({
+        id: 3,
+        employeeId: 1,
+        openedAt: new Date("2026-12-22T01:00:00.000Z"),
+        closedAt: null,
+      }),
+    },
+    paymentTransaction: {
+      findUnique: async () => null,
+      findMany: async () => [
+        {
+          id: 91,
+          amount: 50_000,
+          expiresAt: new Date("2026-12-22T06:55:00.000Z"),
+          receivedInShiftId: 3,
+        },
+        {
+          id: 92,
+          amount: 50_000,
+          expiresAt: new Date("2026-12-22T07:15:00.000Z"),
+          receivedInShiftId: 3,
+        },
+      ],
+      update: async () => {
+        captured.updatedIntent = true;
+        return { id: 92, status: "SUCCEEDED" };
+      },
+      create: async ({ data }: { data: Record<string, unknown> }) => {
+        captured.reconciliation = data;
+        return { id: 501, status: "RECONCILIATION_REQUIRED" };
+      },
+    },
+    order: {
+      findUnique: async () => ({
+        id: 42,
+        serviceType: "TAKEAWAY",
+        status: "OPEN",
+        orderItems: [{ quantity: 1, cancelledQuantity: 0, unitPrice: 50_000 }],
+        eventSurcharges: [],
+        roomRentals: [],
+      }),
+    },
+    paymentAllocation: { findMany: async () => [] },
+    auditLog: {
+      create: async ({ data }: { data: { details: Record<string, unknown> } }) => {
+        captured.auditDetails = data.details;
+        return {};
+      },
+    },
+  };
+  Object.defineProperty(client, "$transaction", {
+    configurable: true,
+    value: async (work: (transactionClient: typeof tx) => Promise<unknown>) =>
+      work(tx),
+  });
+
+  const signed = signSePayPayload(
+    JSON.stringify({
+      id: 400,
+      referenceCode: "FT_EXPIRED_BOUND_91",
+      transferType: "in",
+      transferAmount: 50_000,
+      code: null,
+      content: "MBVCB.999.DH042T91.CT",
+    }),
+    { timestamp: Math.floor(nowMs / 1000) },
+  );
+  const result = await ingestPaymentWebhook({
+    rawBody: signed.rawBody,
+    signatureHeader: signed.signature,
+    timestampHeader: signed.timestamp,
+    paymentConfig: {
+      qrTtlSeconds: 900,
+      webhookSecret: TEST_WEBHOOK_SECRET,
+      webhookMaxDriftSeconds: 300,
+    },
+    nowMs,
+  });
+  assert.deepEqual(result, { outcome: "reconciliation" });
+  assert.equal(captured.updatedIntent, false);
+  assert.equal(captured.reconciliation?.status, "RECONCILIATION_REQUIRED");
+  assert.equal(captured.auditDetails?.reasonCode, "INTENT_EXPIRED");
 });

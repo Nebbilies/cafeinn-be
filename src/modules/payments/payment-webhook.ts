@@ -6,6 +6,7 @@ import {
   MAX_UNSIGNED_INT,
 } from "../../common/constants/database-limits.constants.ts";
 import { ORDER_CODE_PREFIX } from "../../common/constants/order-code.constants.ts";
+import { formatOrderCode } from "../../common/utils/order-code.ts";
 import { MIN_PAYMENT_WEBHOOK_SECRET_LENGTH } from "../../config/env.ts";
 import {
   MAX_BANK_REFERENCE_LENGTH,
@@ -16,10 +17,25 @@ import type { PaymentSourcesDto } from "./payments.schema.ts";
 
 const SIGNATURE_PATTERN = /^sha256=([0-9a-fA-F]{64})$/;
 const TIMESTAMP_PATTERN = /^(?:0|[1-9]\d*)$/;
+const INTENT_CODE_PATTERN = new RegExp(
+  String.raw`(?:^|[^A-Za-z0-9])${ORDER_CODE_PREFIX}[-_\s]*0*(\d{1,10})[-_\s]*T0*(\d{1,10})(?=$|[^A-Za-z0-9])`,
+  "gi",
+);
 const ORDER_CODE_PATTERN = new RegExp(
   String.raw`(?:^|[^A-Za-z0-9])${ORDER_CODE_PREFIX}[-_\s]*0*(\d{1,10})(?=$|[^A-Za-z0-9])`,
   "gi",
 );
+
+/**
+ * Format an intent-bound bank transfer memo carrying both the order code and
+ * the payment transaction ID (for example `DH042T91`).
+ */
+export function formatQrIntentTransferContent(
+  orderId: number,
+  intentId: number,
+): string {
+  return `${formatOrderCode(orderId)}T${intentId}`;
+}
 
 const INCOMING_TRANSFER_TYPE = "in";
 
@@ -150,6 +166,37 @@ export function parseIncomingSePayWebhook(
   return sePayWebhookPayloadSchema.parse(decoded);
 }
 
+export type ExtractedWebhookReference = {
+  orderId: number | null;
+  intentId: number | null;
+};
+
+function isPositiveSafeDbId(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 1 && value <= MAX_SIGNED_INT;
+}
+
+function extractUniqueIntentReference(text: string): {
+  reference: { orderId: number; intentId: number } | null;
+  ambiguous: boolean;
+} {
+  INTENT_CODE_PATTERN.lastIndex = 0;
+  const matched = new Map<string, { orderId: number; intentId: number }>();
+  let match = INTENT_CODE_PATTERN.exec(text);
+  while (match !== null) {
+    const orderId = Number(match[1]);
+    const intentId = Number(match[2]);
+    if (isPositiveSafeDbId(orderId) && isPositiveSafeDbId(intentId)) {
+      matched.set(`${orderId}:${intentId}`, { orderId, intentId });
+    }
+    match = INTENT_CODE_PATTERN.exec(text);
+  }
+  if (matched.size === 1) {
+    const [only] = matched.values();
+    return { reference: only, ambiguous: false };
+  }
+  return { reference: null, ambiguous: matched.size > 1 };
+}
+
 function extractUniqueOrderId(text: string): {
   orderId: number | null;
   ambiguous: boolean;
@@ -159,11 +206,7 @@ function extractUniqueOrderId(text: string): {
   let match = ORDER_CODE_PATTERN.exec(text);
   while (match !== null) {
     const parsed = Number(match[1]);
-    if (
-      Number.isSafeInteger(parsed) &&
-      parsed >= 1 &&
-      parsed <= MAX_SIGNED_INT
-    ) {
+    if (isPositiveSafeDbId(parsed)) {
       matched.add(parsed);
     }
     match = ORDER_CODE_PATTERN.exec(text);
@@ -176,23 +219,49 @@ function extractUniqueOrderId(text: string): {
 }
 
 /**
+ * Extract the target CafeInn order ID and optional payment intent ID from
+ * SePay's nullable `code` field and transfer memo `content`. Recognizes
+ * intent-bound tokens (`DH042T91`) first, then plain order codes (`DH042`).
+ * Returns nulls when absent or ambiguous.
+ */
+export function extractPaymentReferenceFromWebhook(input: {
+  code?: string | null;
+  content: string;
+}): ExtractedWebhookReference {
+  const code = input.code?.trim() ?? "";
+  if (code.length > 0) {
+    const bound = extractUniqueIntentReference(code);
+    if (bound.reference !== null) return bound.reference;
+    if (bound.ambiguous) return { orderId: null, intentId: null };
+  }
+  const content = input.content.trim();
+  if (content.length > 0) {
+    const bound = extractUniqueIntentReference(content);
+    if (bound.reference !== null) return bound.reference;
+    if (bound.ambiguous) return { orderId: null, intentId: null };
+  }
+  if (code.length > 0) {
+    const fromCode = extractUniqueOrderId(code);
+    if (fromCode.orderId !== null) {
+      return { orderId: fromCode.orderId, intentId: null };
+    }
+    if (fromCode.ambiguous) return { orderId: null, intentId: null };
+  }
+  if (content.length === 0) return { orderId: null, intentId: null };
+  return { orderId: extractUniqueOrderId(content).orderId, intentId: null };
+}
+
+/**
  * Extract the target CafeInn order ID from SePay's nullable `code` field and
  * transfer memo `content`, handling case differences, bank-stripped hyphens,
- * and surrounding memo text. Returns `null` when absent or ambiguous.
+ * intent-bound tokens, and surrounding memo text. Returns `null` when absent or
+ * ambiguous.
  */
 export function extractOrderIdFromWebhook(input: {
   code?: string | null;
   content: string;
 }): number | null {
-  const code = input.code?.trim() ?? "";
-  if (code.length > 0) {
-    const fromCode = extractUniqueOrderId(code);
-    if (fromCode.orderId !== null) return fromCode.orderId;
-    if (fromCode.ambiguous) return null;
-  }
-  const content = input.content.trim();
-  if (content.length === 0) return null;
-  return extractUniqueOrderId(content).orderId;
+  return extractPaymentReferenceFromWebhook(input).orderId;
 }
 
 /** Normalize raw memo text for storage in `payment_transactions.transfer_content`. */

@@ -8,6 +8,7 @@ import {
 } from "../../config/env.ts";
 import { transaction, type Transaction } from "../../database/transaction.ts";
 import { authorize } from "../auth/auth.service.ts";
+import { formatQrIntentTransferContent } from "./payment-webhook.ts";
 import { PAYMENTS_MANAGE_PERMISSION } from "./payments.constants.ts";
 import { acquirePaymentLocks } from "./payments.locks.ts";
 import {
@@ -502,22 +503,21 @@ async function createQrIntentInTransaction(
   if (amount > summary.dueAmount) {
     throw new ApiError(409, "PAYMENT_EXCEEDS_DUE");
   }
-  const transferContent = formatOrderCode(orderId);
-  const qrPayload = buildVietQrPayload({
-    bankBin: config.bankBin,
-    accountNumber: config.accountNumber,
-    amount,
-    transferContent,
-  });
-
   const row = await createQrIntentRow(tx, {
     receivedInShiftId: shiftId,
     amount,
     requestKey: key.requestKey,
     requestFingerprint: key.fingerprint,
     targetOrderId: orderId,
-    transferContent,
-    qrPayload,
+    formatTransferContent: (intentId) =>
+      formatQrIntentTransferContent(orderId, intentId),
+    buildQrPayload: (transferContent) =>
+      buildVietQrPayload({
+        bankBin: config.bankBin,
+        accountNumber: config.accountNumber,
+        amount,
+        transferContent,
+      }),
     expiresAt: new Date(Date.now() + paymentConfig.qrTtlSeconds * 1000),
   });
   return { intent: presentQrIntent(row, orderId), replayed: false };

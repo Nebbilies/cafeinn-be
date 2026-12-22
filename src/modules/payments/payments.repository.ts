@@ -276,30 +276,39 @@ export type CreateQrIntentInput = {
   requestKey: string;
   requestFingerprint: string;
   targetOrderId: number;
-  transferContent: string;
-  qrPayload: string;
+  formatTransferContent: (intentId: number) => string;
+  buildQrPayload: (transferContent: string) => string;
   expiresAt: Date;
 };
 
-/** Insert one pending bank-transfer QR payment intent without creating allocations. */
-export function createQrIntentRow(
+/**
+ * Insert one pending bank-transfer QR payment intent without creating
+ * allocations, binding its transfer memo and persisted VietQR payload to its
+ * assigned transaction ID inside the caller's transaction.
+ */
+export async function createQrIntentRow(
   tx: Transaction,
   input: CreateQrIntentInput,
 ): Promise<QrIntentRow> {
-  return tx.paymentTransaction.create({
+  const created = await tx.paymentTransaction.create({
     data: {
       receivedInShiftId: input.receivedInShiftId,
       kind: "COLLECTION",
       method: "BANK_TRANSFER",
       amount: input.amount,
       status: "PENDING",
-      transferContent: input.transferContent,
-      qrPayload: input.qrPayload,
       requestKey: input.requestKey,
       requestFingerprint: input.requestFingerprint,
       targetOrderId: input.targetOrderId,
       expiresAt: input.expiresAt,
     },
+    select: { id: true },
+  });
+  const transferContent = input.formatTransferContent(created.id);
+  const qrPayload = input.buildQrPayload(transferContent);
+  return tx.paymentTransaction.update({
+    where: { id: created.id },
+    data: { transferContent, qrPayload },
     select: qrIntentFields,
   });
 }

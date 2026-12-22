@@ -495,7 +495,7 @@ function existingQrIntentRow(
   overrides: Partial<QrIntentRowStub> = {},
 ): QrIntentRowStub {
   const amount = overrides.amount ?? 50_000;
-  const transferContent = overrides.transferContent ?? "DH007";
+  const transferContent = overrides.transferContent ?? "DH007T91";
   return {
     id: 91,
     receivedInShiftId: 3,
@@ -599,20 +599,31 @@ function stubQrIntentDb(
       findUnique: async () => existing,
       create: async ({ data }: { data: Record<string, unknown> }) => {
         state.creates += 1;
-        state.createdData = data;
+        state.createdData = { ...data };
+        return { id: 101 };
+      },
+      update: async ({
+        where,
+        data,
+      }: {
+        where: { id: number };
+        data: Record<string, unknown>;
+      }) => {
+        const merged = { ...state.createdData, ...data };
+        state.createdData = merged;
         return {
-          id: 101,
-          receivedInShiftId: data.receivedInShiftId,
-          kind: data.kind,
-          method: data.method,
-          status: data.status,
-          amount: data.amount,
-          transferContent: data.transferContent,
-          qrPayload: data.qrPayload,
-          requestKey: data.requestKey,
-          requestFingerprint: data.requestFingerprint,
-          targetOrderId: data.targetOrderId,
-          expiresAt: data.expiresAt,
+          id: where.id,
+          receivedInShiftId: merged.receivedInShiftId,
+          kind: merged.kind,
+          method: merged.method,
+          status: merged.status,
+          amount: merged.amount,
+          transferContent: merged.transferContent,
+          qrPayload: merged.qrPayload,
+          requestKey: merged.requestKey,
+          requestFingerprint: merged.requestFingerprint,
+          targetOrderId: merged.targetOrderId,
+          expiresAt: merged.expiresAt,
           createdAt: new Date("2026-12-21T03:00:00.000Z"),
         };
       },
@@ -697,7 +708,7 @@ test("qr intent creation commits a pending bank transfer intent and replay retur
   assert.equal(body.orderCode, "DH007");
   assert.equal(body.amount, 50_000);
   assert.equal(body.status, "PENDING");
-  assert.equal(body.transferContent, "DH007");
+  assert.equal(body.transferContent, "DH007T101");
   assert.equal(
     body.qrPayload,
     buildVietQrPayload({
@@ -712,7 +723,7 @@ test("qr intent creation commits a pending bank transfer intent and replay retur
   assert.equal(state.createdData?.status, "PENDING");
   assert.equal(state.createdData?.receivedInShiftId, 3);
   assert.equal(state.createdData?.targetOrderId, 7);
-  assert.equal(state.createdData?.transferContent, "DH007");
+  assert.equal(state.createdData?.transferContent, "DH007T101");
   assert.equal(state.createdData?.requestKey, "qr-request-0001");
   assert.equal(state.createdData?.requestFingerprint, qrIntentFingerprint(7, { amount: 50_000 }));
   const createdExpiresAt = state.createdData?.expiresAt;
@@ -733,7 +744,7 @@ test("qr intent creation commits a pending bank transfer intent and replay retur
   assert.equal(replayed.transactionId, 91);
   assert.equal(replayed.amount, 50_000);
   assert.equal(replayed.expiresAt, "2026-12-21T03:10:00.000Z");
-  assert.equal(replayed.transferContent, "DH007");
+  assert.equal(replayed.transferContent, "DH007T91");
 
   const conflictState = stubQrIntentDb(["sales.manage"], {
     existing: existingQrIntentRow({ requestFingerprint: "0".repeat(64) }),

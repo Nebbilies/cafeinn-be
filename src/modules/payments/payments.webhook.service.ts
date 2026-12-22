@@ -10,7 +10,7 @@ import {
 import { acquirePaymentLocks } from "./payments.locks.ts";
 import {
   buildWebhookAllocations,
-  extractOrderIdFromWebhook,
+  extractPaymentReferenceFromWebhook,
   normalizeWebhookTransferContent,
   parseIncomingSePayWebhook,
   truncateReconciliationNote,
@@ -49,6 +49,7 @@ type WebhookContext = {
   amount: number;
   transferContent: string | null;
   orderId: number | null;
+  intentId: number | null;
   now: Date;
 };
 
@@ -124,14 +125,18 @@ function pickActivePendingIntent(
   candidates: readonly PendingQrIntentCandidate[],
   amount: number,
   now: Date,
+  intentId: number | null,
 ): PendingQrIntentCandidate | null {
-  return (
-    candidates.find(
-      (candidate) =>
-        candidate.amount === amount &&
-        (candidate.expiresAt === null || candidate.expiresAt > now),
-    ) ?? null
+  const scoped =
+    intentId === null
+      ? candidates
+      : candidates.filter((candidate) => candidate.id === intentId);
+  const matching = scoped.filter(
+    (candidate) =>
+      candidate.amount === amount &&
+      (candidate.expiresAt === null || candidate.expiresAt > now),
   );
+  return matching.length === 1 ? matching[0] : null;
 }
 
 function evaluateNoIntentMismatch(
@@ -324,10 +329,15 @@ async function processIncomingWebhookInTransaction(
   }
   const orderId = context.orderId;
   const candidates = await findPendingQrIntentsForOrder(tx, orderId);
+  const scopedCandidates =
+    context.intentId === null
+      ? candidates
+      : candidates.filter((candidate) => candidate.id === context.intentId);
   const activeCandidate = pickActivePendingIntent(
-    candidates,
+    scopedCandidates,
     context.amount,
     context.now,
+    context.intentId,
   );
   if (activeCandidate !== null) {
     return handleMatchedIntentInTransaction(
@@ -351,7 +361,7 @@ async function processIncomingWebhookInTransaction(
     orderId,
     context.amount,
     record,
-    candidates,
+    scopedCandidates,
   );
   return recordWebhookReconciliation(tx, context, {
     receivedInShiftId: openShiftId,
@@ -420,12 +430,14 @@ export async function ingestPaymentWebhook(
   });
   const payload = parseIncomingSePayWebhook(input.rawBody as Buffer);
   if (payload === null) return { outcome: "ignored" };
+  const reference = extractPaymentReferenceFromWebhook(payload);
   const context: WebhookContext = {
     bankReference: payload.referenceCode,
     payloadHash: verified.payloadHash,
     amount: payload.transferAmount,
     transferContent: normalizeWebhookTransferContent(payload),
-    orderId: extractOrderIdFromWebhook(payload),
+    orderId: reference.orderId,
+    intentId: reference.intentId,
     now: new Date(input.nowMs ?? Date.now()),
   };
   try {

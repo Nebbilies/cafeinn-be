@@ -1057,8 +1057,10 @@ test("payment migration, null-shift handover, per-source breakdown, and public r
       assert.equal(intent.orderCode, formatOrderCode(order.id));
       assert.equal(intent.amount, 70_000);
       assert.equal(intent.status, "PENDING");
-      assert.equal(intent.transferContent, formatOrderCode(order.id));
-      assert.equal(intent.transferContent, intent.orderCode);
+      assert.equal(
+        intent.transferContent,
+        `${formatOrderCode(order.id)}T${intent.transactionId}`,
+      );
       assert.equal(
         intent.qrPayload,
         buildVietQrPayload({
@@ -1082,7 +1084,7 @@ test("payment migration, null-shift handover, per-source breakdown, and public r
       assert.equal(stored.amount, 70_000);
       assert.equal(stored.receivedInShiftId, fixture.shift.id);
       assert.equal(stored.targetOrderId, order.id);
-      assert.equal(stored.transferContent, formatOrderCode(order.id));
+      assert.equal(stored.transferContent, intent.transferContent);
       assert.equal(stored.requestKey, "qr-intent-0001");
       assert.equal(stored.requestFingerprint?.length, 64);
       assert.equal(stored.expiresAt?.toISOString(), intent.expiresAt);
@@ -1311,7 +1313,7 @@ test("payment migration, null-shift handover, per-source breakdown, and public r
       assert.equal(stored.status, "SUCCEEDED");
       assert.equal(stored.bankReference, "FT_WH_FULL_0001");
       assert.equal(stored.receivedInShiftId, fixture.shift.id);
-      assert.equal(stored.transferContent, intent.orderCode);
+      assert.equal(stored.transferContent, intent.transferContent);
       assert.equal(
         stored.webhookPayloadHash,
         hashWebhookPayload(Buffer.from(raw, "utf8")),
