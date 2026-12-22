@@ -31,6 +31,10 @@ export const paymentOrderId = positiveIntId.transform(Number);
 /** Path identifier of the payment transaction being reconciled. */
 export const paymentTransactionId = positiveIntId.transform(Number);
 
+export const paymentSourcesQuery = z.strictObject({
+  transactionId: paymentTransactionId.optional(),
+});
+
 export type PaymentAllocationSource = {
   orderId?: number;
   eventSurchargeId?: number;
@@ -177,6 +181,17 @@ export const qrIntentOutput = z.strictObject({
   transferContent: z.string(),
   qrPayload: z.string(),
   expiresAt: instant,
+});
+
+export const paymentSourcesWithActivityOutput = paymentSourcesOutput.extend({
+  qrIntent: qrIntentOutput.extend({
+    status: z.enum(["PENDING", "SUCCEEDED", "RECONCILIATION_REQUIRED", "EXPIRED"]),
+  }).nullable(),
+  reconciliationTransactions: z.array(z.strictObject({
+    transactionId: id,
+    method: z.enum(["CASH", "BANK_TRANSFER"]),
+    amount: positiveMoney,
+  })),
 });
 
 export const paymentWebhookOutput = z.strictObject({

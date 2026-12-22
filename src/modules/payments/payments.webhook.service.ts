@@ -23,6 +23,8 @@ import {
   findOrderRoomRentalIds,
   findPendingQrIntentsForOrder,
   findTransactionIdByBankReference,
+  recordQrIntentBankEvidence,
+  updateReconciliationNote,
   type OrderPaymentSourcesRecord,
   type PendingQrIntentCandidate,
 } from "./payments.repository.ts";
@@ -54,17 +56,21 @@ type WebhookContext = {
   now: Date;
 };
 
-class PostConfirmationUpdateError extends Error {
-  readonly orderId: number;
-  readonly intentId: number;
+type RecordedQrTransfer = {
+  orderId: number;
+  intentId: number;
+  shiftId: number;
+};
 
-  constructor(orderId: number, intentId: number, cause: unknown) {
-    super(`Post-confirmation order update failed for intent ${intentId}.`, {
-      cause,
-    });
-    this.orderId = orderId;
-    this.intentId = intentId;
-  }
+type WebhookReceiptResult = PaymentWebhookOutcome | RecordedQrTransfer;
+
+function auditReconciliation(
+  tx: Transaction,
+  transactionId: number,
+  reasonCode: PaymentMismatchReason,
+  amount: number,
+) {
+  return audit(tx, buildPaymentMismatchAudit({ transactionId, reasonCode, amount }));
 }
 
 async function recordWebhookReconciliation(
@@ -86,14 +92,7 @@ async function recordWebhookReconciliation(
     targetOrderId: input.targetOrderId,
     reconciliationNote: truncateReconciliationNote(input.note),
   });
-  await audit(
-    tx,
-    buildPaymentMismatchAudit({
-      transactionId: row.id,
-      reasonCode: input.reasonCode,
-      amount: context.amount,
-    }),
-  );
+  await auditReconciliation(tx, row.id, input.reasonCode, context.amount);
   return "reconciliation";
 }
 
@@ -227,12 +226,10 @@ async function handleMatchedIntentInTransaction(
   orderId: number,
   openShiftId: number | null,
   candidateId: number,
-): Promise<PaymentWebhookOutcome> {
-  const roomRentalIds = await findOrderRoomRentalIds(tx, orderId);
+): Promise<WebhookReceiptResult> {
   const locks = await acquirePaymentLocks(tx, {
     requireShift: false,
     transactionId: candidateId,
-    roomRentalIds,
     orderIds: [orderId],
   });
   const existingRef = await findTransactionIdByBankReference(
@@ -241,8 +238,7 @@ async function handleMatchedIntentInTransaction(
   );
   if (existingRef !== null) return "duplicate";
 
-  const record = await findOrderPaymentSources(tx, orderId);
-  if (record === null) {
+  if (locks.orders.length === 0) {
     return recordWebhookReconciliation(tx, context, {
       receivedInShiftId: openShiftId,
       targetOrderId: null,
@@ -262,58 +258,79 @@ async function handleMatchedIntentInTransaction(
       note: `Pending QR intent #${candidateId} for ${formatOrderCode(orderId)} is no longer available.`,
     });
   }
-  const orderCheck = evaluateOrderMismatchForIntent(
-    orderId,
-    context.amount,
-    record,
-  );
-  if (orderCheck.summary === null) {
-    return recordWebhookReconciliation(tx, context, {
-      receivedInShiftId: openShiftId,
-      targetOrderId: orderId,
-      reasonCode: orderCheck.reasonCode,
-      note: orderCheck.note,
-    });
-  }
+  await recordQrIntentBankEvidence(tx, lockedIntent.id, {
+    receivedInShiftId: openShiftId,
+    bankReference: context.bankReference,
+    webhookPayloadHash: context.payloadHash,
+    reconciliationNote: openShiftId === null
+      ? "No open cashier shift is available to apply this transfer."
+      : "Bank transfer received. Order settlement has not completed.",
+  });
   if (openShiftId === null) {
-    return recordWebhookReconciliation(tx, context, {
-      receivedInShiftId: null,
-      targetOrderId: orderId,
-      reasonCode: "SHIFT_NOT_OPEN",
-      note: `No open cashier shift is available to book ${formatOrderCode(orderId)} (${context.amount} VND); reconcile in the next open shift.`,
-    });
+    await auditReconciliation(tx, lockedIntent.id, "SHIFT_NOT_OPEN", context.amount);
+    return "reconciliation";
   }
-  const receivedInShiftId = openShiftId;
+  return { orderId, intentId: lockedIntent.id, shiftId: openShiftId };
+}
+
+async function flagRecordedTransfer(
+  tx: Transaction,
+  intentId: number,
+  amount: number,
+  reasonCode: PaymentMismatchReason,
+  note: string,
+): Promise<PaymentWebhookOutcome> {
+  await updateReconciliationNote(tx, intentId, truncateReconciliationNote(note));
+  await auditReconciliation(tx, intentId, reasonCode, amount);
+  return "reconciliation";
+}
+
+async function settleRecordedTransfer(
+  tx: Transaction,
+  context: WebhookContext,
+  { orderId, intentId, shiftId }: RecordedQrTransfer,
+): Promise<PaymentWebhookOutcome> {
+  const roomRentalIds = await findOrderRoomRentalIds(tx, orderId);
+  const locks = await acquirePaymentLocks(tx, {
+    requireShift: false,
+    lockOpenShift: true,
+    transactionId: intentId,
+    roomRentalIds,
+    orderIds: [orderId],
+  });
+  if (locks.transaction?.status !== "RECONCILIATION_REQUIRED") return "duplicate";
+  if (locks.shift?.id !== shiftId) {
+    return flagRecordedTransfer(tx, intentId, context.amount, "SHIFT_NOT_OPEN",
+      "The receiving shift closed before order settlement completed.");
+  }
+  const record = await findOrderPaymentSources(tx, orderId);
+  if (record === null) {
+    return flagRecordedTransfer(tx, intentId, context.amount, "ORDER_NOT_FOUND",
+      `Order ${formatOrderCode(orderId)} was not found.`);
+  }
+  const orderCheck = evaluateOrderMismatchForIntent(orderId, context.amount, record);
+  if (orderCheck.summary === null) {
+    return flagRecordedTransfer(tx, intentId, context.amount, orderCheck.reasonCode, orderCheck.note);
+  }
   const allocations = buildWebhookAllocations(
     orderId,
     context.amount,
     orderCheck.summary,
   );
   const fullyPaid = orderCheck.summary.dueAmount - context.amount === 0;
-  try {
-    await confirmQrIntentRow(tx, {
-      intentId: lockedIntent.id,
-      receivedInShiftId,
-      bankReference: context.bankReference,
-      webhookPayloadHash: context.payloadHash,
-      allocations,
-    });
-    await settleOrdersAndAudit(tx, {
-      transactionId: lockedIntent.id,
-      employeeId: null,
-      fullyPaidOrderIds: fullyPaid ? [orderId] : [],
-    });
-  } catch (error) {
-    if (isUniqueConflict(error)) throw error;
-    throw new PostConfirmationUpdateError(orderId, lockedIntent.id, error);
-  }
+  await confirmQrIntentRow(tx, { intentId, receivedInShiftId: shiftId, allocations });
+  await settleOrdersAndAudit(tx, {
+    transactionId: intentId,
+    employeeId: null,
+    fullyPaidOrderIds: fullyPaid ? [orderId] : [],
+  });
   return "confirmed";
 }
 
 async function processIncomingWebhookInTransaction(
   tx: Transaction,
   context: WebhookContext,
-): Promise<PaymentWebhookOutcome> {
+): Promise<WebhookReceiptResult> {
   const existingRef = await findTransactionIdByBankReference(
     tx,
     context.bankReference,
@@ -351,6 +368,7 @@ async function processIncomingWebhookInTransaction(
       activeCandidate.id,
     );
   }
+  await acquirePaymentLocks(tx, { requireShift: false, orderIds: [orderId] });
   const record = await findOrderPaymentSources(tx, orderId);
   if (record === null) {
     return recordWebhookReconciliation(tx, context, {
@@ -386,31 +404,19 @@ async function resolveDuplicateOrRethrow(
   throw error;
 }
 
-async function recordPostConfirmationFailure(
+function flagFailedSettlement(
   context: WebhookContext,
-  error: PostConfirmationUpdateError,
+  { intentId, orderId }: RecordedQrTransfer,
 ): Promise<PaymentWebhookOutcome> {
-  try {
-    return await transaction(async (tx) => {
-      const existing = await findTransactionIdByBankReference(
-        tx,
-        context.bankReference,
-      );
-      if (existing !== null) return "duplicate";
-      const openShift = await lockOpenShiftIfOpen(tx);
-      return recordWebhookReconciliation(tx, context, {
-        receivedInShiftId: openShift?.id ?? null,
-        targetOrderId: error.orderId,
-        reasonCode: "POST_CONFIRMATION_UPDATE_FAILED",
-        note: `Order settlement update failed after matching intent #${error.intentId} for ${formatOrderCode(error.orderId)}.`,
-      });
+  return transaction(async (tx) => {
+    const { transaction: payment } = await acquirePaymentLocks(tx, {
+      requireShift: false,
+      transactionId: intentId,
     });
-  } catch (reconciliationError) {
-    return resolveDuplicateOrRethrow(
-      context.bankReference,
-      reconciliationError,
-    );
-  }
+    if (payment?.status !== "RECONCILIATION_REQUIRED") return "duplicate";
+    return flagRecordedTransfer(tx, intentId, context.amount, "POST_CONFIRMATION_UPDATE_FAILED",
+      `Order settlement update failed for ${formatOrderCode(orderId)}.`);
+  });
 }
 
 /**
@@ -443,19 +449,14 @@ export async function ingestPaymentWebhook(
     intentId: reference.intentId,
     now: new Date(input.nowMs ?? Date.now()),
   };
-  try {
-    const outcome = await transaction((tx) =>
-      processIncomingWebhookInTransaction(tx, context),
-    );
-    return { outcome };
-  } catch (error) {
-    if (error instanceof PostConfirmationUpdateError) {
-      return {
-        outcome: await recordPostConfirmationFailure(context, error),
-      };
-    }
-    return {
-      outcome: await resolveDuplicateOrRethrow(context.bankReference, error),
-    };
-  }
+  // Commit the bank evidence under the order lock before attempting settlement.
+  // Even if settlement rolls back, the cashier sees an unresolved collection.
+  const receipt = await transaction((tx) =>
+    processIncomingWebhookInTransaction(tx, context),
+  ).catch((error: unknown) => resolveDuplicateOrRethrow(context.bankReference, error));
+  if (typeof receipt === "string") return { outcome: receipt };
+  const outcome = await transaction((tx) =>
+    settleRecordedTransfer(tx, context, receipt),
+  ).catch(() => flagFailedSettlement(context, receipt));
+  return { outcome };
 }

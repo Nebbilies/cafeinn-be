@@ -270,6 +270,27 @@ export function findQrIntentByRequestKey(
   });
 }
 
+export function findOrderQrIntent(
+  tx: Transaction,
+  orderId: number,
+  now: Date,
+  transactionId?: number,
+) {
+  return tx.paymentTransaction.findFirst({
+    where: {
+      targetOrderId: orderId,
+      kind: "COLLECTION",
+      method: "BANK_TRANSFER",
+      qrPayload: { not: null },
+      ...(transactionId === undefined
+        ? { status: "PENDING", expiresAt: { gt: now } }
+        : { id: transactionId }),
+    },
+    orderBy: { id: "desc" },
+    select: qrIntentFields,
+  });
+}
+
 export type CreateQrIntentInput = {
   receivedInShiftId: number;
   amount: number;
@@ -411,14 +432,11 @@ export function findPendingQrIntentsForOrder(
 export type ConfirmQrIntentInput = {
   intentId: number;
   receivedInShiftId: number;
-  bankReference: string;
-  webhookPayloadHash: string;
   allocations: Prisma.PaymentAllocationUncheckedCreateWithoutTransactionInput[];
 };
 
 /**
- * Transition a locked pending QR intent to `SUCCEEDED`, stamp its bank
- * reference and payload hash, and attach source allocations atomically.
+ * Settle a locked QR intent whose bank evidence has already been recorded.
  * Preserves `transferContent` so replays of the intent creation return the
  * original VietQR payload unchanged.
  */
@@ -431,11 +449,58 @@ export function confirmQrIntentRow(
     data: {
       status: "SUCCEEDED",
       receivedInShiftId: input.receivedInShiftId,
-      bankReference: input.bankReference,
-      webhookPayloadHash: input.webhookPayloadHash,
+      reconciliationNote: null,
       paymentAllocations: { create: input.allocations },
     },
     select: { id: true, status: true },
+  });
+}
+
+export function recordQrIntentBankEvidence(
+  tx: Transaction,
+  intentId: number,
+  evidence: {
+    receivedInShiftId: number | null;
+    bankReference: string;
+    webhookPayloadHash: string;
+    reconciliationNote: string;
+  },
+) {
+  return tx.paymentTransaction.update({
+    where: { id: intentId },
+    data: { ...evidence, status: "RECONCILIATION_REQUIRED" },
+    select: { id: true },
+  });
+}
+
+export function updateReconciliationNote(tx: Transaction, id: number, note: string) {
+  return tx.paymentTransaction.update({
+    where: { id },
+    data: { reconciliationNote: note },
+    select: { id: true },
+  });
+}
+
+function orderReconciliationFilter(orderId: number) {
+  return {
+    targetOrderId: orderId,
+    kind: "COLLECTION",
+    status: "RECONCILIATION_REQUIRED",
+  } as const;
+}
+
+export function findOrderReconciliationId(tx: Transaction, orderId: number) {
+  return tx.paymentTransaction.findFirst({
+    where: orderReconciliationFilter(orderId),
+    select: { id: true },
+  });
+}
+
+export function listOrderReconciliationTransactions(tx: Transaction, orderId: number) {
+  return tx.paymentTransaction.findMany({
+    where: orderReconciliationFilter(orderId),
+    orderBy: { id: "desc" },
+    select: { id: true, method: true, amount: true },
   });
 }
 

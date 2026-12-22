@@ -863,7 +863,7 @@ test("reconciliationQuery applies pagination defaults, maximum, and rejects unkn
 test("ingestPaymentWebhook records RECONCILIATION_REQUIRED when post-confirmation order update fails", async (context) => {
   context.after(disconnectDatabase);
   const client = getPrisma("mysql://user:password@localhost:3306/unused");
-  const createdReconciliation: Record<string, unknown>[] = [];
+  const intentUpdates: Record<string, unknown>[] = [];
   const audits: Record<string, unknown>[] = [];
   let txCount = 0;
 
@@ -879,7 +879,7 @@ test("ingestPaymentWebhook records RECONCILIATION_REQUIRED when post-confirmatio
             kind: "COLLECTION",
             method: "BANK_TRANSFER",
             amount: 50_000n,
-            status: "PENDING",
+            status: txCount === 1 ? "PENDING" : "RECONCILIATION_REQUIRED",
             targetOrderId: 42n,
             bankReference: null,
             expiresAt: new Date(Date.now() + 60_000),
@@ -916,10 +916,9 @@ test("ingestPaymentWebhook records RECONCILIATION_REQUIRED when post-confirmatio
           receivedInShiftId: 3,
         },
       ],
-      update: async () => ({ id: 77, status: "SUCCEEDED" }),
-      create: async ({ data }: { data: Record<string, unknown> }) => {
-        createdReconciliation.push(data);
-        return { id: 88, status: "RECONCILIATION_REQUIRED" };
+      update: async ({ data }: { data: Record<string, unknown> }) => {
+        intentUpdates.push(data);
+        return { id: 77, status: data.status };
       },
     },
     order: {
@@ -973,17 +972,18 @@ test("ingestPaymentWebhook records RECONCILIATION_REQUIRED when post-confirmatio
     },
   });
   assert.deepEqual(result, { outcome: "reconciliation" });
-  assert.equal(txCount, 2);
-  assert.equal(createdReconciliation.length, 1);
-  assert.equal(createdReconciliation[0].status, "RECONCILIATION_REQUIRED");
-  assert.equal(createdReconciliation[0].bankReference, "FT_POST_FAIL_01");
-  assert.equal(createdReconciliation[0].targetOrderId, 42);
-  assert.equal(createdReconciliation[0].receivedInShiftId, 3);
+  assert.equal(txCount, 3);
+  assert.equal(intentUpdates.length, 3);
+  assert.equal(intentUpdates[0].status, "RECONCILIATION_REQUIRED");
+  assert.equal(intentUpdates[0].bankReference, "FT_POST_FAIL_01");
+  assert.equal(intentUpdates[0].receivedInShiftId, 3);
+  assert.equal(intentUpdates[1].status, "SUCCEEDED");
+  assert.match(String(intentUpdates[2].reconciliationNote), /settlement update failed/);
   assert.equal(audits.length, 1);
   assert.equal(audits[0].action, "PAYMENT_MISMATCH");
   assert.deepEqual(audits[0].details, {
     reasonCode: "POST_CONFIRMATION_UPDATE_FAILED",
-    transactionId: 88,
+    transactionId: 77,
     amount: 50_000,
   });
 });
@@ -1249,7 +1249,7 @@ test("ingestPaymentWebhook routes an expired intent memo to reconciliation inste
   assert.equal(captured.auditDetails?.reasonCode, "INTENT_EXPIRED");
 });
 
-test("ingestPaymentWebhook locks attached room rentals before orders and queues between-shifts matches for reconciliation", async (context) => {
+test("ingestPaymentWebhook locks the intent and order before recording between-shifts matches for reconciliation", async (context) => {
   context.after(disconnectDatabase);
   const client = getPrisma("mysql://user:password@localhost:3306/unused");
   const nowMs = Date.parse("2026-12-22T07:00:00.000Z");
@@ -1302,9 +1302,9 @@ test("ingestPaymentWebhook locks attached room rentals before orders and queues 
           receivedInShiftId: 3,
         },
       ],
-      create: async ({ data }: { data: Record<string, unknown> }) => {
+      update: async ({ data }: { data: Record<string, unknown> }) => {
         captured.reconciliation = data;
-        return { id: 601, status: "RECONCILIATION_REQUIRED" };
+        return { id: 91, status: "RECONCILIATION_REQUIRED" };
       },
     },
     order: {
@@ -1363,9 +1363,9 @@ test("ingestPaymentWebhook locks attached room rentals before orders and queues 
     nowMs,
   });
   assert.deepEqual(result, { outcome: "reconciliation" });
-  const rentalLockIndex = lockQueries.findIndex((q) => q.includes("FROM room_rentals"));
+  const intentLockIndex = lockQueries.findIndex((q) => q.includes("FROM payment_transactions"));
   const orderLockIndex = lockQueries.findIndex((q) => q.includes("FROM orders"));
-  assert.ok(rentalLockIndex >= 0 && orderLockIndex > rentalLockIndex);
+  assert.ok(intentLockIndex >= 0 && orderLockIndex > intentLockIndex);
   assert.equal(captured.reconciliation?.status, "RECONCILIATION_REQUIRED");
   assert.equal(captured.reconciliation?.receivedInShiftId, null);
   assert.equal(captured.auditDetails?.reasonCode, "SHIFT_NOT_OPEN");

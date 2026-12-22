@@ -9,6 +9,7 @@ import {
 import {
   cashCollectionInput,
   paymentOrderId,
+  paymentSourcesQuery,
   paymentTransactionId,
   qrIntentInput,
   reconcilePaymentInput,
@@ -30,11 +31,11 @@ export function paymentOrderRoutes(paymentConfig: PaymentConfig) {
   const router = Router();
 
   router.get("/:orderId/payment-sources", async (req, res) => {
+    const token = requireToken(req);
+    const orderId = paymentOrderId.parse(req.params.orderId);
+    const { transactionId } = paymentSourcesQuery.parse(req.query);
     res.json(
-      await readOrderPaymentSources(
-        requireToken(req),
-        paymentOrderId.parse(req.params.orderId),
-      ),
+      await readOrderPaymentSources(token, orderId, transactionId),
     );
   });
 

@@ -5,7 +5,7 @@ import { MAX_UNSIGNED_INT } from "../src/common/constants/database-limits.consta
 import { disconnectDatabase, getPrisma } from "../src/database/prisma.ts";
 import {
   cashCollectionOutput,
-  paymentSourcesOutput,
+  paymentSourcesWithActivityOutput,
   qrIntentOutput,
   reconciliationListOutput,
   reconciliationResolutionOutput,
@@ -136,6 +136,10 @@ function stubPaymentReadDb(
     paymentAllocation: {
       findMany: async () => allocations,
     },
+    paymentTransaction: {
+      findFirst: async () => null,
+      findMany: async () => [],
+    },
   };
   Object.defineProperty(client, "$transaction", {
     configurable: true,
@@ -152,6 +156,12 @@ test("payment sources endpoint requires a staff session and rejects malformed or
     [{ path: paymentSourcesPath }],
     { cookie: TEST_STAFF_COOKIE },
   );
+  for (const query of ["transactionId=0", "transactionId=1&transactionId=2", "unknown=1"]) {
+    const response = await fetch(`${base}${paymentSourcesPath(1)}?${query}`, {
+      headers: { cookie: TEST_STAFF_COOKIE },
+    });
+    assert.equal(response.status, 400);
+  }
 });
 
 test("payment sources endpoint enforces sales.manage, returns 404 when missing, and returns the breakdown", async (context) => {
@@ -191,7 +201,9 @@ test("payment sources endpoint enforces sales.manage, returns 404 when missing, 
   );
   const response = await fetch(base + paymentSourcesPath(7), { headers });
   assert.equal(response.status, 200);
-  const body = paymentSourcesOutput.parse(await response.json());
+  const body = paymentSourcesWithActivityOutput.parse(await response.json());
+  assert.equal(body.qrIntent, null);
+  assert.deepEqual(body.reconciliationTransactions, []);
   assert.equal(body.orderCode, "DH007");
   assert.equal(body.totalAmount, 70_000);
   assert.equal(body.collectedAmount, 30_000);
@@ -216,7 +228,7 @@ test("OpenAPI documents the payment sources endpoint and its response schema", a
   assert.match(operation.responses["404"].description ?? "", /ORDER_NOT_FOUND/);
   assertZodSchemaMatches(
     operation.responses["200"].content?.["application/json"]?.schema,
-    paymentSourcesOutput,
+    paymentSourcesWithActivityOutput,
   );
   assert.equal((await fetch(`${base}/api-docs/`)).status, 200);
 });
@@ -260,6 +272,7 @@ function stubCashDb(
     ...auth,
     paymentTransaction: {
       findUnique: async () => existing,
+      findFirst: async () => null,
       create: async () => {
         state.creates += 1;
         throw new Error("unexpected write during replay");
@@ -597,6 +610,7 @@ function stubQrIntentDb(
     paymentAllocation: { findMany: async () => [] },
     paymentTransaction: {
       findUnique: async () => existing,
+      findFirst: async () => null,
       create: async ({ data }: { data: Record<string, unknown> }) => {
         state.creates += 1;
         state.createdData = { ...data };

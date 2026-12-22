@@ -16,7 +16,10 @@ import {
   createQrIntentRow,
   findCashCollectionByRequestKey,
   findOrderPaymentSources,
+  findOrderQrIntent,
+  findOrderReconciliationId,
   findQrIntentByRequestKey,
+  listOrderReconciliationTransactions,
   type CashCollectionRow,
   type OrderPaymentSourcesRecord,
   type QrIntentRow,
@@ -67,12 +70,28 @@ export type QrPaymentIntentResult = {
 export function readOrderPaymentSources(
   token: string,
   orderId: number,
-): Promise<PaymentSourcesDto> {
+  transactionId?: number,
+) {
   return transaction(async (tx) => {
     await authorize(tx, token, PAYMENTS_MANAGE_PERMISSION);
     const record = await findOrderPaymentSources(tx, orderId);
     if (record === null) throw new ApiError(404, "ORDER_NOT_FOUND");
-    return summarizePaymentSources(record);
+    const now = new Date();
+    const row = await findOrderQrIntent(tx, orderId, now, transactionId);
+    const intent = row === null ? null : presentQrIntent(row, orderId);
+    const qrIntent = intent?.status === "PENDING" && Date.parse(intent.expiresAt) <= +now
+      ? { ...intent, status: "EXPIRED" as const }
+      : intent;
+    const cases = await listOrderReconciliationTransactions(tx, orderId);
+    return {
+      ...summarizePaymentSources(record),
+      qrIntent,
+      reconciliationTransactions: cases.map(({ id, method, amount }) => ({
+        transactionId: id,
+        method,
+        amount,
+      })),
+    };
   }, "RepeatableRead");
 }
 
@@ -321,6 +340,10 @@ async function loadPayableOrder(
 ): Promise<PaymentSourcesDto> {
   const record = await findOrderPaymentSources(tx, orderId);
   if (record === null) throw new ApiError(404, "ORDER_NOT_FOUND");
+  if (await findOrderReconciliationId(tx, orderId)) {
+    throw new ApiError(409, "PAYMENT_RECONCILIATION_REQUIRED",
+      "This order has a collection awaiting reconciliation.");
+  }
   return validateOrderPayable(record, orderId);
 }
 

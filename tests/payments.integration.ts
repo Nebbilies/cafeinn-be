@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createConnection } from "mariadb";
 import { createApp } from "../src/app.ts";
 import { disconnectDatabase, getPrisma } from "../src/database/prisma.ts";
 import { transaction, type Transaction } from "../src/database/transaction.ts";
@@ -9,7 +10,7 @@ import {
 } from "../src/modules/payments/payments.public.ts";
 import {
   cashCollectionOutput,
-  paymentSourcesOutput,
+  paymentSourcesWithActivityOutput,
   qrIntentOutput,
   reconciliationListOutput,
   reconciliationResolutionOutput,
@@ -55,6 +56,7 @@ import {
   withClosedShift,
 } from "./support/orders-fixture.ts";
 import { paymentsTestDatabaseUrl } from "./support/payments-test-database.ts";
+import { withRollbackTrigger } from "./support/rollback-trigger.ts";
 
 // Explicit runner only; never executed by the ordinary offline *.test.ts suite.
 process.env.DATABASE_URL = paymentsTestDatabaseUrl(
@@ -510,7 +512,7 @@ test("payment migration, null-shift handover, per-source breakdown, and public r
         cashierSession.cookie,
       );
       assert.equal(ok.status, 200);
-      const breakdown = paymentSourcesOutput.parse(ok.body);
+      const breakdown = paymentSourcesWithActivityOutput.parse(ok.body);
       assert.equal(breakdown.totalAmount, 195_000);
       assert.equal(breakdown.collectedAmount, 115_000);
       assert.equal(breakdown.refundedAmount, 15_000);
@@ -1129,7 +1131,8 @@ test("payment migration, null-shift handover, per-source breakdown, and public r
       assert.equal(explicit.status, 201);
       const explicitIntent = qrIntentOutput.parse(explicit.body);
       assert.equal(explicitIntent.amount, 20_000);
-      assert.equal(intent.transferContent, explicitIntent.transferContent);
+      assert.notEqual(intent.transferContent, explicitIntent.transferContent);
+      assert.notEqual(intent.qrPayload, explicitIntent.qrPayload);
       const explicitReplay = await postQrIntent(base, cashierSession.cookie, order.id, {
         requestKey: "qr-intent-0002",
         amount: 20_000,
@@ -1158,6 +1161,16 @@ test("payment migration, null-shift handover, per-source breakdown, and public r
         await db.paymentAllocation.count({ where: { orderId: order.id } }),
         allocationsBefore,
       );
+      const sourcesPath = `/api/v1/orders/${order.id}/payment-sources`;
+      const latest = await requestJson(base, "GET", sourcesPath, cashierSession.cookie);
+      assert.deepEqual(paymentSourcesWithActivityOutput.parse(latest.body).qrIntent, explicitIntent);
+      await db.paymentTransaction.update({
+        where: { id: explicitIntent.transactionId },
+        data: { expiresAt: new Date(Date.now() - 60_000) },
+      });
+      const tracked = await requestJson(base, "GET",
+        `${sourcesPath}?transactionId=${explicitIntent.transactionId}`, cashierSession.cookie);
+      assert.equal(paymentSourcesWithActivityOutput.parse(tracked.body).qrIntent?.status, "EXPIRED");
     },
   );
 
@@ -1754,6 +1767,116 @@ test("payment migration, null-shift handover, per-source breakdown, and public r
     ORDERS_STAFF_PASSWORD,
   );
 
+  await context.test("a received transfer blocks new collections even when order settlement fails", async () => {
+    const { order } = await seedOrderLine(db, {
+      shiftId: fixture.shift.id,
+      menuItemId: fixture.menuItem.id,
+      quantity: 1,
+      unitPrice: 60_000,
+    });
+    const created = await postQrIntent(base, cashierSession.cookie, order.id, {
+      requestKey: "qr-settlement-failure",
+    });
+    assert.equal(created.status, 201);
+    const intent = qrIntentOutput.parse(created.body);
+    const webhook = webhookBody({
+      referenceCode: "FT_SETTLEMENT_FAILURE",
+      transferAmount: 60_000,
+      content: intent.transferContent,
+    });
+    const url = new URL(paymentsTestDatabaseUrl(process.env.PAYMENTS_TEST_DATABASE_URL));
+    const connection = await createConnection({
+      host: url.hostname,
+      port: Number(url.port),
+      user: decodeURIComponent(url.username),
+      password: decodeURIComponent(url.password),
+      database: url.pathname.slice(1),
+    });
+    let signalSettling!: () => void;
+    let releaseSettlement!: () => void;
+    const settling = new Promise<void>((resolve) => { signalSettling = resolve; });
+    const proceed = new Promise<void>((resolve) => { releaseSettlement = resolve; });
+    let lockCount = 0;
+    function arm(tx: Transaction): Transaction {
+      return new Proxy(tx, {
+        get(target, key, receiver) {
+          if (key !== "$queryRaw") return Reflect.get(target, key, receiver);
+          return async (
+            query: TemplateStringsArray | { sql: string; values: unknown[] },
+            ...values: unknown[]
+          ) => {
+            const sql = "sql" in query ? query.sql : query.join("?");
+            const parameters = "sql" in query ? query.values : values;
+            const result = await target.$queryRaw(query as TemplateStringsArray, ...values);
+            if (sql.includes("FROM payment_transactions") && /\bFOR\s+UPDATE\b/i.test(sql)
+              && parameters.includes(intent.transactionId)) {
+              lockCount += 1;
+              if (lockCount === 2) {
+                signalSettling();
+                await proceed;
+              }
+            }
+            return result;
+          };
+        },
+      });
+    }
+    const charge = () => postCash(base, cashierSession.cookie, order.id,
+      cashBody(60_000, 60_000, [{ orderId: order.id, amount: 60_000 }], "cash-after-bank-transfer"));
+    await withRollbackTrigger(connection, async () => {
+      await withArmedTransactions(arm, async () => {
+        const worker = postSignedWebhook(base, webhook);
+        try {
+          await waitForLockPoint(settling, worker, "recorded QR settlement");
+          const competingCash = await charge();
+          assert.equal(competingCash.status, 409);
+          assert.equal(competingCash.body.error.code, "PAYMENT_RECONCILIATION_REQUIRED");
+        } finally {
+          releaseSettlement();
+          await Promise.allSettled([worker]);
+        }
+        assert.equal((await worker).status, 200);
+      });
+    }, "PAYMENT_CONFIRMED");
+
+    const sourcesPath = `/api/v1/orders/${order.id}/payment-sources?transactionId=${intent.transactionId}`;
+    const open = await requestJson(base, "GET", sourcesPath, cashierSession.cookie);
+    const pending = paymentSourcesWithActivityOutput.parse(open.body);
+    assert.equal(pending.status, "OPEN");
+    assert.equal(pending.dueAmount, 60_000);
+    assert.equal(pending.qrIntent?.status, "RECONCILIATION_REQUIRED");
+    assert.deepEqual(pending.reconciliationTransactions, [
+      { transactionId: intent.transactionId, method: "BANK_TRANSFER", amount: 60_000 },
+    ]);
+    assert.equal((await charge()).body.error.code, "PAYMENT_RECONCILIATION_REQUIRED");
+    const newQr = await postQrIntent(base, cashierSession.cookie, order.id, {
+      requestKey: "qr-after-bank-transfer",
+    });
+    assert.equal(newQr.status, 409);
+    assert.equal(newQr.body.error.code, "PAYMENT_RECONCILIATION_REQUIRED");
+    assert.equal((await postSignedWebhook(base, webhook)).status, 200);
+    const mismatch = await readPaymentMismatchAudit(intent.transactionId);
+    assert.equal((mismatch.details as { reasonCode: string }).reasonCode, "POST_CONFIRMATION_UPDATE_FAILED");
+
+    const resolution = await postReconcile(base, approverSession.cookie, intent.transactionId, {
+      reconciliationNote: "Bank transfer verified",
+      allocations: [{ orderId: order.id, amount: 60_000 }],
+    });
+    assert.equal(resolution.status, 200);
+    const settled = await requestJson(base, "GET", sourcesPath, cashierSession.cookie);
+    const paid = paymentSourcesWithActivityOutput.parse(settled.body);
+    assert.equal(paid.status, "PAID");
+    assert.equal(paid.dueAmount, 0);
+    assert.equal(paid.qrIntent?.status, "SUCCEEDED");
+    assert.deepEqual(paid.reconciliationTransactions, []);
+    assert.equal(await db.paymentAllocation.count({ where: { orderId: order.id } }), 1);
+    assert.equal(await db.auditLog.count({ where: {
+      action: "PAYMENT_CONFIRMED",
+      entityType: "PaymentTransaction",
+      entityKey: { path: "$.id", equals: intent.transactionId },
+    } }), 1);
+  });
+
   await context.test(
     "reconciliation queue paginates RECONCILIATION_REQUIRED cases in a stable RepeatableRead snapshot",
     async () => {
@@ -2146,7 +2269,7 @@ test("payment migration, null-shift handover, per-source breakdown, and public r
         cashierSession.cookie,
       );
       assert.equal(sources.status, 200);
-      const breakdown = paymentSourcesOutput.parse(sources.body);
+      const breakdown = paymentSourcesWithActivityOutput.parse(sources.body);
       assert.equal(breakdown.status, "OPEN");
       assert.equal(breakdown.sources.items.dueAmount, 30_000);
       assert.equal(breakdown.sources.eventSurcharges[0].dueAmount, 0);

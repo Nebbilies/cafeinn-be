@@ -8,7 +8,7 @@ import { sePayWebhookRequestSchema } from "../modules/payments/payment-webhook.t
 import {
   cashCollectionInput,
   cashCollectionOutput,
-  paymentSourcesOutput,
+  paymentSourcesWithActivityOutput,
   paymentWebhookOutput,
   qrIntentInput,
   qrIntentOutput,
@@ -59,7 +59,8 @@ export const paymentPaths = {
         `Returns an order's payable breakdown in integer VND across item money, each attached event surcharge, ` +
         `and each attached room rental charge, together with confirmed (SUCCEEDED COLLECTION) allocations, ` +
         `completed refunds, and remaining due per source. Completed refunds are reported separately and never ` +
-        `re-open a settled source's due amount. All amounts share one RepeatableRead snapshot and nothing is written. ` +
+        `re-open a settled source's due amount. Also returns collections awaiting reconciliation and the newest ` +
+        `unexpired pending QR, or the specified QR's status, including EXPIRED. The response shares one RepeatableRead snapshot. ` +
         `Requires ${PAYMENTS_MANAGE_PERMISSION}.`,
       parameters: [
         {
@@ -69,14 +70,21 @@ export const paymentPaths = {
           description: "Positive 32-bit identifier of the order.",
           schema: { type: "integer", minimum: 1, maximum: MAX_SIGNED_INT },
         },
+        {
+          in: "query",
+          name: "transactionId",
+          required: false,
+          description: "Optional QR transaction to track. A transaction outside this order returns a null QR.",
+          schema: { type: "integer", minimum: 1, maximum: MAX_SIGNED_INT },
+        },
       ],
       responses: {
         "200": {
           description: "Per-source payable breakdown for the order in integer VND.",
-          content: jsonContent(paymentSourcesOutput),
+          content: jsonContent(paymentSourcesWithActivityOutput),
         },
         ...errorResponses([400, 401, 403, 404, 500], {
-          400: "INVALID_INPUT. The order identifier is not a positive 32-bit integer.",
+          400: "INVALID_INPUT. An identifier or query parameter is invalid.",
           401: "SESSION_REQUIRED. Missing or expired staff session.",
           403: `FORBIDDEN requires ${PAYMENTS_MANAGE_PERMISSION}.`,
           404: "ORDER_NOT_FOUND. No order has the requested identifier.",
@@ -128,7 +136,7 @@ export const paymentPaths = {
           401: "SESSION_REQUIRED. Missing or expired staff session.",
           403: `ORIGIN_REJECTED on a foreign origin, or FORBIDDEN without ${PAYMENTS_MANAGE_PERMISSION}.`,
           404: "ORDER_NOT_FOUND. No order has the requested identifier.",
-          409: "SHIFT_NOT_OPEN, ORDER_CANCELLED, ORDER_ALREADY_PAID, PAYMENT_EXCEEDS_DUE (allocation exceeds a source's remaining due), or PAYMENT_REQUEST_CONFLICT (requestKey reused with a different payload).",
+          409: "SHIFT_NOT_OPEN, ORDER_CANCELLED, ORDER_ALREADY_PAID, PAYMENT_RECONCILIATION_REQUIRED (a collection awaits reconciliation), PAYMENT_EXCEEDS_DUE (allocation exceeds a source's remaining due), or PAYMENT_REQUEST_CONFLICT (requestKey reused with a different payload).",
           500: "INTERNAL_ERROR. Details are withheld.",
         }),
       },
@@ -143,7 +151,7 @@ export const paymentPaths = {
         `Creates a PENDING COLLECTION/BANK_TRANSFER transaction with a dynamic EMVCo NAPAS 247 VietQR payload ` +
         `for one order in integer VND. When \`amount\` is omitted the intent covers the order's remaining due; ` +
         `an explicit positive \`amount\` must not exceed that due. The intent records the current open shift, ` +
-        `the order code as transfer content, and an expiry of \`PAYMENT_QR_TTL_SECONDS\` from creation. ` +
+        `transfer content identifying the order and intent, and an expiry of \`PAYMENT_QR_TTL_SECONDS\` from creation. ` +
         `It never marks the order PAID and never writes payment allocations. ` +
         `Requires an open cashier shift, a non-cancelled unpaid order, and configured VietQR bank BIN and ` +
         `account number; missing or invalid QR configuration returns 503 PAYMENT_QR_UNAVAILABLE. ` +
@@ -166,7 +174,7 @@ export const paymentPaths = {
       responses: {
         "200": {
           description:
-            "Replayed pending QR payment intent for an existing requestKey and identical payload.",
+            "Replayed QR payment intent for an existing requestKey and identical payload, with its current status.",
           content: jsonContent(qrIntentOutput),
         },
         "201": {
@@ -179,7 +187,7 @@ export const paymentPaths = {
           401: "SESSION_REQUIRED. Missing or expired staff session.",
           403: `ORIGIN_REJECTED on a foreign origin, or FORBIDDEN without ${PAYMENTS_MANAGE_PERMISSION}.`,
           404: "ORDER_NOT_FOUND. No order has the requested identifier.",
-          409: "SHIFT_NOT_OPEN, ORDER_CANCELLED, ORDER_ALREADY_PAID, PAYMENT_EXCEEDS_DUE (explicit amount exceeds remaining due), or PAYMENT_REQUEST_CONFLICT (requestKey reused with a different payload or payment flow).",
+          409: "SHIFT_NOT_OPEN, ORDER_CANCELLED, ORDER_ALREADY_PAID, PAYMENT_RECONCILIATION_REQUIRED (a collection awaits reconciliation), PAYMENT_EXCEEDS_DUE (explicit amount exceeds remaining due), or PAYMENT_REQUEST_CONFLICT (requestKey reused with a different payload or payment flow).",
           500: "INTERNAL_ERROR. Details are withheld.",
           503: "PAYMENT_QR_UNAVAILABLE. VietQR bank BIN or account number is not configured validly.",
         }),
@@ -197,9 +205,9 @@ export const paymentPaths = {
         `Mounted outside browser origin checks with a 64 KiB raw JSON body limit. ` +
         `Non-incoming transfers (\`transferType !== "in"\`) are ignored with 200 \`{"success": true}\` and no writes, before \`referenceCode\` and \`transferAmount\` are validated. ` +
         `Duplicate \`referenceCode\` deliveries are idempotent no-ops returning 200 \`{"success": true}\`. ` +
-        `Exact matches against an active PENDING bank-transfer intent confirm the transaction into the open cashier shift, allocate across remaining unpaid order sources, ` +
+        `Exact matches against an active PENDING bank-transfer intent first store bank evidence on that intent, then settle it in the open cashier shift, allocate across remaining unpaid order sources, ` +
         `mark the order PAID when all sources settle, and record a \`PAYMENT_CONFIRMED\` audit row without releasing tables, rooms, or items. ` +
-        `Any unmatched, mismatched, expired, no-open-shift, already-paid, cancelled, or unapplied transfer is recorded as \`RECONCILIATION_REQUIRED\` ` +
+        `Unmatched, mismatched, expired, no-open-shift, already-paid, cancelled, or unapplied transfers remain \`RECONCILIATION_REQUIRED\` ` +
         `with a \`PAYMENT_MISMATCH\` audit row and still returns 200 \`{"success": true}\` so the processor stops retrying.`,
       requestBody: {
         required: true,
