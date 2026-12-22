@@ -1,0 +1,73 @@
+import type { Transaction } from "../../database/transaction.ts";
+import type { PaymentMethod } from "../../generated/prisma/enums.ts";
+import {
+  findConfirmedCollectionRowById,
+  listConfirmedCollectionRowsForOrder,
+  type ConfirmedCollectionRow,
+} from "./payments.repository.ts";
+
+export type ConfirmedCollectionAllocation = {
+  id: number;
+  amount: number;
+  orderId: number | null;
+  eventSurchargeId: number | null;
+  roomRentalId: number | null;
+};
+
+export type ConfirmedCollectionRecord = {
+  id: number;
+  receivedInShiftId: number;
+  method: PaymentMethod;
+  amount: number;
+  cashTendered: number | null;
+  transferContent: string | null;
+  bankReference: string | null;
+  createdAt: Date;
+  allocations: ConfirmedCollectionAllocation[];
+};
+
+function toConfirmedCollectionRecord(
+  row: ConfirmedCollectionRow,
+): ConfirmedCollectionRecord {
+  if (row.receivedInShiftId === null) {
+    throw new Error(
+      `Confirmed collection transaction ${row.id} is missing receivedInShiftId.`,
+    );
+  }
+  return {
+    id: row.id,
+    receivedInShiftId: row.receivedInShiftId,
+    method: row.method,
+    amount: row.amount,
+    cashTendered: row.cashTendered,
+    transferContent: row.transferContent,
+    bankReference: row.bankReference,
+    createdAt: row.createdAt,
+    allocations: row.paymentAllocations,
+  };
+}
+
+/**
+ * Narrow read seam for receipt issuance and customer display: load one
+ * `SUCCEEDED` `COLLECTION` transaction with its allocations.
+ */
+export async function findConfirmedCollectionById(
+  tx: Transaction,
+  transactionId: number,
+): Promise<ConfirmedCollectionRecord | null> {
+  const row = await findConfirmedCollectionRowById(tx, transactionId);
+  return row === null ? null : toConfirmedCollectionRecord(row);
+}
+
+/**
+ * Narrow read seam for receipt issuance and customer display: list every
+ * `SUCCEEDED` `COLLECTION` transaction allocated to an order or its attached
+ * event surcharges and room rentals, ordered oldest first.
+ */
+export async function listConfirmedCollectionsForOrder(
+  tx: Transaction,
+  orderId: number,
+): Promise<ConfirmedCollectionRecord[]> {
+  const rows = await listConfirmedCollectionRowsForOrder(tx, orderId);
+  return rows.map(toConfirmedCollectionRecord);
+}

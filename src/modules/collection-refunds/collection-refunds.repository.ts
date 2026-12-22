@@ -22,8 +22,16 @@ export type Movement = {
 
 const settledOrderIdsSchema = JSON.stringify({
   type: 'array',
-  items: { type: 'integer', minimum: 1, maximum: MAX_SIGNED_INT },
+  items: {
+    type: 'number',
+    multipleOf: 1,
+    minimum: 1,
+    maximum: MAX_SIGNED_INT,
+  },
 });
+// MariaDB rejects a parameterized schema argument for JSON_SCHEMA_VALID, so
+// inline this trusted constant as a literal for both MySQL and MariaDB.
+const settledOrderIdsSchemaLiteral = `'${settledOrderIdsSchema.replaceAll("'", "''")}'`;
 
 function movementScope(filters: CollectionFilters, shiftIds?: readonly number[]) {
   const end = new Date(filters.to);
@@ -88,12 +96,12 @@ function movementScope(filters: CollectionFilters, shiftIds?: readonly number[])
       WHERE r.status = 'COMPLETED' AND (r.created_at < ${end} OR k.first_effective_at < ${end})
     ), settlement_evidence AS (
       SELECT order_id, occurred_at, first_effective_at, recorded_at, valid_source, settled_orders,
-             COALESCE(JSON_SCHEMA_VALID(${settledOrderIdsSchema}, settled_orders), 0) AS valid_settled_orders
+             COALESCE(JSON_SCHEMA_VALID(${Prisma.raw(settledOrderIdsSchemaLiteral)}, settled_orders), 0) AS valid_settled_orders
       FROM collections WHERE order_id IS NOT NULL
     ), settlement AS (
       SELECT order_id,
         MIN(CASE WHEN valid_source = 1 AND valid_settled_orders = 1
-                   AND JSON_CONTAINS(settled_orders, CAST(order_id AS JSON)) = 1
+                   AND JSON_CONTAINS(settled_orders, CAST(order_id AS CHAR)) = 1
                  THEN occurred_at END) AS settled_at,
         MIN(CASE WHEN occurred_at IS NULL OR valid_source = 0 OR valid_settled_orders = 0
                  THEN COALESCE(occurred_at, first_effective_at, recorded_at) END) AS unknown_since

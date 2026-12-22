@@ -1,6 +1,6 @@
 import { createApp } from "./app.ts";
 import { loadEnvironment } from "./config/load-env.ts";
-import { readEnvironment } from "./config/env.ts";
+import { readEnvironment, paymentConfigFromEnvironment } from "./config/env.ts";
 import { createLogger } from "./common/logger.ts";
 import { disconnectDatabase } from "./database/prisma.ts";
 import { startDatabaseWorkers } from "./server-workers.ts";
@@ -19,6 +19,7 @@ try {
       staffPerMinute: environment.ROOM_AVAILABILITY_STAFF_RATE_LIMIT_PER_MINUTE,
     },
     roomBookingHorizonDays: environment.ROOM_BOOKING_HORIZON_DAYS,
+    paymentConfig: paymentConfigFromEnvironment(environment),
   }).listen(environment.PORT, () => {
     logger.info({ port: environment.PORT }, "API listening");
     stopDatabaseWorkers = startDatabaseWorkers(environment.DATABASE_URL, (message) => {

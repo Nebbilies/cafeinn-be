@@ -17,6 +17,8 @@ import {
   DEFAULT_ROOM_AVAILABILITY_STAFF_RATE_LIMIT,
   DEFAULT_ROOM_BOOKING_HORIZON_DAYS,
   localPortalOrigin,
+  resolvePaymentConfig,
+  type PaymentConfig,
 } from "./config/env.ts";
 import {
   programsRoutes,
@@ -53,6 +55,11 @@ import {
 import { ROOM_BOOKING_BODY_LIMIT_BYTES } from "./modules/bookings/bookings.online.constants.ts";
 import { preparationRoutes } from "./modules/preparation-queue/preparation-queue.routes.ts";
 import { orderRoutes } from "./modules/orders/orders.routes.ts";
+import {
+  paymentOrderRoutes,
+  paymentRoutes,
+  paymentWebhookRoutes,
+} from "./modules/payments/payments.routes.ts";
 import { rentalRoutes } from "./modules/rentals/rentals.routes.ts";
 import { shiftRoutes } from "./modules/shifts/shifts.routes.ts";
 import {
@@ -134,6 +141,7 @@ export function createApp({
   bookingMailer,
   roomAvailabilityRateLimits = defaultRoomAvailabilityRateLimits,
   roomBookingHorizonDays = DEFAULT_ROOM_BOOKING_HORIZON_DAYS,
+  paymentConfig,
 }: {
   corsOrigin?: string;
   trustedProxyIp?: string;
@@ -141,7 +149,9 @@ export function createApp({
   bookingMailer?: BookingMailer;
   roomAvailabilityRateLimits?: RoomAvailabilityRateLimits;
   roomBookingHorizonDays?: number;
+  paymentConfig?: Partial<PaymentConfig>;
 } = {}) {
+  const resolvedPaymentConfig = resolvePaymentConfig(paymentConfig);
   const { roomRoutes, publicRoomRoutes } = createRoomRoutes({
     ...roomAvailabilityRateLimits,
     bookingHorizonDays: roomBookingHorizonDays,
@@ -223,6 +233,10 @@ export function createApp({
   );
   app.use("/api/v1", healthRoutes);
   app.use(
+    "/api/v1/webhooks/payments",
+    paymentWebhookRoutes(resolvedPaymentConfig),
+  );
+  app.use(
     [
       "/api/v1/auth",
       "/api/v1/employees",
@@ -243,6 +257,7 @@ export function createApp({
       "/api/v1/room-rentals",
       "/api/v1/preparation-queue",
       "/api/v1/orders",
+      "/api/v1/payments",
       "/api/v1/shifts",
     ],
     trustedWrites(new Set([staffOrigin])),
@@ -294,7 +309,9 @@ export function createApp({
   app.use("/api/v1/bookings", bookingRoutes());
   app.use("/api/v1/room-rentals", rentalRoutes);
   app.use("/api/v1/preparation-queue", preparationRoutes);
+  app.use("/api/v1/orders", paymentOrderRoutes(resolvedPaymentConfig));
   app.use("/api/v1/orders", orderRoutes);
+  app.use("/api/v1/payments", paymentRoutes());
   app.use("/api/v1/shifts", shiftRoutes);
   app.use((_request, response) => {
     response

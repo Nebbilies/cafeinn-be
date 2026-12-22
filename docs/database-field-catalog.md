@@ -468,14 +468,21 @@ Source: `GIAO_DICH`.
 | Source field | SQL column | Prisma field | Native type | Nullable | Keys/reference | Default/update |
 | --- | --- | --- | --- | --- | --- | --- |
 | ma_giao_dich | id | id | INT | No | PK | autoincrement() |
-| ma_ca | received_in_shift_id | receivedInShiftId | INT | No | FK -> cashier_shifts | Explicit input |
+| ma_ca | received_in_shift_id | receivedInShiftId | INT | Yes | FK -> cashier_shifts | NULL (non-null required for SUCCEEDED) |
 | loai | kind | kind | ENUM(COLLECTION,REFUND) | No | - | Explicit input |
 | phuong_thuc | method | method | ENUM(CASH,BANK_TRANSFER) | No | - | Explicit input |
 | so_tien | amount | amount | INT UNSIGNED | No | - | Explicit input |
-| trang_thai | status | status | ENUM(PENDING,SUCCEEDED,RECONCILIATION_REQUIRED) | No | - | Explicit input |
+| trang_thai | status | status | ENUM(PENDING,SUCCEEDED,RECONCILIATION_REQUIRED) | No | INDEX | Explicit input |
 | tien_khach_dua | cash_tendered | cashTendered | INT UNSIGNED | Yes | - | NULL |
 | noi_dung | transfer_content | transferContent | VARCHAR(255) | Yes | - | NULL |
 | ma_tham_chieu_ngan_hang | bank_reference | bankReference | VARCHAR(50) | Yes | UNIQUE | NULL |
+| (added) | request_key | requestKey | VARCHAR(128) | Yes | UNIQUE | NULL |
+| (added) | request_fingerprint | requestFingerprint | VARCHAR(64) | Yes | - | NULL |
+| (added) | target_order_id | targetOrderId | INT | Yes | FK -> orders, INDEX | NULL |
+| (added) | expires_at | expiresAt | TIMESTAMP(3) | Yes | - | NULL |
+| (added) | qr_payload | qrPayload | VARCHAR(512) | Yes | - | NULL |
+| (added) | webhook_payload_hash | webhookPayloadHash | CHAR(64) | Yes | - | NULL |
+| (added) | reconciliation_note | reconciliationNote | VARCHAR(255) | Yes | - | NULL |
 | ngay_tao | created_at | createdAt | TIMESTAMP(3) | No | - | now() |
 | (added) | updated_at | updatedAt | TIMESTAMP(3) | No | - | now(); Prisma @updatedAt |
 
@@ -773,7 +780,7 @@ All source payload identifiers must use the English fields above. For example RO
 
 CHECK constraints, opaque identifier collations, and `v_payment_allocation_orders` are authored in the migration. They are not recreated by a plain Prisma schema diff. See the design and verification report for mutation, source-tracing and soft-delete semantics.
 
-The migration explicitly selects InnoDB. Binary `utf8mb4_bin` comparison applies to `auth_sessions.id`, both invitation tokens, `verification_codes.code_hash`, `employees.password_hash`, and `payment_transactions.bank_reference`. Their source lengths and nullability remain unchanged; ordinary text retains `utf8mb4_unicode_ci`.
+The migration explicitly selects InnoDB. Binary `utf8mb4_bin` comparison applies to `auth_sessions.id`, both invitation tokens, `verification_codes.code_hash`, `employees.password_hash`, `payment_transactions.bank_reference`, `payment_transactions.request_key`, `payment_transactions.webhook_payload_hash`, and `order_idempotency_keys.request_key`. Ordinary text retains `utf8mb4_unicode_ci`.
 
 ## Program management extension (2026-11-24)
 

@@ -29,6 +29,7 @@
     "test:tables:db": "node --test tests/tables.integration.ts",
     "test:shifts:db": "node --test tests/shifts.integration.ts",
     "test:orders:db": "node --test tests/orders.integration.ts",
+    "test:payments:db": "node --test tests/payments.integration.ts",
     "db:validate": "prisma validate",
     "db:generate": "prisma generate"
   },

@@ -24,6 +24,7 @@ import {
 } from "./orders.summary.ts";
 
 export { formatOrderCode } from "../../common/utils/order-code.ts";
+export { lockOrderRow, lockOrderRows } from "./orders.repository.ts";
 export {
   summarizeOrderAmounts,
   type OrderAllocation,

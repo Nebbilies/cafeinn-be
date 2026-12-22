@@ -1,5 +1,5 @@
 import type { OrderStatus } from "../../generated/prisma/enums.ts";
-import type { Prisma } from "../../generated/prisma/client.ts";
+import { Prisma } from "../../generated/prisma/client.ts";
 import type { Transaction } from "../../database/transaction.ts";
 import type { OrderAmountSources } from "./orders.summary.ts";
 
@@ -171,6 +171,18 @@ export async function lockOrderRow(
   >`SELECT id, status FROM orders WHERE id = ${orderId} FOR UPDATE`;
   if (row === undefined) return null;
   return { id: Number(row.id), status: row.status };
+}
+
+/** Lock multiple order rows in ascending ID order in one statement to avoid deadlocks. */
+export async function lockOrderRows(
+  tx: Transaction,
+  orderIds: readonly number[],
+): Promise<{ id: number; status: OrderStatus }[]> {
+  if (orderIds.length === 0) return [];
+  const rows = await tx.$queryRaw<{ id: number | bigint; status: OrderStatus }[]>(
+    Prisma.sql`SELECT id, status FROM orders WHERE id IN (${Prisma.join([...orderIds])}) ORDER BY id ASC FOR UPDATE`,
+  );
+  return rows.map((row) => ({ id: Number(row.id), status: row.status }));
 }
 
 export function updateOrderTotal(

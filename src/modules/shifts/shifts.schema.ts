@@ -175,7 +175,7 @@ const pendingRefundRequest = z.strictObject({
 const pendingReconciliationTransaction = z.strictObject({
   id: z.int(),
   sourceShiftId: z.int().nullable().optional(),
-  receivedInShiftId: z.int(),
+  receivedInShiftId: z.int().nullable(),
   kind: z.enum(["COLLECTION", "REFUND"]),
   method: z.enum(["CASH", "BANK_TRANSFER"]),
   amount: z.int().nonnegative(),

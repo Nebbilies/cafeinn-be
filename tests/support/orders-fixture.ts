@@ -227,6 +227,7 @@ export async function seedOrderLine(
     menuItemId: number;
     quantity: number;
     unitPrice: number;
+    status?: "OPEN" | "PAID" | "CANCELLED";
     preparedQuantity?: number;
     cancelledQuantity?: number;
     notes?: string;
@@ -234,6 +235,7 @@ export async function seedOrderLine(
 ) {
   const order = await seedOrder(db, {
     shiftId: input.shiftId,
+    status: input.status,
     totalAmount:
       (input.quantity - (input.cancelledQuantity ?? 0)) * input.unitPrice,
   });

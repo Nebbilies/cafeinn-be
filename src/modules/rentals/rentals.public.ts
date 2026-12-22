@@ -12,7 +12,10 @@ import {
   type RentalContext,
 } from "./rentals.repository.ts";
 
-export { RENTAL_TRANSFER_EDGES_CTE } from "./rentals.repository.ts";
+export {
+  lockRentalRowsOrdered as lockRoomRentalRows,
+  RENTAL_TRANSFER_EDGES_CTE,
+} from "./rentals.repository.ts";
 
 /** An active rental together with every rental in its transfer chain. */
 export type LockedActiveRental = RentalContext & { chainIds: number[] };
