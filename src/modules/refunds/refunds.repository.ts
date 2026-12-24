@@ -72,6 +72,18 @@ function toStoredItemCancellation(
   };
 }
 
+function toOrderItemState(row: LockedOrderItemRow): OrderItemState {
+  return {
+    id: Number(row.id),
+    orderId: Number(row.orderId),
+    menuItemId: Number(row.menuItemId),
+    quantity: Number(row.quantity),
+    preparedQuantity: Number(row.preparedQuantity),
+    cancelledQuantity: Number(row.cancelledQuantity),
+    unitPrice: Number(row.unitPrice),
+  };
+}
+
 /** Lock one order item belonging to the order; callers already hold the order row lock. */
 export async function lockOrderItemRow(
   tx: Transaction,
@@ -89,16 +101,30 @@ export async function lockOrderItemRow(
     FROM order_items
     WHERE id = ${orderItemId} AND order_id = ${orderId}
     FOR UPDATE`;
-  if (row === undefined) return null;
-  return {
-    id: Number(row.id),
-    orderId: Number(row.orderId),
-    menuItemId: Number(row.menuItemId),
-    quantity: Number(row.quantity),
-    preparedQuantity: Number(row.preparedQuantity),
-    cancelledQuantity: Number(row.cancelledQuantity),
-    unitPrice: Number(row.unitPrice),
-  };
+  return row === undefined ? null : toOrderItemState(row);
+}
+
+/**
+ * Lock every order item of one order in ascending ID order; callers already
+ * hold the order row lock, preserving the order -> order_items lock order.
+ */
+export async function lockOrderItemsForOrder(
+  tx: Transaction,
+  orderId: number,
+): Promise<OrderItemState[]> {
+  const rows = await tx.$queryRaw<LockedOrderItemRow[]>`
+    SELECT id,
+           order_id AS orderId,
+           menu_item_id AS menuItemId,
+           quantity,
+           prepared_quantity AS preparedQuantity,
+           cancelled_quantity AS cancelledQuantity,
+           unit_price AS unitPrice
+    FROM order_items
+    WHERE order_id = ${orderId}
+    ORDER BY id ASC
+    FOR UPDATE`;
+  return rows.map(toOrderItemState);
 }
 
 export function findOrderItem(
@@ -275,17 +301,6 @@ export function findRefundRequestDetailById(
     where: { id },
     select: refundRequestDetailSelect,
   });
-}
-
-export async function findRefundRequestAllocationId(
-  tx: Transaction,
-  id: number,
-): Promise<number | null> {
-  const row = await tx.refundRequest.findUnique({
-    where: { id },
-    select: { allocationId: true },
-  });
-  return row?.allocationId ?? null;
 }
 
 export function findRefundRequestExecutionMeta(

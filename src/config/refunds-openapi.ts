@@ -110,7 +110,9 @@ export const refundPaths = {
         `has succeeded ORDER_ITEMS collections and net item collected money exceeds the post-cancellation items amount, ` +
         `PENDING_APPROVAL refund requests are created oldest-first up to the cancelled line value with returnedItems and ` +
         `requestedById, auditing REFUND_REQUESTED without altering or deleting the original collection ledger. When remaining ` +
-        `uncancelled items still cover collected money, no refund request is created. Repeating the same requestKey with the ` +
+        `uncancelled items still cover collected money, no refund request is created. When the cancellation leaves an OPEN ` +
+        `order with collected money and every payable source settled, the order transitions to PAID so an explicit table ` +
+        `release can proceed. Repeating the same requestKey with the ` +
         `same order, item, quantity, and reason returns the original cancellation and its auto-created refundRequests with 200 ` +
         `replayed true; reusing the key for another payload answers 409 ITEM_CANCELLATION_REQUEST_CONFLICT. Requires ${CANCELLATIONS_MANAGE_PERMISSION}.`,
       parameters: [
@@ -150,12 +152,16 @@ export const refundPaths = {
       summary: "Cancel an uncollected open order",
       description:
         `Cancels an entire OPEN order that has no succeeded collection on the order or its attached event surcharges or ` +
-        `room rentals. The order row is locked FOR UPDATE, the trimmed reason is mandatory, the status transitions to ` +
-        `CANCELLED, and a RECORD_UPDATED audit entry records the before/after status and reason. Already cancelled ` +
-        `orders answer 409 ORDER_CANCELLED; orders with any succeeded collection answer 409 ORDER_HAS_COLLECTIONS and must ` +
-        `use refund requests; a non-OPEN order without collections answers 409 ORDER_NOT_OPEN. Cancellation itself never ` +
-        `releases a dining table, ends a study-room rental, or closes a cashier shift; because the order is no longer OPEN, ` +
-        `a subsequent explicit table release succeeds. Requires ${CANCELLATIONS_MANAGE_PERMISSION}.`,
+        `room rentals, no attached unpaid surcharge or room charge, and no prepared order items. The order row is locked ` +
+        `FOR UPDATE, then its order items are locked in ascending ID order; attached surcharge or room charges answer ` +
+        `409 ORDER_HAS_NON_ITEM_CHARGES, prepared items answer 409 ORDER_HAS_PREPARED_ITEMS, and every remaining unserved ` +
+        `item has cancelledQuantity set to quantity with an ItemCancellationRequest row recorded before the order total is ` +
+        `recalculated. The trimmed reason is mandatory, the status transitions to CANCELLED, and a RECORD_UPDATED audit ` +
+        `entry records the before/after status and reason. Already cancelled orders answer 409 ORDER_CANCELLED; orders with ` +
+        `any succeeded collection answer 409 ORDER_HAS_COLLECTIONS and must use refund requests; a non-OPEN order without ` +
+        `collections answers 409 ORDER_NOT_OPEN. Cancellation itself never releases a dining table, ends a study-room ` +
+        `rental, or closes a cashier shift; because the order is no longer OPEN, a subsequent explicit table release ` +
+        `succeeds. Requires ${CANCELLATIONS_MANAGE_PERMISSION}.`,
       parameters: [pathId("orderId", "Positive 32-bit identifier of the order.")],
       requestBody: {
         required: true,
@@ -171,7 +177,7 @@ export const refundPaths = {
           401: "SESSION_REQUIRED. Missing or expired staff session.",
           403: `ORIGIN_REJECTED on a foreign origin, or FORBIDDEN without ${CANCELLATIONS_MANAGE_PERMISSION}.`,
           404: "ORDER_NOT_FOUND. No order has the requested identifier.",
-          409: "ORDER_CANCELLED when the order is already cancelled, ORDER_HAS_COLLECTIONS when any succeeded collection exists on the order or its charges, or ORDER_NOT_OPEN when the order is not OPEN.",
+          409: "ORDER_CANCELLED when the order is already cancelled, ORDER_HAS_COLLECTIONS when any succeeded collection exists on the order or its charges, ORDER_NOT_OPEN when the order is not OPEN, ORDER_HAS_NON_ITEM_CHARGES when an unpaid surcharge or room charge is attached, or ORDER_HAS_PREPARED_ITEMS when any item has preparedQuantity greater than zero.",
           500: "INTERNAL_ERROR. Details are withheld.",
         }),
       },
@@ -362,8 +368,9 @@ export const refundPaths = {
         `refund ledger seam. On outcome SUCCEEDED (requiring a unique trimmed bankReference up to 50 characters), marks ` +
         `the transaction SUCCEEDED, transitions the request to COMPLETED, and writes REFUND_COMPLETED with transactionId, ` +
         `amount, returnedItems, and a unique revenueImpact DEDUCTION key in the same transaction. On outcome FAILED ` +
-        `(requiring a non-empty trimmed reason up to 255 characters), marks the transaction RETURNED and sets the request ` +
-        `FAILED while keeping the reservation intact until an approver explicitly rejects it with ${REFUNDS_APPROVE_PERMISSION}. ` +
+        `(requiring a non-empty trimmed reason up to 255 characters), marks the transaction RETURNED, sets the request ` +
+        `FAILED, and writes a RECORD_UPDATED audit entry with the reason, transactionId, and before/after status while ` +
+        `keeping the reservation intact until an approver explicitly rejects it with ${REFUNDS_APPROVE_PERMISSION}. ` +
         `Repeated identical reconcile calls replay idempotently with replayed true. Completing a refund never releases event ` +
         `attendance, deletes or re-opens a rental, or re-opens a settled source's dueAmount. Requires ${REFUNDS_APPROVE_PERMISSION}.`,
       parameters: [

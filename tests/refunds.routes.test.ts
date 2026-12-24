@@ -444,6 +444,8 @@ test("OpenAPI documents cancellation and refund endpoints, schemas, and error co
     "ORDER_CANCELLED",
     "ORDER_HAS_COLLECTIONS",
     "ORDER_NOT_OPEN",
+    "ORDER_HAS_NON_ITEM_CHARGES",
+    "ORDER_HAS_PREPARED_ITEMS",
   ]);
   assertZodSchemaMatches(
     orderOperation.responses["200"].content?.["application/json"]?.schema,

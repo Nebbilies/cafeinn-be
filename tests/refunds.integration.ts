@@ -101,7 +101,12 @@ async function runSynchronizedRetryPair<T extends { replayed: boolean }>(
 }
 
 async function refundAudits(
-  action: "REFUND_REQUESTED" | "REFUND_APPROVED" | "REFUND_REJECTED" | "REFUND_COMPLETED",
+  action:
+    | "REFUND_REQUESTED"
+    | "REFUND_APPROVED"
+    | "REFUND_REJECTED"
+    | "REFUND_COMPLETED"
+    | "RECORD_UPDATED",
   refundId: number,
 ) {
   const rows = await db.auditLog.findMany({
@@ -420,6 +425,225 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
     assert.equal(released.status, 204);
     const releasedTable = await db.diningTable.findUniqueOrThrow({ where: { id: table.id } });
     assert.equal(releasedTable.occupancy, "VACANT");
+  });
+
+  await context.test("settles a partially paid dine-in order when cancelling the remaining unpaid item and allows explicit table release", async () => {
+    const table = await seedDiningTable(db, { areaId: base.area.id, code: "C2" });
+    await db.diningTable.update({
+      where: { id: table.id },
+      data: { occupancy: "OCCUPIED" },
+    });
+    const order = await seedOrder(db, {
+      shiftId: base.shift.id,
+      diningTableId: table.id,
+      totalAmount: 50_000,
+    });
+    await seedOrderItem(db, {
+      orderId: order.id,
+      menuItemId: base.menuItem.id,
+      quantity: 1,
+      unitPrice: 25_000,
+      preparedQuantity: 1,
+    });
+    const unpaidLine = await seedOrderItem(db, {
+      orderId: order.id,
+      menuItemId: base.menuItem.id,
+      quantity: 1,
+      unitPrice: 25_000,
+    });
+    await seedCollection(db, {
+      shiftId: base.shift.id,
+      amount: 25_000,
+      allocations: [{ orderId: order.id, amount: 25_000 }],
+    });
+
+    const blocked = await requestJson(
+      server,
+      "POST",
+      `/api/v1/tables/${table.id}/release`,
+      cashier.cookie,
+    );
+    assert.equal(blocked.status, 409);
+    assert.equal(blocked.body.error.code, "TABLE_HAS_OPEN_ORDER");
+
+    const cancelled = await requestJson(
+      server,
+      "POST",
+      itemCancellationPath(order.id, unpaidLine.id),
+      cashier.cookie,
+      { quantity: 1, reason: "Unpaid item removed", requestKey: "partial-settle-1" },
+    );
+    assert.equal(cancelled.status, 201);
+    const result = itemCancellationOutput.parse(cancelled.body);
+    assert.equal(result.order.status, "PAID");
+    assert.equal(result.order.totalAmount, 25_000);
+    assert.equal(result.order.paidAmount, 25_000);
+    assert.equal(result.order.dueAmount, 0);
+
+    const storedOrder = await db.order.findUniqueOrThrow({ where: { id: order.id } });
+    assert.equal(storedOrder.status, "PAID");
+    assert.equal(storedOrder.totalAmount, 25_000);
+
+    const released = await requestJson(
+      server,
+      "POST",
+      `/api/v1/tables/${table.id}/release`,
+      cashier.cookie,
+    );
+    assert.equal(released.status, 204);
+    const storedTable = await db.diningTable.findUniqueOrThrow({ where: { id: table.id } });
+    assert.equal(storedTable.occupancy, "VACANT");
+  });
+
+  await context.test("refuses whole-order cancellation when an unpaid surcharge or finalized room charge is attached", async () => {
+    const surchargeOrder = await seedOrder(db, {
+      shiftId: base.shift.id,
+      totalAmount: 30_000,
+    });
+    const surcharge = await seedEventSurcharge(db, {
+      areaId: base.area.id,
+      orderId: surchargeOrder.id,
+      amount: 30_000,
+    });
+    const surchargeCancel = await requestJson(
+      server,
+      "POST",
+      orderCancelPath(surchargeOrder.id),
+      cashier.cookie,
+      { reason: "Has unpaid surcharge" },
+    );
+    assert.equal(surchargeCancel.status, 409);
+    assert.equal(surchargeCancel.body.error.code, "ORDER_HAS_NON_ITEM_CHARGES");
+    const storedSurchargeOrder = await db.order.findUniqueOrThrow({
+      where: { id: surchargeOrder.id },
+    });
+    assert.equal(storedSurchargeOrder.status, "OPEN");
+    assert.equal(storedSurchargeOrder.totalAmount, 30_000);
+    assert.equal((await orderUpdatedAudits(surchargeOrder.id)).length, 0);
+    assert.equal(
+      await db.itemCancellationRequest.count({ where: { orderItem: { orderId: surchargeOrder.id } } }),
+      0,
+    );
+    assert.equal((await db.eventSurcharge.findUniqueOrThrow({ where: { id: surcharge.id } })).amount, 30_000);
+
+    const rental = await seedRental(db, {
+      roomId: base.room.id,
+      checkedInAt: POS_NOON,
+      checkedOutAt: addHours(POS_NOON, 1),
+      amount: 50_000,
+    });
+    const roomOrder = await seedOrder(db, {
+      shiftId: base.shift.id,
+      roomRentalId: rental.id,
+      totalAmount: 50_000,
+    });
+    await linkRentalToOrder(db, rental.id, roomOrder.id);
+    const roomCancel = await requestJson(
+      server,
+      "POST",
+      orderCancelPath(roomOrder.id),
+      cashier.cookie,
+      { reason: "Has finalized room charge" },
+    );
+    assert.equal(roomCancel.status, 409);
+    assert.equal(roomCancel.body.error.code, "ORDER_HAS_NON_ITEM_CHARGES");
+    assert.equal((await db.order.findUniqueOrThrow({ where: { id: roomOrder.id } })).status, "OPEN");
+    const storedRental = await db.roomRental.findUniqueOrThrow({ where: { id: rental.id } });
+    assert.equal(storedRental.amount, 50_000);
+    assert.equal(storedRental.roomChargeOrderId, roomOrder.id);
+    assert.equal((await orderUpdatedAudits(roomOrder.id)).length, 0);
+  });
+
+  await context.test("refuses whole-order cancellation when any item is prepared", async () => {
+    const order = await seedOrder(db, {
+      shiftId: base.shift.id,
+      totalAmount: 50_000,
+    });
+    const preparedLine = await seedOrderItem(db, {
+      orderId: order.id,
+      menuItemId: base.menuItem.id,
+      quantity: 2,
+      unitPrice: 25_000,
+      preparedQuantity: 1,
+    });
+    const refused = await requestJson(
+      server,
+      "POST",
+      orderCancelPath(order.id),
+      cashier.cookie,
+      { reason: "Prepared item present" },
+    );
+    assert.equal(refused.status, 409);
+    assert.equal(refused.body.error.code, "ORDER_HAS_PREPARED_ITEMS");
+    const storedOrder = await db.order.findUniqueOrThrow({ where: { id: order.id } });
+    assert.equal(storedOrder.status, "OPEN");
+    assert.equal(storedOrder.totalAmount, 50_000);
+    const storedLine = await db.orderItem.findUniqueOrThrow({ where: { id: preparedLine.id } });
+    assert.equal(storedLine.cancelledQuantity, 0);
+    assert.equal(
+      await db.itemCancellationRequest.count({ where: { orderItemId: preparedLine.id } }),
+      0,
+    );
+    assert.equal((await orderUpdatedAudits(order.id)).length, 0);
+  });
+
+  await context.test("cancelling an unpaid order zeros out unserved items, records cancellations, and clears the preparation queue", async () => {
+    const order = await seedOrder(db, {
+      shiftId: base.shift.id,
+      totalAmount: 70_000,
+    });
+    const firstLine = await seedOrderItem(db, {
+      orderId: order.id,
+      menuItemId: base.menuItem.id,
+      quantity: 2,
+      unitPrice: 20_000,
+    });
+    const secondLine = await seedOrderItem(db, {
+      orderId: order.id,
+      menuItemId: base.menuItem.id,
+      quantity: 1,
+      unitPrice: 30_000,
+    });
+    assert.equal(await pendingUnitsForOrder(order.id, cashier.cookie, server), 3);
+
+    const cancelled = await requestJson(
+      server,
+      "POST",
+      orderCancelPath(order.id),
+      cashier.cookie,
+      { reason: "Guest abandoned order" },
+    );
+    assert.equal(cancelled.status, 200);
+    assert.equal(orderCancellationOutput.parse(cancelled.body).status, "CANCELLED");
+
+    const storedOrder = await db.order.findUniqueOrThrow({ where: { id: order.id } });
+    assert.equal(storedOrder.status, "CANCELLED");
+    assert.equal(storedOrder.totalAmount, 0);
+    for (const line of [firstLine, secondLine]) {
+      const storedLine = await db.orderItem.findUniqueOrThrow({ where: { id: line.id } });
+      assert.equal(storedLine.cancelledQuantity, storedLine.quantity);
+    }
+    const requests = await db.itemCancellationRequest.findMany({
+      where: { orderItem: { orderId: order.id } },
+      orderBy: { orderItemId: "asc" },
+    });
+    assert.equal(requests.length, 2);
+    assert.deepEqual(
+      requests.map((row) => ({ orderItemId: row.orderItemId, quantity: row.quantity })),
+      [
+        { orderItemId: firstLine.id, quantity: firstLine.quantity },
+        { orderItemId: secondLine.id, quantity: secondLine.quantity },
+      ],
+    );
+    for (const row of requests) {
+      assert.equal(row.employeeId, staff.cashier.id);
+      assert.equal(row.reason, "Guest abandoned order");
+      assert.equal(row.requestKey, null);
+    }
+    assert.equal(await pendingUnitsForOrder(order.id, cashier.cookie, server), 0);
+    const audits = await orderUpdatedAudits(order.id);
+    assert.equal(audits.length, 1);
+    assert.equal(audits[0]!.employeeId, staff.cashier.id);
   });
 
   await context.test("cancels a study-room order without ending the active rental", async () => {
@@ -1502,6 +1726,17 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
     assert.equal(failBody.balance.reservedRefundAmount, 50_000);
     assert.equal(failBody.balance.refundableAmount, 0);
     assert.equal((await refundAudits("REFUND_COMPLETED", secondReq.id)).length, 0);
+    const failedAudits = await refundAudits("RECORD_UPDATED", secondReq.id);
+    assert.equal(failedAudits.length, 1);
+    const failedAudit = failedAudits[0]!;
+    assert.equal(failedAudit.employeeId, refundStaff.manager.id);
+    assert.deepEqual(auditDetails(failedAudit), {
+      refundRequestId: secondReq.id,
+      transactionId: failBody.refundTransaction.id,
+      reason: "Beneficiary account closed",
+      before: { status: "APPROVED" },
+      after: { status: "FAILED" },
+    });
 
     // Repeated reconcile FAILED replays idempotently; execute or SUCCEEDED is refused.
     const failReplayRes = await requestJson(server, "POST", refundReconcilePath(secondReq.id), approver.cookie, {
@@ -1510,6 +1745,7 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
     });
     assert.equal(failReplayRes.status, 200);
     assert.equal(refundExecutionOutput.parse(failReplayRes.body).replayed, true);
+    assert.equal((await refundAudits("RECORD_UPDATED", secondReq.id)).length, 1);
 
     const execAfterFail = await requestJson(server, "POST", refundExecutePath(secondReq.id), requester.cookie, {});
     assert.equal(execAfterFail.status, 409);

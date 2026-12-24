@@ -33,6 +33,7 @@ export {
   type RefundTransactionRow,
 } from "./payments.refund-ledger.ts";
 export {
+  findRefundRequestAllocationId,
   lockRefundRequestRow,
   resolveOriginalOrderId,
   type LockedRefundRequest,
@@ -129,7 +130,11 @@ export function sumConfirmedSourceCollections(
 export async function readOrderPaymentDueSummary(
   tx: Transaction,
   orderId: number,
-): Promise<{ totalDue: number; allSourcesSettled: boolean } | null> {
+): Promise<{
+  totalDue: number;
+  paidAmount: number;
+  allSourcesSettled: boolean;
+} | null> {
   const record = await findOrderPaymentSources(tx, orderId);
   if (record === null) return null;
   const summary = summarizePaymentSources(record);
@@ -139,5 +144,9 @@ export async function readOrderPaymentDueSummary(
       (surcharge) => surcharge.dueAmount === 0,
     ) &&
     summary.sources.roomRentals.every((rental) => rental.dueAmount === 0);
-  return { totalDue: summary.dueAmount, allSourcesSettled };
+  return {
+    totalDue: summary.dueAmount,
+    paidAmount: summary.collectedAmount,
+    allSourcesSettled,
+  };
 }

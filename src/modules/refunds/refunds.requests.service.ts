@@ -8,6 +8,7 @@ import { transaction, type Transaction } from "../../database/transaction.ts";
 import { authorize, authorizeAnyOf } from "../auth/auth.service.ts";
 import { formatOrderCode } from "../orders/orders.public.ts";
 import {
+  findRefundRequestAllocationId,
   getAllocationRefundBalance,
   getAllocationRefundBalances,
   lockAllocationForRefund,
@@ -25,7 +26,6 @@ import {
 import {
   createRefundRequest,
   findOrderItemsByIds,
-  findRefundRequestAllocationId,
   findRefundRequestByRequestKey,
   findRefundRequestDetailById,
   findRefundRequestsPage,

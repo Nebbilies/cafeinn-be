@@ -6,6 +6,7 @@ import { transaction, type Transaction } from "../../database/transaction.ts";
 import { authorize } from "../auth/auth.service.ts";
 import {
   lockOrderRow,
+  markOrderPaid,
   readOrderAmountSummary,
   recalculateOrderTotal,
   type RecalculatedOrder,
@@ -14,6 +15,7 @@ import {
   listConfirmedCollectionsForOrder,
   listOrderItemCollectionLockMeta,
   lockOrderItemRefundBalances,
+  readOrderPaymentDueSummary,
   type RefundBalanceBreakdown,
 } from "../payments/payments.public.ts";
 import {
@@ -31,6 +33,7 @@ import {
   findOrderItem,
   findRefundRequestsByKeyPrefix,
   lockOrderItemRow,
+  lockOrderItemsForOrder,
   markOrderCancelled,
   updateOrderItemCancelledQuantity,
   type OrderItemState,
@@ -254,6 +257,18 @@ async function persistItemCancellation(
     newCancelledQuantity,
   );
   const recalculated = await recalculateOrderTotal(tx, orderId);
+  let orderSummary = recalculated;
+  if (recalculated.status === "OPEN") {
+    const dueSummary = await readOrderPaymentDueSummary(tx, orderId);
+    if (
+      dueSummary !== null &&
+      dueSummary.paidAmount > 0 &&
+      dueSummary.allSourcesSettled
+    ) {
+      await markOrderPaid(tx, orderId);
+      orderSummary = { ...recalculated, status: "PAID" };
+    }
+  }
   const cancelledValue = input.quantity * item.unitPrice;
   const netItemCollected = itemBalances.reduce(
     (total, balance) => total + balance.refundableAmount,
@@ -303,7 +318,7 @@ async function persistItemCancellation(
   return presentItemCancellationResult(
     cancellation,
     updatedItem,
-    recalculated,
+    orderSummary,
     refundRequests,
     false,
   );
@@ -473,6 +488,34 @@ export function cancelOrder(
     if (order.status !== "OPEN") {
       throw new ApiError(409, "ORDER_NOT_OPEN");
     }
+    const summary = await readOrderAmountSummary(tx, orderId);
+    if (summary.surchargeAmount > 0 || summary.roomCharge > 0) {
+      throw new ApiError(
+        409,
+        "ORDER_HAS_NON_ITEM_CHARGES",
+        "Orders with attached surcharge or room charges must be adjusted through their own flows.",
+      );
+    }
+    const items = await lockOrderItemsForOrder(tx, orderId);
+    if (items.some((item) => item.preparedQuantity > 0)) {
+      throw new ApiError(
+        409,
+        "ORDER_HAS_PREPARED_ITEMS",
+        "Orders with prepared items cannot be cancelled as a whole order.",
+      );
+    }
+    for (const item of items) {
+      const remainingQuantity = item.quantity - item.cancelledQuantity;
+      if (remainingQuantity <= 0) continue;
+      await updateOrderItemCancelledQuantity(tx, item.id, item.quantity); // NOSONAR: sequential writes share one Prisma transaction connection.
+      await createItemCancellationRequest(tx, { // NOSONAR: sequential writes share one Prisma transaction connection.
+        orderItemId: item.id,
+        employeeId: actor.id,
+        quantity: remainingQuantity,
+        reason: input.reason,
+      });
+    }
+    await recalculateOrderTotal(tx, orderId);
     const updated = await markOrderCancelled(tx, orderId);
     await audit(tx, {
       action: "RECORD_UPDATED",

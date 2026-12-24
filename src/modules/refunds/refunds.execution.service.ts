@@ -275,6 +275,20 @@ export function reconcileRefundRequest(
         refundTransaction: refundTx,
         actorEmployeeId: actor.id,
       });
+    } else {
+      await audit(tx, {
+        action: "RECORD_UPDATED",
+        entityType: REFUND_REQUEST_ENTITY_TYPE,
+        entityKey: { id },
+        employeeId: actor.id,
+        details: {
+          refundRequestId: id,
+          transactionId: refundTx.id,
+          reason: input.reason,
+          before: { status: "APPROVED" },
+          after: { status: "FAILED" },
+        },
+      });
     }
     return buildExecutionOutput(tx, detail, refundTx, false);
   });
