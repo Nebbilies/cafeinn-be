@@ -174,6 +174,12 @@ enum RefundStatus {
   FAILED
 }
 
+enum ChargeAdjustmentStatus {
+  PENDING_APPROVAL
+  APPROVED
+  REJECTED
+}
+
 enum ExpenseCategory {
   F
   H1
@@ -293,9 +299,13 @@ model Employee {
   cashierShifts  CashierShift[]  @relation("CashierShift_employeeId")
   shiftCashMovements ShiftCashMovement[] @relation("ShiftCashMovement_employeeId")
   employeeRoles  EmployeeRole[]  @relation("EmployeeRole_employeeId")
-  auditLogs      AuditLog[]      @relation("AuditLog_employeeId")
-  authSessions   AuthSession[]   @relation("AuthSession_employeeId")
-  refundRequests RefundRequest[] @relation("RefundRequest_reviewerId")
+  auditLogs                         AuditLog[]                @relation("AuditLog_employeeId")
+  authSessions                      AuthSession[]             @relation("AuthSession_employeeId")
+  itemCancellationRequests          ItemCancellationRequest[] @relation("ItemCancellationRequest_employeeId")
+  requestedRefundRequests           RefundRequest[]           @relation("RefundRequest_requestedById")
+  refundRequests                    RefundRequest[]           @relation("RefundRequest_reviewerId")
+  requestedChargeAdjustmentRequests ChargeAdjustmentRequest[] @relation("ChargeAdjustmentRequest_requestedById")
+  reviewedChargeAdjustmentRequests  ChargeAdjustmentRequest[] @relation("ChargeAdjustmentRequest_reviewerId")
 
   @@map("employees")
 }
@@ -807,9 +817,10 @@ model EventSurcharge {
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamp(3)
   updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamp(3)
 
-  checkIn            EventCheckIn        @relation("EventSurcharge_checkInId", fields: [checkInId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  order              Order?              @relation("EventSurcharge_orderId", fields: [orderId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  paymentAllocations PaymentAllocation[] @relation("PaymentAllocation_eventSurchargeId")
+  checkIn                  EventCheckIn              @relation("EventSurcharge_checkInId", fields: [checkInId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  order                    Order?                    @relation("EventSurcharge_orderId", fields: [orderId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  paymentAllocations       PaymentAllocation[]       @relation("PaymentAllocation_eventSurchargeId")
+  chargeAdjustmentRequests ChargeAdjustmentRequest[] @relation("ChargeAdjustmentRequest_eventSurchargeId")
 
   @@index([orderId])
   @@map("event_surcharges")
@@ -838,8 +849,9 @@ model RoomRental {
   orders             Order[]             @relation("Order_roomRentalId")
   roomBooking        RoomBooking?        @relation("RoomRental_roomBookingId", fields: [roomBookingId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   room               StudyRoom           @relation("RoomRental_roomId", fields: [roomId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  roomChargeOrder    Order?              @relation("RoomRental_roomChargeOrderId", fields: [roomChargeOrderId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  paymentAllocations PaymentAllocation[] @relation("PaymentAllocation_roomRentalId")
+  roomChargeOrder          Order?                    @relation("RoomRental_roomChargeOrderId", fields: [roomChargeOrderId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  paymentAllocations       PaymentAllocation[]       @relation("PaymentAllocation_roomRentalId")
+  chargeAdjustmentRequests ChargeAdjustmentRequest[] @relation("ChargeAdjustmentRequest_roomRentalId")
 
   @@index([roomBookingId])
   @@index([roomChargeOrderId])
@@ -983,15 +995,20 @@ model Receipt {
 
 /// Source ERD: YEU_CAU_HUY
 model ItemCancellationRequest {
-  id          Int      @id @default(autoincrement()) @db.Int
-  orderItemId Int      @map("order_item_id") @db.Int
-  quantity    Int      @db.UnsignedSmallInt
-  reason      String   @db.VarChar(255)
-  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamp(3)
+  id                 Int      @id @default(autoincrement()) @db.Int
+  orderItemId        Int      @map("order_item_id") @db.Int
+  employeeId         Int?     @map("employee_id") @db.Int
+  quantity           Int      @db.UnsignedSmallInt
+  reason             String   @db.VarChar(255)
+  requestKey         String?  @unique @map("request_key") @db.VarChar(128)
+  requestFingerprint String?  @map("request_fingerprint") @db.VarChar(64)
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamp(3)
 
   orderItem OrderItem @relation("ItemCancellationRequest_orderItemId", fields: [orderItemId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  employee  Employee? @relation("ItemCancellationRequest_employeeId", fields: [employeeId], references: [id], onDelete: Restrict, onUpdate: Restrict)
 
   @@index([orderItemId])
+  @@index([employeeId])
   @@map("item_cancellation_requests")
 }
 
@@ -1002,6 +1019,10 @@ model RefundRequest {
   amount              Int          @db.UnsignedInt
   reason              String       @db.VarChar(255)
   status              RefundStatus
+  requestedById       Int?         @map("requested_by_id") @db.Int
+  requestKey          String?      @unique @map("request_key") @db.VarChar(128)
+  requestFingerprint  String?      @map("request_fingerprint") @db.VarChar(64)
+  returnedItems       Json?        @map("returned_items") @db.Json
   createdAt           DateTime     @default(now()) @map("created_at") @db.Timestamp(3)
   reviewerId          Int?         @map("reviewer_id") @db.Int
   approvalBasis       String?      @map("approval_basis") @db.VarChar(255)
@@ -1010,12 +1031,43 @@ model RefundRequest {
   updatedAt           DateTime     @default(now()) @updatedAt @map("updated_at") @db.Timestamp(3)
 
   allocation        PaymentAllocation   @relation("RefundRequest_allocationId", fields: [allocationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  requestedBy       Employee?           @relation("RefundRequest_requestedById", fields: [requestedById], references: [id], onDelete: Restrict, onUpdate: Restrict)
   reviewer          Employee?           @relation("RefundRequest_reviewerId", fields: [reviewerId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   refundTransaction PaymentTransaction? @relation("RefundRequest_refundTransactionId", fields: [refundTransactionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
 
   @@index([allocationId])
+  @@index([requestedById])
   @@index([reviewerId])
   @@map("refund_requests")
+}
+
+/// Approval-gated pre-collection waiver or discount on an event surcharge or finalized room rental charge.
+model ChargeAdjustmentRequest {
+  id                 Int                    @id @default(autoincrement()) @db.Int
+  eventSurchargeId   Int?                   @map("event_surcharge_id") @db.Int
+  roomRentalId       Int?                   @map("room_rental_id") @db.Int
+  reductionAmount    Int                    @map("reduction_amount") @db.UnsignedInt
+  reason             String                 @db.VarChar(255)
+  status             ChargeAdjustmentStatus
+  requestedById      Int                    @map("requested_by_id") @db.Int
+  reviewerId         Int?                   @map("reviewer_id") @db.Int
+  approvalBasis      String?                @map("approval_basis") @db.VarChar(255)
+  reviewedAt         DateTime?              @map("reviewed_at") @db.Timestamp(3)
+  requestKey         String?                @unique @map("request_key") @db.VarChar(128)
+  requestFingerprint String?                @map("request_fingerprint") @db.VarChar(64)
+  createdAt          DateTime               @default(now()) @map("created_at") @db.Timestamp(3)
+  updatedAt          DateTime               @default(now()) @updatedAt @map("updated_at") @db.Timestamp(3)
+
+  eventSurcharge EventSurcharge? @relation("ChargeAdjustmentRequest_eventSurchargeId", fields: [eventSurchargeId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  roomRental     RoomRental?     @relation("ChargeAdjustmentRequest_roomRentalId", fields: [roomRentalId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  requestedBy    Employee        @relation("ChargeAdjustmentRequest_requestedById", fields: [requestedById], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  reviewer       Employee?       @relation("ChargeAdjustmentRequest_reviewerId", fields: [reviewerId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([eventSurchargeId])
+  @@index([roomRentalId])
+  @@index([requestedById])
+  @@index([reviewerId])
+  @@map("charge_adjustment_requests")
 }
 
 /// Source ERD: CA_QUAY

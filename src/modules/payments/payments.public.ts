@@ -6,6 +6,23 @@ import {
   type ConfirmedCollectionRow,
 } from "./payments.repository.ts";
 
+export { REFUND_RESERVING_STATUSES } from "./payments.constants.ts";
+export {
+  createRefundTransactionForRequest,
+  finalizePendingBankRefundTransaction,
+  getAllocationRefundBalance,
+  lockAllocationForRefund,
+  type CreateRefundTransactionInput,
+  type CreateRefundTransactionResult,
+  type FinalizePendingBankRefundInput,
+  type FinalizePendingBankRefundResult,
+  type LockAllocationForRefundInput,
+  type LockedAllocationForRefund,
+  type PaymentAllocationSourceKind,
+  type RefundBalanceBreakdown,
+  type RefundTransactionRow,
+} from "./payments.refund-ledger.ts";
+
 export type ConfirmedCollectionAllocation = {
   id: number;
   amount: number;

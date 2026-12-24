@@ -314,6 +314,15 @@ Migration `202612170001_cashier_shift_open` is additive. It leaves every existin
 
 Opening a shift stores its non-negative adjustment in the existing signed `opening_cash_adjustment` column. That column is the non-revenue record of the adjustment; no `shift_cash_movements` row is written at open, so expected cash cannot count the same adjustment twice.
 
+## Cancellation, refund idempotency, and charge adjustment extension (2026-12-24)
+
+Migration `202612240002_refund_idempotency_and_charge_adjustments` is additive and preserves all existing cancellation, refund, allocation, surcharge, and rental rows.
+
+- `item_cancellation_requests` gains nullable `employee_id` (`FK -> employees`, `RESTRICT`, indexed), binary-collated unique `request_key` (`VARCHAR(128) COLLATE utf8mb4_bin`), and nullable `request_fingerprint` (`VARCHAR(64)`) so legacy rows remain valid while new cancellations are attributed and idempotent.
+- `refund_requests` gains nullable `requested_by_id` (`FK -> employees`, `RESTRICT`, indexed), binary-collated unique `request_key` (`VARCHAR(128) COLLATE utf8mb4_bin`), nullable `request_fingerprint` (`VARCHAR(64)`), and nullable `returned_items` (`JSON`) so item-return quantities persist across approval and execution in later shifts.
+- `charge_adjustment_requests` stores approval-gated pre-collection waivers and discounts on either one `event_surcharges` row or one `room_rentals` row. All foreign keys use `RESTRICT`. Named CHECK constraints enforce exclusive single-source targeting (`chk_charge_adjustment_requests_source`), strictly positive `reduction_amount` (`chk_charge_adjustment_requests_reduction`), non-blank `reason` (`chk_charge_adjustment_requests_reason`), and complete review metadata once decided (`chk_charge_adjustment_requests_review`).
+- `event_surcharges.amount` (`INT UNSIGNED NOT NULL`) and `room_rentals.amount` (`INT UNSIGNED NULL`) have no positive CHECK constraint, so full waivers down to `0` remain valid.
+
 ## Technical references
 
 - [Prisma v7 MySQL connector](https://www.prisma.io/docs/orm/v7/core-concepts/supported-databases/mysql)
