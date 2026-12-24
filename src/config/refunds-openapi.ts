@@ -365,13 +365,14 @@ export const refundPaths = {
       summary: "Reconcile a pending bank-transfer refund transaction",
       description:
         `Resolves a PENDING BANK_TRANSFER refund transaction linked to an APPROVED refund request via the shared payments ` +
-        `refund ledger seam. On outcome SUCCEEDED (requiring a unique trimmed bankReference up to 50 characters), marks ` +
+        `refund ledger seam. A new SUCCEEDED outcome requires an open cashier shift and a unique trimmed bankReference up to 50 characters. It marks ` +
         `the transaction SUCCEEDED, transitions the request to COMPLETED, and writes REFUND_COMPLETED with transactionId, ` +
-        `amount, returnedItems, and a unique revenueImpact DEDUCTION key in the same transaction. On outcome FAILED ` +
+        `amount, returnedItems, and a unique revenueImpact DEDUCTION key in the same transaction. It retains the original ` +
+        `refund shift, or uses the open shift for a refund without prior attribution. On outcome FAILED ` +
         `(requiring a non-empty trimmed reason up to 255 characters), marks the transaction RETURNED, sets the request ` +
         `FAILED, and writes a RECORD_UPDATED audit entry with the reason, transactionId, and before/after status while ` +
         `keeping the reservation intact until an approver explicitly rejects it with ${REFUNDS_APPROVE_PERMISSION}. ` +
-        `Repeated identical reconcile calls replay idempotently with replayed true. Completing a refund never releases event ` +
+        `Repeated identical reconcile calls return replayed true even after the cashier shift closes. Completing a refund never releases event ` +
         `attendance, deletes or re-opens a rental, or re-opens a settled source's dueAmount. Requires ${REFUNDS_APPROVE_PERMISSION}.`,
       parameters: [
         pathId("id", "Positive 32-bit identifier of the refund request."),
@@ -391,7 +392,7 @@ export const refundPaths = {
           401: "SESSION_REQUIRED. Missing or expired staff session.",
           403: `ORIGIN_REJECTED on a foreign origin, or FORBIDDEN without ${REFUNDS_APPROVE_PERMISSION}.`,
           404: "REFUND_REQUEST_NOT_FOUND, PAYMENT_TRANSACTION_NOT_FOUND, or PAYMENT_ALLOCATION_NOT_FOUND.",
-          409: "PAYMENT_NOT_RECONCILABLE when the request has no linked PENDING bank-transfer refund transaction or conflicts with a finalized state, DUPLICATE_IDENTIFIER when bankReference is already recorded on another transaction, REFUND_NOT_APPROVED when the request is not APPROVED, REFUND_DECISION_FINAL when a failed request was already rejected, or SHIFT_NOT_OPEN when no shift can be attributed.",
+          409: "PAYMENT_NOT_RECONCILABLE when the request has no linked PENDING bank-transfer refund transaction or conflicts with a finalized state, DUPLICATE_IDENTIFIER when bankReference is already recorded on another transaction, REFUND_NOT_APPROVED when the request is not APPROVED, REFUND_DECISION_FINAL when a failed request was already rejected, or SHIFT_NOT_OPEN on a new SUCCEEDED outcome without an open cashier shift.",
           500: "INTERNAL_ERROR. Details are withheld.",
         }),
       },

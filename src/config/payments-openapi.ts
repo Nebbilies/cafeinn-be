@@ -1,22 +1,32 @@
 import { MAX_SIGNED_INT } from "../common/constants/database-limits.constants.ts";
 import { paginationParameters } from "../common/pagination.ts";
 import {
+  DISPLAY_SESSION_TOKEN_HEX_LENGTH,
   PAYMENTS_MANAGE_PERMISSION,
   PAYMENTS_RECONCILE_PERMISSION,
 } from "../modules/payments/payments.constants.ts";
 import { sePayWebhookRequestSchema } from "../modules/payments/payment-webhook.ts";
 import {
   bankTransferReturnOutput,
+  buildReceiptDeliveryInput,
   cashCollectionInput,
   cashCollectionOutput,
+  createDisplaySessionInput,
+  displayProjectionDto,
+  displaySessionOutput,
+  displaySessionStateDto,
   paymentSourcesWithActivityOutput,
   paymentWebhookOutput,
   qrIntentInput,
   qrIntentOutput,
+  receiptDeliveryOutput,
+  receiptEmailValue,
+  receiptOutput,
   reconcilePaymentInput,
   reconciliationListOutput,
   reconciliationResolutionOutput,
   recordBankTransferReturnInput,
+  updateDisplaySessionInput,
 } from "../modules/payments/payments.schema.ts";
 import {
   errorResponses,
@@ -51,13 +61,65 @@ const paymentWebhookPath = "/api/v1/webhooks/payments";
 const reconciliationPath = "/api/v1/payments/reconciliation";
 const reconcilePath = "/api/v1/payments/{transactionId}/reconcile";
 const recordReturnPath = "/api/v1/payments/{transactionId}/record-return";
-const reconciliationTransactionParameter = {
+const displaySessionsPath = "/api/v1/payments/display-sessions";
+const displaySessionPath = "/api/v1/payments/display-sessions/{sessionId}";
+const rotateDisplaySessionPath =
+  "/api/v1/payments/display-sessions/{sessionId}/rotate";
+const closeDisplaySessionPath =
+  "/api/v1/payments/display-sessions/{sessionId}/close";
+const publicDisplayPath = "/api/v1/public/display/{token}";
+const receiptPath = "/api/v1/payments/{transactionId}/receipt";
+const reprintReceiptPath =
+  "/api/v1/payments/{transactionId}/receipt/reprint";
+const deliverReceiptPath =
+  "/api/v1/payments/{transactionId}/receipt/deliver";
+
+function transactionIdParameter(description: string) {
+  return {
+    in: "path",
+    name: "transactionId",
+    required: true,
+    description,
+    schema: { type: "integer", minimum: 1, maximum: MAX_SIGNED_INT },
+  };
+}
+
+const reconciliationTransactionParameter = transactionIdParameter(
+  "Positive 32-bit identifier of the reconciliation transaction.",
+);
+
+const displaySessionParameter = {
   in: "path",
-  name: "transactionId",
+  name: "sessionId",
   required: true,
-  description: "Positive 32-bit identifier of the reconciliation transaction.",
-  schema: { type: "integer", minimum: 1, maximum: MAX_SIGNED_INT },
+  description: "UUID identifier of the customer display session.",
+  schema: { type: "string", format: "uuid" },
 };
+
+const receiptTransactionParameter = transactionIdParameter(
+  "Positive 32-bit identifier of the payment transaction.",
+);
+
+const displayTokenParameter = {
+  in: "path",
+  name: "token",
+  required: true,
+  description:
+    `Opaque ${DISPLAY_SESSION_TOKEN_HEX_LENGTH}-character lowercase hexadecimal display token.`,
+  schema: {
+    type: "string",
+    pattern: `^[0-9a-f]{${DISPLAY_SESSION_TOKEN_HEX_LENGTH}}$`,
+  },
+};
+
+const SESSION_REQUIRED_DESCRIPTION =
+  "SESSION_REQUIRED. Missing or expired staff session.";
+const MANAGED_FORBIDDEN_DESCRIPTION =
+  `ORIGIN_REJECTED on a foreign origin, or FORBIDDEN without ${PAYMENTS_MANAGE_PERMISSION}.`;
+const INTERNAL_ERROR_DESCRIPTION = "INTERNAL_ERROR. Details are withheld.";
+
+/** OpenAPI-safe delivery input built from the shared schema without the email transform. */
+const receiptDeliveryInputOpenApi = buildReceiptDeliveryInput(receiptEmailValue);
 
 export const paymentPaths = {
   [paymentSourcesPath]: {
@@ -336,6 +398,267 @@ export const paymentPaths = {
           404: "PAYMENT_TRANSACTION_NOT_FOUND. No transaction has the requested identifier.",
           409: "PAYMENT_NOT_RECONCILABLE. No unresolved, unallocated bank collection with a bank reference.",
           500: "INTERNAL_ERROR. Details are withheld.",
+        }),
+      },
+    },
+  },
+  [displaySessionsPath]: {
+    post: {
+      tags,
+      security,
+      summary: "Create a customer display session for an order",
+      description:
+        `Creates an ephemeral customer display session for one order and payment method, auditing ` +
+        `\`RECORD_CREATED\` without the raw token and returning the session token alongside the live ` +
+        `guest projection built from the same RepeatableRead order snapshot. Requires ${PAYMENTS_MANAGE_PERMISSION}.`,
+      requestBody: {
+        required: true,
+        content: jsonContent(createDisplaySessionInput, "input"),
+      },
+      responses: {
+        "201": {
+          description:
+            "Created display session with its token, expiry, lifecycle state, and guest projection.",
+          content: jsonContent(displaySessionOutput),
+        },
+        ...errorResponses([400, 401, 403, 404, 500], {
+          400: "INVALID_INPUT. Malformed orderId or payment method.",
+          401: SESSION_REQUIRED_DESCRIPTION,
+          403: MANAGED_FORBIDDEN_DESCRIPTION,
+          404: "ORDER_NOT_FOUND. No order has the requested identifier.",
+          500: INTERNAL_ERROR_DESCRIPTION,
+        }),
+      },
+    },
+  },
+  [displaySessionPath]: {
+    patch: {
+      tags,
+      security,
+      summary: "Update a customer display session's order or method",
+      description:
+        `Changes the order, payment method, or both of an active customer display session and ` +
+        `recomputes the guest projection from current ledger state. Changing the order or method ` +
+        `invalidates previously created QR intents, and QR data appears only when an unexpired pending ` +
+        `intent matches the order's remaining amount for a BANK_TRANSFER session. Otherwise \`qr: null\`. ` +
+        `Requires ${PAYMENTS_MANAGE_PERMISSION}.`,
+      parameters: [displaySessionParameter],
+      requestBody: {
+        required: true,
+        content: jsonContent(updateDisplaySessionInput, "input"),
+      },
+      responses: {
+        "200": {
+          description: "Updated display session and recomputed guest projection.",
+          content: jsonContent(displaySessionOutput),
+        },
+        ...errorResponses([400, 401, 403, 404, 410, 500], {
+          400: "INVALID_INPUT. Malformed session ID, orderId, or payment method, or no field supplied.",
+          401: SESSION_REQUIRED_DESCRIPTION,
+          403: MANAGED_FORBIDDEN_DESCRIPTION,
+          404: "DISPLAY_SESSION_NOT_FOUND or ORDER_NOT_FOUND.",
+          410: "DISPLAY_SESSION_CLOSED or DISPLAY_SESSION_EXPIRED. The session is no longer active.",
+          500: INTERNAL_ERROR_DESCRIPTION,
+        }),
+      },
+    },
+  },
+  [rotateDisplaySessionPath]: {
+    post: {
+      tags,
+      security,
+      summary: "Rotate a customer display session token",
+      description:
+        `Replaces the display token immediately and extends the session lifetime. The previous token ` +
+        `stops resolving at once; closed and expired sessions are rejected. Requires ${PAYMENTS_MANAGE_PERMISSION}.`,
+      parameters: [displaySessionParameter],
+      responses: {
+        "200": {
+          description:
+            "Display session with its replacement token, refreshed expiry, and live projection.",
+          content: jsonContent(displaySessionOutput),
+        },
+        ...errorResponses([400, 401, 403, 404, 410, 500], {
+          400: "INVALID_INPUT. Malformed session ID.",
+          401: SESSION_REQUIRED_DESCRIPTION,
+          403: MANAGED_FORBIDDEN_DESCRIPTION,
+          404: "DISPLAY_SESSION_NOT_FOUND or ORDER_NOT_FOUND.",
+          410: "DISPLAY_SESSION_CLOSED or DISPLAY_SESSION_EXPIRED. The session is no longer active.",
+          500: INTERNAL_ERROR_DESCRIPTION,
+        }),
+      },
+    },
+  },
+  [closeDisplaySessionPath]: {
+    post: {
+      tags,
+      security,
+      summary: "Close a customer display session",
+      description:
+        `Closes an active customer display session and retains the closed record until expiry so paired ` +
+        `guest screens receive \`410 DISPLAY_SESSION_CLOSED\`. Closing an already closed session returns ` +
+        `\`410 DISPLAY_SESSION_CLOSED\`. Requires ${PAYMENTS_MANAGE_PERMISSION}.`,
+      parameters: [displaySessionParameter],
+      responses: {
+        "200": {
+          description: "Closed display session state with closedAt set.",
+          content: jsonContent(displaySessionStateDto),
+        },
+        ...errorResponses([400, 401, 403, 404, 410, 500], {
+          400: "INVALID_INPUT. Malformed session ID.",
+          401: SESSION_REQUIRED_DESCRIPTION,
+          403: MANAGED_FORBIDDEN_DESCRIPTION,
+          404: "DISPLAY_SESSION_NOT_FOUND. No session has the requested identifier.",
+          410: "DISPLAY_SESSION_CLOSED or DISPLAY_SESSION_EXPIRED. The session is already closed or has expired.",
+          500: INTERNAL_ERROR_DESCRIPTION,
+        }),
+      },
+    },
+  },
+  [publicDisplayPath]: {
+    get: {
+      tags,
+      security: [],
+      summary: "Read a paired guest customer display projection",
+      description:
+        `Reads the read-only guest display projection for an active display token supplied in the path. ` +
+        `Requires no staff session; the display token is the only credential. Responses set ` +
+        `\`Cache-Control: private, no-store\` and reads are rate limited per address. The projection omits ` +
+        `guest contact PII, staff identifiers, session IDs, tokens, and internal notes, and exposes QR data ` +
+        `only while paymentStatus is AWAITING_TRANSFER, with an active unexpired intent. ` +
+        `During reconciliation, qr is null. Mutating methods return ` +
+        `\`405 METHOD_NOT_ALLOWED\` with \`Allow: GET, HEAD\`.`,
+      parameters: [displayTokenParameter],
+      responses: {
+        "200": {
+          description: "Current guest-facing projection for the paired order.",
+          content: jsonContent(displayProjectionDto),
+        },
+        ...errorResponses([400, 404, 410, 429, 500], {
+          400: "INVALID_INPUT. Malformed display token.",
+          404: "DISPLAY_SESSION_NOT_FOUND. Unknown or rotated display token.",
+          410: "DISPLAY_SESSION_CLOSED or DISPLAY_SESSION_EXPIRED. The paired session was closed or has expired.",
+          429: "RATE_LIMITED. Per-address rate limit exceeded.",
+          500: INTERNAL_ERROR_DESCRIPTION,
+        }),
+        "405": {
+          ...errorResponses([405], {
+            405: "METHOD_NOT_ALLOWED. Only GET and HEAD are allowed; see the Allow header.",
+          })["405"],
+          headers: {
+            Allow: {
+              description: "Allowed HTTP methods for the guest display projection.",
+              schema: { type: "string", example: "GET, HEAD" },
+            },
+          },
+        },
+      },
+    },
+  },
+  [receiptPath]: {
+    post: {
+      tags,
+      security,
+      summary: "Issue an internal receipt for a confirmed collection",
+      description:
+        `Issues the original internal receipt for a confirmed SUCCEEDED COLLECTION payment transaction ` +
+        `and writes a \`RECEIPT_ISSUED\` audit row in the same transaction. A duplicate receipt for the ` +
+        `same transaction returns \`409 RECEIPT_EXISTS\`. Requires ${PAYMENTS_MANAGE_PERMISSION}.`,
+      parameters: [receiptTransactionParameter],
+      responses: {
+        "201": {
+          description: "Issued original internal receipt (copyKind ORIGINAL, isCopy false).",
+          content: jsonContent(receiptOutput),
+        },
+        ...errorResponses([400, 401, 403, 404, 409, 500], {
+          400: "INVALID_INPUT. Malformed transaction ID.",
+          401: SESSION_REQUIRED_DESCRIPTION,
+          403: MANAGED_FORBIDDEN_DESCRIPTION,
+          404: "PAYMENT_TRANSACTION_NOT_FOUND. No transaction has the requested identifier.",
+          409: "TRANSACTION_NOT_CONFIRMED (not a SUCCEEDED COLLECTION) or RECEIPT_EXISTS (a receipt already exists).",
+          500: INTERNAL_ERROR_DESCRIPTION,
+        }),
+      },
+    },
+    get: {
+      tags,
+      security,
+      summary: "Read an issued internal receipt",
+      description:
+        `Reads the already issued original internal receipt for a payment transaction inside a ` +
+        `RepeatableRead snapshot without writing an audit entry. Requires ${PAYMENTS_MANAGE_PERMISSION}.`,
+      parameters: [receiptTransactionParameter],
+      responses: {
+        "200": {
+          description: "Issued original internal receipt (copyKind ORIGINAL, isCopy false).",
+          content: jsonContent(receiptOutput),
+        },
+        ...errorResponses([400, 401, 403, 404, 500], {
+          400: "INVALID_INPUT. Malformed transaction ID.",
+          401: SESSION_REQUIRED_DESCRIPTION,
+          403: `FORBIDDEN without ${PAYMENTS_MANAGE_PERMISSION}.`,
+          404: "RECEIPT_NOT_FOUND. No receipt exists for the requested transaction.",
+          500: INTERNAL_ERROR_DESCRIPTION,
+        }),
+      },
+    },
+  },
+  [reprintReceiptPath]: {
+    post: {
+      tags,
+      security,
+      summary: "Reprint an internal receipt as an audited copy",
+      description:
+        `Renders the existing receipt as a COPY and writes a \`RECEIPT_REPRINTED\` audit row on every ` +
+        `call without creating a second receipt or payment transaction. Requires ${PAYMENTS_MANAGE_PERMISSION}.`,
+      parameters: [receiptTransactionParameter],
+      responses: {
+        "200": {
+          description: "Reprinted internal receipt copy (copyKind COPY, isCopy true).",
+          content: jsonContent(receiptOutput),
+        },
+        ...errorResponses([400, 401, 403, 404, 500], {
+          400: "INVALID_INPUT. Malformed transaction ID.",
+          401: SESSION_REQUIRED_DESCRIPTION,
+          403: MANAGED_FORBIDDEN_DESCRIPTION,
+          404: "RECEIPT_NOT_FOUND. No receipt exists for the requested transaction.",
+          500: INTERNAL_ERROR_DESCRIPTION,
+        }),
+      },
+    },
+  },
+  [deliverReceiptPath]: {
+    post: {
+      tags,
+      security,
+      summary: "Deliver an internal receipt by print or email",
+      description:
+        `Loads and renders the existing receipt, then delivers it over PRINT (ready to print) or EMAIL ` +
+        `to a trimmed, lowercased recipient address. The first successful ORIGINAL delivery renders and records ` +
+        `the ORIGINAL document; later default deliveries or an explicit \`copyKind: "COPY"\` render a COPY with ` +
+        `a \`RECEIPT_REPRINTED\` audit row. A default or ORIGINAL request returns \`409 RECEIPT_DELIVERY_PENDING\` ` +
+        `while the original dispatch is in progress or its outcome is unconfirmed. A failed dispatch returns ` +
+        `\`502 RECEIPT_DELIVERY_FAILED\` and writes no delivery audit. The original can be retried after its claim is released. ` +
+        `Requires ${PAYMENTS_MANAGE_PERMISSION}.`,
+      parameters: [receiptTransactionParameter],
+      requestBody: {
+        required: true,
+        content: jsonContent(receiptDeliveryInputOpenApi, "input"),
+      },
+      responses: {
+        "200": {
+          description:
+            "Receipt delivery result with the rendered receipt (ORIGINAL on the first successful ORIGINAL delivery, COPY on later default or explicit copy delivery).",
+          content: jsonContent(receiptDeliveryOutput),
+        },
+        ...errorResponses([400, 401, 403, 404, 409, 500, 502], {
+          400: "INVALID_INPUT. Malformed transaction ID, channel, copyKind, or recipient email.",
+          401: SESSION_REQUIRED_DESCRIPTION,
+          403: MANAGED_FORBIDDEN_DESCRIPTION,
+          404: "RECEIPT_NOT_FOUND. No receipt exists for the requested transaction.",
+          409: "RECEIPT_DELIVERY_PENDING. The original delivery is in progress or awaiting confirmation.",
+          500: INTERNAL_ERROR_DESCRIPTION,
+          502: "RECEIPT_DELIVERY_FAILED. Email or print dispatch failed. The receipt is preserved.",
         }),
       },
     },

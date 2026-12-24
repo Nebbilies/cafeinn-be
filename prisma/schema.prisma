@@ -180,6 +180,12 @@ enum ChargeAdjustmentStatus {
   REJECTED
 }
 
+enum ReceiptOriginalDeliveryState {
+  NOT_DELIVERED
+  PENDING
+  DELIVERED
+}
+
 enum ExpenseCategory {
   F
   H1
@@ -984,9 +990,12 @@ model PaymentAllocation {
 
 /// Source ERD: BIEN_LAI
 model Receipt {
-  id            Int      @id @default(autoincrement()) @db.Int
-  transactionId Int      @unique @map("transaction_id") @db.Int
-  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamp(3)
+  id                      Int                          @id @default(autoincrement()) @db.Int
+  transactionId           Int                          @unique @map("transaction_id") @db.Int
+  snapshot                Json?                        @db.Json
+  originalDeliveryState   ReceiptOriginalDeliveryState @default(NOT_DELIVERED) @map("original_delivery_state")
+  originalDeliveryClaimId String?                      @map("original_delivery_claim_id") @db.Char(36)
+  createdAt               DateTime                     @default(now()) @map("created_at") @db.Timestamp(3)
 
   transaction PaymentTransaction @relation("Receipt_transactionId", fields: [transactionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
 

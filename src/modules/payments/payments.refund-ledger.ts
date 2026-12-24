@@ -476,18 +476,16 @@ function resolveSucceededRefundShiftId(
       "Bank reference is required to complete a bank-transfer refund.",
     );
   }
-  const shiftId =
-    input.receivedInShiftId ?? paymentShiftId ?? openShiftId ?? null;
-  if (shiftId === null) {
+  if (openShiftId === null) {
     throw new ApiError(409, "SHIFT_NOT_OPEN");
   }
-  return shiftId;
+  return input.receivedInShiftId ?? paymentShiftId ?? openShiftId;
 }
 
 /**
  * Finalize a `PENDING` bank-transfer `REFUND` transaction to `SUCCEEDED` or
- * `RETURNED`. Requires a unique `bankReference` on `SUCCEEDED`, and validates
- * uniqueness whenever a `bankReference` is supplied on `RETURNED`.
+ * `RETURNED`. A new `SUCCEEDED` outcome requires an open shift and a unique
+ * `bankReference`. A reference supplied on `RETURNED` must also be unique.
  */
 export async function finalizePendingBankRefundTransaction(
   tx: Transaction,

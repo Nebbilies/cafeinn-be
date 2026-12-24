@@ -191,6 +191,13 @@ test('BL-064 reporting and audit contracts on isolated MySQL', async (context) =
     const earlier = await (await request(reportPath + reportQuery({ to: second.toISOString() }))).json();
     assert.equal(earlier.summary.partiallyCollectedOrderCount, 1);
     assert.equal(earlier.summary.refunded, '0');
+    const laterReturn = await (await request(reportPath + reportQuery({
+      from: second.toISOString(), orderId: String(data.older.id),
+    }))).json();
+    assert.deepEqual(laterReturn.bestSellingItems, {
+      status: 'COMPLETE',
+      items: [{ menuItemId: data.menuItem.id, name: 'Test coffee', quantity: -1, salesValue: '-20000' }],
+    });
     const beyond = await (await request(reportPath + reportQuery({ page: '5', pageSize: '2' }))).json();
     assert.deepEqual(beyond.items, []);
     assert.equal(beyond.pagination.totalItems, 5);

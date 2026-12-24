@@ -197,8 +197,8 @@ function finalizeOutcomeParams(
 
 /**
  * Reconcile a `PENDING` bank-transfer refund transaction (`refunds.approve`).
- * - Verified `SUCCEEDED` requires a unique `bankReference`, marks the
- *   transaction `SUCCEEDED`, completes the request, and emits
+ * - Verified `SUCCEEDED` requires an open shift and a unique `bankReference`.
+ *   It marks the transaction `SUCCEEDED`, completes the request, and emits
  *   `REFUND_COMPLETED` atomically.
  * - Definitive `FAILED` requires a reason, marks the transaction `RETURNED`,
  *   and sets the request `FAILED` while keeping the reservation intact until an

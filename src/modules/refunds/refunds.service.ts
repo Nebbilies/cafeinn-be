@@ -17,6 +17,7 @@ import {
   lockOrderItemRefundBalances,
   readOrderPaymentDueSummary,
   readSettledPaidItems,
+  type LockedOrderItemRefundBalances,
   type RefundBalanceBreakdown,
 } from "../payments/payments.public.ts";
 import {
@@ -159,9 +160,8 @@ async function replayItemCancellation(
 
 /**
  * Allocate attributable over-collection oldest-first across locked refundable
- * `ORDER_ITEMS` allocations. The first request carries the cancelled item
- * quantity; any split follow-up requests carry `[]` so sales reports never
- * double-count returned units.
+ * `ORDER_ITEMS` allocations. Include returned units once, on the first
+ * request, when the cancellation changes an already settled sale.
  */
 async function createExcessRefundRequests(
   tx: Transaction,
@@ -171,21 +171,19 @@ async function createExcessRefundRequests(
     orderId: number;
     orderItemId: number;
     itemQuantity: number;
-    cancelledQuantity: number;
+    maxReturnedQuantity: number;
     reason: string;
     excess: number;
     balances: readonly RefundBalanceBreakdown[];
   },
 ): Promise<CreatedRefundSummaryDto[]> {
   if (params.excess <= 0) return [];
-  const claimed = await sumClaimedReturnedQuantities(tx, params.orderId);
-  const availableToReturn = Math.max(
-    0,
-    params.itemQuantity - (claimed.get(params.orderItemId) ?? 0),
-  );
+  const alreadyReturned = params.maxReturnedQuantity > 0
+    ? (await sumClaimedReturnedQuantities(tx, params.orderId)).get(params.orderItemId) ?? 0
+    : 0;
   const returnableQuantity = Math.min(
-    params.cancelledQuantity,
-    availableToReturn,
+    params.maxReturnedQuantity,
+    Math.max(0, params.itemQuantity - alreadyReturned),
   );
   const created: CreatedRefundSummaryDto[] = [];
   let remaining = params.excess;
@@ -250,12 +248,12 @@ async function createExcessRefundRequests(
 async function persistItemCancellation(
   tx: Transaction,
   actorId: number,
-  orderId: number,
+  locked: Extract<LockedOrderItemRefundBalances, { status: "locked" }>,
   item: OrderItemState,
   input: ItemCancellationInput,
   fingerprint: string,
-  itemBalances: readonly RefundBalanceBreakdown[],
 ): Promise<ReturnType<typeof presentItemCancellationResult>> {
+  const { order: { id: orderId, status: priorStatus }, balances: itemBalances } = locked;
   const cancellation = await createItemCancellationRequest(tx, {
     orderItemId: item.id,
     employeeId: actorId,
@@ -306,7 +304,8 @@ async function persistItemCancellation(
     orderId,
     orderItemId: item.id,
     itemQuantity: item.quantity,
-    cancelledQuantity: input.quantity,
+    // Settlement records the units remaining after pre-settlement cancellations.
+    maxReturnedQuantity: priorStatus === "PAID" ? input.quantity : 0,
     reason: input.reason,
     excess,
     balances: itemBalances,
@@ -412,11 +411,10 @@ function runItemCancellationTransaction(
       return await persistItemCancellation(
         tx,
         actor.id,
-        orderId,
+        locked,
         item,
         input,
         fingerprint,
-        locked.balances,
       );
     } catch (error) {
       if (!isUniqueConflict(error) || input.requestKey === undefined) throw error;

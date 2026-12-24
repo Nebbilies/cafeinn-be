@@ -535,6 +535,78 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
     ]);
   });
 
+  await context.test("refunds an overpayment from pre-settlement cancellation without deducting a sale", async () => {
+    const cancelledMenuItem = await db.menuItem.create({
+      data: {
+        name: "Cancelled tea",
+        unitPrice: 25_000,
+        status: "AVAILABLE",
+        categoryId: base.menuItem.categoryId,
+      },
+    });
+    const order = await seedOrder(db, { shiftId: base.shift.id, totalAmount: 50_000 });
+    await seedOrderItem(db, {
+      orderId: order.id,
+      menuItemId: base.menuItem.id,
+      quantity: 1,
+      unitPrice: 25_000,
+    });
+    const cancelledLine = await seedOrderItem(db, {
+      orderId: order.id,
+      menuItemId: cancelledMenuItem.id,
+      quantity: 1,
+      unitPrice: 25_000,
+    });
+    const collected = await requestJson(
+      server, "POST", `/api/v1/orders/${order.id}/payments/cash`, requester.cookie,
+      {
+        amount: 40_000,
+        cashTendered: 40_000,
+        allocations: [{ orderId: order.id, amount: 40_000 }],
+        requestKey: "collect-before-cancellation",
+      },
+    );
+    assert.equal(collected.status, 201);
+
+    const cancelled = await requestJson(
+      server, "POST", itemCancellationPath(order.id, cancelledLine.id), requester.cookie,
+      { quantity: 1, reason: "Guest cancelled the tea" },
+    );
+    assert.equal(cancelled.status, 201);
+    const result = itemCancellationOutput.parse(cancelled.body);
+    assert.equal(result.order.status, "PAID");
+    assert.equal(result.refundRequests.length, 1);
+    const [refund] = result.refundRequests;
+    assert.ok(refund);
+    assert.equal(refund.amount, 15_000);
+    const approved = await requestJson(server, "POST", refundApprovePath(refund.id), approver.cookie, {
+      approvalBasis: "Verified the collection and cancellation",
+    });
+    assert.equal(approved.status, 200);
+    const executed = await requestJson(server, "POST", refundExecutePath(refund.id), requester.cookie, {});
+    assert.equal(executed.status, 201);
+
+    const query = new URLSearchParams({
+      from: addHours(new Date(), -1).toISOString(),
+      to: addHours(new Date(), 1).toISOString(),
+      orderId: String(order.id),
+    });
+    const response = await requestJson(
+      server, "GET", `/api/v1/collection-refund-reports?${query}`, approver.cookie,
+    );
+    assert.equal(response.status, 200);
+    const report = collectionReportOutput.parse(response.body);
+    assert.equal(report.summary.net, "25000");
+    assert.equal(report.bestSellingItems.status, "COMPLETE");
+    assert.deepEqual(report.bestSellingItems.items, [{
+      menuItemId: base.menuItem.id,
+      name: base.menuItem.name,
+      quantity: 1,
+      salesValue: "25000",
+    }]);
+    assert.deepEqual(refund.returnedItems, []);
+  });
+
   await context.test("refuses whole-order cancellation when an unpaid surcharge or finalized room charge is attached", async () => {
     const surchargeOrder = await seedOrder(db, {
       shiftId: base.shift.id,
@@ -1657,6 +1729,27 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
       ),
     );
 
+    const reconcileBody = {
+      outcome: "SUCCEEDED",
+      bankReference: "FT-UNIQUE-REF-001",
+      reconciliationNote: "Bank confirmed payout",
+    };
+    const reconcilePath = refundReconcilePath(firstReq.id);
+    const blocked = await requestJson(server, "POST", reconcilePath, approver.cookie, reconcileBody);
+    assert.equal(blocked.status, 409);
+    assert.equal(blocked.body.error.code, "SHIFT_NOT_OPEN");
+    const pendingRefund = await requestJson(server, "GET", refundDetailPath(firstReq.id), approver.cookie);
+    assert.equal(pendingRefund.status, 200);
+    const pendingDetail = refundRequestDto.parse(pendingRefund.body);
+    assert.equal(pendingDetail.status, "APPROVED");
+    assert.equal(pendingDetail.balance.reservedRefundAmount, firstReq.amount);
+    const pendingTransaction = await db.paymentTransaction.findUniqueOrThrow({
+      where: { id: execBank.refundTransaction.id },
+    });
+    assert.equal(pendingTransaction.status, "PENDING");
+    assert.equal(pendingTransaction.bankReference, null);
+    assert.equal((await refundAudits("REFUND_COMPLETED", firstReq.id)).length, 0);
+
     const preview = handoverPreviewOutput.parse(
       (await requestJson(server, "GET", "/api/v1/shifts/handover-preview", requester.cookie)).body,
     );
@@ -1667,11 +1760,7 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
     assert.equal(openShift2Res.status, 201);
 
     // Reconcile SUCCEEDED with unique bankReference completes the request and emits REFUND_COMPLETED.
-    const reconcileOkRes = await requestJson(server, "POST", refundReconcilePath(firstReq.id), approver.cookie, {
-      outcome: "SUCCEEDED",
-      bankReference: "FT-UNIQUE-REF-001",
-      reconciliationNote: "Bank confirmed payout",
-    });
+    const reconcileOkRes = await requestJson(server, "POST", reconcilePath, approver.cookie, reconcileBody);
     assert.equal(reconcileOkRes.status, 200);
     const reconcileOk = refundExecutionOutput.parse(reconcileOkRes.body);
     assert.equal(reconcileOk.replayed, false);
@@ -1680,14 +1769,6 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
     assert.equal(reconcileOk.refundTransaction.bankReference, "FT-UNIQUE-REF-001");
     assert.equal(reconcileOk.refundTransaction.receivedInShiftId, base.shift.id);
     assert.equal((await refundAudits("REFUND_COMPLETED", firstReq.id)).length, 1);
-
-    // Repeated reconcile SUCCEEDED replays idempotently.
-    const reconcileReplayRes = await requestJson(server, "POST", refundReconcilePath(firstReq.id), approver.cookie, {
-      outcome: "SUCCEEDED",
-      bankReference: "FT-UNIQUE-REF-001",
-    });
-    assert.equal(reconcileReplayRes.status, 200);
-    assert.equal(refundExecutionOutput.parse(reconcileReplayRes.body).replayed, true);
 
     // Pending handover no longer lists the reconciled refund transaction.
     const shift2Current = currentShiftOutput.parse(
@@ -1698,6 +1779,14 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
         (row) => row.id !== execBank.refundTransaction.id,
       ),
     );
+    await withClosedShift(db, shift2Current.shift.id, async () => {
+      const replay = await requestJson(server, "POST", reconcilePath, approver.cookie, reconcileBody);
+      assert.equal(replay.status, 200);
+      const replayed = refundExecutionOutput.parse(replay.body);
+      assert.equal(replayed.replayed, true);
+      assert.equal(replayed.refundTransaction.id, execBank.refundTransaction.id);
+    });
+    assert.equal((await refundAudits("REFUND_COMPLETED", firstReq.id)).length, 1);
 
     // Verify completed refund is included in profit-reports deductions without adding new issues.
     const afterDeductions = await collectRevenueDeductions(

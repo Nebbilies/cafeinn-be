@@ -1,6 +1,7 @@
 import type { PrismaClient } from "../../src/generated/prisma/client.ts";
 import { hashPassword } from "../../src/modules/auth/auth-password.ts";
 import { MAX_PASSWORD_LENGTH } from "../../src/modules/auth/constants/auth-password.constants.ts";
+import { persistMissingReceiptSnapshot } from "../../src/modules/payments/payments.receipt.service.ts";
 import type { DemoData } from "./data-types.ts";
 import {
   DEMO_MARKER,
@@ -138,7 +139,12 @@ export async function populate(
       await tx.eventSurcharge.createMany({ data: data.eventSurcharge });
       await tx.paymentTransaction.createMany({ data: data.paymentTransaction });
       await tx.paymentAllocation.createMany({ data: data.paymentAllocation });
-      await tx.receipt.createMany({ data: data.receipt });
+      await tx.receipt.createMany({
+        data: data.receipt.map((row) => ({
+          ...row,
+          snapshot: row.snapshot ?? undefined,
+        })),
+      });
       await tx.itemCancellationRequest.createMany({
         data: data.itemCancellationRequest,
       });
@@ -174,6 +180,10 @@ export async function populate(
             updatedAt: row.updatedAt,
           },
         });
+      for (const receipt of data.receipt) {
+        // Snapshot after the final room-charge links are visible in this transaction.
+        await persistMissingReceiptSnapshot(tx, receipt.transactionId); // NOSONAR
+      }
       await tx.systemSetting.create({
         data: {
           key: DEMO_MARKER,
