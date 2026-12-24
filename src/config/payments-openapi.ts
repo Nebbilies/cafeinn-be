@@ -633,8 +633,8 @@ export const paymentPaths = {
       summary: "Deliver an internal receipt by print or email",
       description:
         `Loads and renders the existing receipt, then delivers it over PRINT (ready to print) or EMAIL ` +
-        `to a trimmed, lowercased recipient address. The first successful delivery renders and records ` +
-        `the ORIGINAL document; later deliveries or an explicit \`copyKind: "COPY"\` render a COPY with ` +
+        `to a trimmed, lowercased recipient address. The first successful ORIGINAL delivery renders and records ` +
+        `the ORIGINAL document; later default deliveries or an explicit \`copyKind: "COPY"\` render a COPY with ` +
         `a \`RECEIPT_REPRINTED\` audit row. Delivery side effects run after persistence; a failed send ` +
         `returns \`502 RECEIPT_DELIVERY_FAILED\`, writes no delivery audit row, and preserves the receipt ` +
         `for retry. Requires ${PAYMENTS_MANAGE_PERMISSION}.`,
@@ -646,7 +646,7 @@ export const paymentPaths = {
       responses: {
         "200": {
           description:
-            "Receipt delivery result with the rendered receipt (ORIGINAL on first delivery, COPY on later or explicit copy delivery).",
+            "Receipt delivery result with the rendered receipt (ORIGINAL on the first successful ORIGINAL delivery, COPY on later default or explicit copy delivery).",
           content: jsonContent(receiptDeliveryOutput),
         },
         ...errorResponses([400, 401, 403, 404, 500, 502], {

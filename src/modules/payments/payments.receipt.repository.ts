@@ -1,6 +1,5 @@
 import type { Prisma } from "../../generated/prisma/client.ts";
 import type { Transaction } from "../../database/transaction.ts";
-import { RECEIPT_ENTITY_TYPE } from "./payments.constants.ts";
 
 const receiptTransactionFields = {
   id: true,
@@ -18,6 +17,8 @@ const receiptTransactionFields = {
 const receiptFields = {
   id: true,
   transactionId: true,
+  snapshot: true,
+  originalDeliveryState: true,
   createdAt: true,
 } as const;
 
@@ -120,16 +121,17 @@ export function findReceiptIdByTransactionId(
 }
 
 /**
- * Insert one receipt for a payment transaction. The unique transaction
+ * Insert one receipt with its issuance-time snapshot. The unique transaction
  * constraint makes concurrent issuance attempts fail with `P2002` instead of
  * creating a duplicate receipt.
  */
 export function createReceiptRow(
   tx: Transaction,
   transactionId: number,
+  snapshot: Prisma.InputJsonValue,
 ): Promise<ReceiptRow> {
   return tx.receipt.create({
-    data: { transactionId },
+    data: { transactionId, snapshot },
     select: receiptFields,
   });
 }
@@ -149,17 +151,36 @@ export function findReceiptWithSources(
   });
 }
 
-/** Check whether the original receipt document has already been delivered. */
-export function findOriginalReceiptDeliveryAudit(
+/** Atomically claim the single original delivery before external dispatch. */
+export async function claimOriginalReceiptDelivery(
   tx: Transaction,
   receiptId: number,
-): Promise<{ id: bigint } | null> {
-  return tx.auditLog.findFirst({
-    where: {
-      action: "RECORD_UPDATED",
-      entityType: RECEIPT_ENTITY_TYPE,
-      entityKey: { path: "$.id", equals: receiptId },
-    },
-    select: { id: true },
+): Promise<boolean> {
+  const result = await tx.receipt.updateMany({
+    where: { id: receiptId, originalDeliveryState: "NOT_DELIVERED" },
+    data: { originalDeliveryState: "PENDING" },
+  });
+  return result.count === 1;
+}
+
+/** Release an original delivery claim after a definite dispatch failure. */
+export async function releaseOriginalReceiptDeliveryClaim(
+  tx: Transaction,
+  receiptId: number,
+): Promise<void> {
+  await tx.receipt.updateMany({
+    where: { id: receiptId, originalDeliveryState: "PENDING" },
+    data: { originalDeliveryState: "NOT_DELIVERED" },
+  });
+}
+
+/** Finalize an original delivery claim after external dispatch succeeds. */
+export async function markOriginalReceiptDelivered(
+  tx: Transaction,
+  receiptId: number,
+): Promise<void> {
+  await tx.receipt.updateMany({
+    where: { id: receiptId, originalDeliveryState: "PENDING" },
+    data: { originalDeliveryState: "DELIVERED" },
   });
 }

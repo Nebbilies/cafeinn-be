@@ -322,40 +322,119 @@ export async function createDisplaySession(
   return presentSessionOutput(record, projection);
 }
 
-/**
- * Change a display session's order, method, or both while active and recompute
- * the guest projection from the new order snapshot.
- */
-export async function updateDisplaySession(
+const MAX_DISPLAY_SESSION_RETRIES = 3;
+
+async function updateDisplaySessionAttempt(
   token: string,
   sessionId: string,
   input: UpdateDisplaySessionInput,
-  deps?: DisplaySessionServiceDeps,
+  resolved: ResolvedDisplayDeps,
+  attempt: number,
 ): Promise<DisplaySessionOutputDto> {
-  const resolved = resolveDisplayDeps(deps);
-  const { now, nextOrderId, snapshot } = await transaction(async (tx) => {
+  const { nextOrderId, snapshot } = await transaction(async (tx) => {
     await authorize(tx, token, PAYMENTS_MANAGE_PERMISSION);
     const now = resolved.now();
     const session = assertSessionUsable(resolved.store.findById(sessionId), now);
     const nextOrderId = input.orderId ?? session.orderId;
     const snapshot = await loadDisplaySnapshot(tx, nextOrderId, now);
-    return { now, nextOrderId, snapshot };
+    return { nextOrderId, snapshot };
   }, "RepeatableRead");
-  const current = assertSessionUsable(resolved.store.findById(sessionId), now);
+  const postNow = resolved.now();
+  const current = assertSessionUsable(
+    resolved.store.findById(sessionId),
+    postNow,
+  );
   if ((input.orderId ?? current.orderId) !== nextOrderId) {
-    return updateDisplaySession(token, sessionId, input, deps);
+    if (attempt + 1 >= MAX_DISPLAY_SESSION_RETRIES) {
+      throw new ApiError(
+        409,
+        "CONFLICT",
+        "Display session changed concurrently; retry the request.",
+      );
+    }
+    return updateDisplaySessionAttempt(
+      token,
+      sessionId,
+      input,
+      resolved,
+      attempt + 1,
+    );
   }
   const updated = resolved.store.update(sessionId, {
     orderId: input.orderId,
     method: input.method,
-    updatedAt: now,
+    updatedAt: postNow,
   });
   if (updated === null) {
     throw new ApiError(404, PAYMENT_ERROR_CODES.DISPLAY_SESSION_NOT_FOUND);
   }
   return presentSessionOutput(
     updated,
-    buildProjection(snapshot, updated.method, now, updated.qrValidAfter),
+    buildProjection(snapshot, updated.method, postNow, updated.qrValidAfter),
+  );
+}
+
+/**
+ * Change a display session's order, method, or both while active and recompute
+ * the guest projection from the new order snapshot.
+ */
+export function updateDisplaySession(
+  token: string,
+  sessionId: string,
+  input: UpdateDisplaySessionInput,
+  deps?: DisplaySessionServiceDeps,
+): Promise<DisplaySessionOutputDto> {
+  return updateDisplaySessionAttempt(
+    token,
+    sessionId,
+    input,
+    resolveDisplayDeps(deps),
+    0,
+  );
+}
+
+async function rotateDisplaySessionAttempt(
+  token: string,
+  sessionId: string,
+  resolved: ResolvedDisplayDeps,
+  attempt: number,
+): Promise<DisplaySessionOutputDto> {
+  const { snapshotOrderId, snapshot } = await transaction(async (tx) => {
+    await authorize(tx, token, PAYMENTS_MANAGE_PERMISSION);
+    const now = resolved.now();
+    const session = assertSessionUsable(resolved.store.findById(sessionId), now);
+    const snapshot = await loadDisplaySnapshot(tx, session.orderId, now);
+    return { snapshotOrderId: session.orderId, snapshot };
+  }, "RepeatableRead");
+  const postNow = resolved.now();
+  const current = assertSessionUsable(
+    resolved.store.findById(sessionId),
+    postNow,
+  );
+  if (current.orderId !== snapshotOrderId) {
+    if (attempt + 1 >= MAX_DISPLAY_SESSION_RETRIES) {
+      throw new ApiError(
+        409,
+        "CONFLICT",
+        "Display session changed concurrently; retry the request.",
+      );
+    }
+    return rotateDisplaySessionAttempt(token, sessionId, resolved, attempt + 1);
+  }
+  const nextToken = resolved.generateToken();
+  const nextExpiresAt = expiresAfter(postNow, resolved.ttlSeconds);
+  const updated = resolved.store.rotateToken(
+    sessionId,
+    nextToken,
+    nextExpiresAt,
+    postNow,
+  );
+  if (updated === null) {
+    throw new ApiError(404, PAYMENT_ERROR_CODES.DISPLAY_SESSION_NOT_FOUND);
+  }
+  return presentSessionOutput(
+    updated,
+    buildProjection(snapshot, updated.method, postNow, updated.qrValidAfter),
   );
 }
 
@@ -364,34 +443,16 @@ export async function updateDisplaySession(
  * The previous token stops resolving at once; closed and expired sessions are
  * rejected with their dedicated lifecycle errors.
  */
-export async function rotateDisplaySessionToken(
+export function rotateDisplaySessionToken(
   token: string,
   sessionId: string,
   deps?: DisplaySessionServiceDeps,
 ): Promise<DisplaySessionOutputDto> {
-  const resolved = resolveDisplayDeps(deps);
-  const { now, snapshot } = await transaction(async (tx) => {
-    await authorize(tx, token, PAYMENTS_MANAGE_PERMISSION);
-    const now = resolved.now();
-    const session = assertSessionUsable(resolved.store.findById(sessionId), now);
-    const snapshot = await loadDisplaySnapshot(tx, session.orderId, now);
-    return { now, snapshot };
-  }, "RepeatableRead");
-  assertSessionUsable(resolved.store.findById(sessionId), now);
-  const nextToken = resolved.generateToken();
-  const nextExpiresAt = expiresAfter(now, resolved.ttlSeconds);
-  const updated = resolved.store.rotateToken(
+  return rotateDisplaySessionAttempt(
+    token,
     sessionId,
-    nextToken,
-    nextExpiresAt,
-    now,
-  );
-  if (updated === null) {
-    throw new ApiError(404, PAYMENT_ERROR_CODES.DISPLAY_SESSION_NOT_FOUND);
-  }
-  return presentSessionOutput(
-    updated,
-    buildProjection(snapshot, updated.method, now, updated.qrValidAfter),
+    resolveDisplayDeps(deps),
+    0,
   );
 }
 

@@ -16,6 +16,10 @@ import {
   generateDisplaySessionId,
   generateDisplaySessionToken,
 } from "../src/modules/payments/payments.display.store.ts";
+import {
+  deliverReceipt,
+  readReceipt,
+} from "../src/modules/payments/payments.receipt.service.ts";
 import type { DisplaySessionRecord } from "../src/modules/payments/payments.display.types.ts";
 import { fakeAuthTx, staff } from "./support/auth-fixture.ts";
 import {
@@ -587,6 +591,19 @@ test("OpenAPI documents all customer display and receipt operations with securit
   assert.equal(allowHeader.schema?.example, "GET, HEAD");
 });
 
+function orderRowFixture(id: number) {
+  return {
+    id,
+    status: "OPEN" as const,
+    serviceType: "DINE_IN" as const,
+    createdAt: FIXED_NOW,
+    updatedAt: FIXED_NOW,
+    orderItems: [],
+    eventSurcharges: [],
+    roomRentals: [],
+  };
+}
+
 function installDeferredOrderSnapshotStub(baseAuth: object) {
   let release!: () => void;
   const gate = new Promise<void>((resolve) => {
@@ -599,25 +616,43 @@ function installDeferredOrderSnapshotStub(baseAuth: object) {
   installTransactionStub({
     ...baseAuth,
     order: {
-      findUnique: async () => {
+      findUnique: async ({ where }: { where: { id: number } }) => {
         started();
         await gate;
-        return {
-          id: 7,
-          status: "OPEN",
-          serviceType: "DINE_IN",
-          createdAt: FIXED_NOW,
-          updatedAt: FIXED_NOW,
-          orderItems: [],
-          eventSurcharges: [],
-          roomRentals: [],
-        };
+        return orderRowFixture(where.id);
       },
     },
     paymentAllocation: { aggregate: async () => ({ _sum: { amount: 0 } }) },
     paymentTransaction: { findFirst: async () => null },
   });
   return { waitForStart, release };
+}
+
+async function awaitGateStart(
+  waitForStart: Promise<void>,
+  worker: Promise<unknown>,
+  timeoutMs = 2_000,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error("Timed out waiting for snapshot gate.")),
+      timeoutMs,
+    );
+  });
+  const workerSettled = worker.then(
+    () => {
+      throw new Error("Worker resolved before reaching snapshot gate.");
+    },
+    (err: unknown) => {
+      throw err;
+    },
+  );
+  try {
+    await Promise.race([waitForStart, workerSettled, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 test("concurrent close blocks in-flight display update and token rotation", async (context) => {
@@ -634,9 +669,13 @@ test("concurrent close blocks in-flight display update and token rotation", asyn
     { method: "BANK_TRANSFER" },
     deps,
   );
-  await updateGate.waitForStart;
-  await closeDisplaySession("staff-token", first.sessionId, deps);
-  updateGate.release();
+  try {
+    await awaitGateStart(updateGate.waitForStart, updatePromise);
+    await closeDisplaySession("staff-token", first.sessionId, deps);
+  } finally {
+    updateGate.release();
+    await Promise.allSettled([updatePromise]);
+  }
   await assert.rejects(updatePromise, {
     status: 410,
     code: PAYMENT_ERROR_CODES.DISPLAY_SESSION_CLOSED,
@@ -657,13 +696,235 @@ test("concurrent close blocks in-flight display update and token rotation", asyn
     second.sessionId,
     deps,
   );
-  await rotateGate.waitForStart;
-  await closeDisplaySession("staff-token", second.sessionId, deps);
-  rotateGate.release();
+  try {
+    await awaitGateStart(rotateGate.waitForStart, rotatePromise);
+    await closeDisplaySession("staff-token", second.sessionId, deps);
+  } finally {
+    rotateGate.release();
+    await Promise.allSettled([rotatePromise]);
+  }
   await assert.rejects(rotatePromise, {
     status: 410,
     code: PAYMENT_ERROR_CODES.DISPLAY_SESSION_CLOSED,
   });
   assert.equal(store.findById(second.sessionId)?.status, "CLOSED");
   assert.equal(store.findById(second.sessionId)?.token, originalToken);
+});
+
+test("display update and rotation re-sample clock after snapshot and retry on order drift", async (context) => {
+  context.after(disconnectDatabase);
+  const store = createInMemoryDisplaySessionStore();
+  const baseAuth = fakeAuthTx(staff(["sales.manage"])).tx;
+  let clock = FIXED_NOW;
+  const deps = { store, now: () => clock };
+
+  installTransactionStub({
+    ...baseAuth,
+    order: {
+      findUnique: async ({ where }: { where: { id: number } }) => {
+        clock = new Date(FIXED_NOW.getTime() + 61_000);
+        return orderRowFixture(where.id);
+      },
+    },
+    paymentAllocation: { aggregate: async () => ({ _sum: { amount: 0 } }) },
+    paymentTransaction: { findFirst: async () => null },
+  });
+  const expiring = store.create(displaySessionRecord());
+  await assert.rejects(
+    rotateDisplaySessionToken("staff-token", expiring.sessionId, deps),
+    { status: 410, code: PAYMENT_ERROR_CODES.DISPLAY_SESSION_EXPIRED },
+  );
+
+  clock = FIXED_NOW;
+  const drifting = store.create(
+    displaySessionRecord({
+      sessionId: generateDisplaySessionId(),
+      token: generateDisplaySessionToken(),
+    }),
+  );
+  let firstLookup = true;
+  installTransactionStub({
+    ...baseAuth,
+    order: {
+      findUnique: async ({ where }: { where: { id: number } }) => {
+        if (firstLookup) {
+          firstLookup = false;
+          store.update(drifting.sessionId, { orderId: 8, updatedAt: FIXED_NOW });
+        }
+        return orderRowFixture(where.id);
+      },
+    },
+    paymentAllocation: { aggregate: async () => ({ _sum: { amount: 0 } }) },
+    paymentTransaction: { findFirst: async () => null },
+  });
+  const rotated = await rotateDisplaySessionToken(
+    "staff-token",
+    drifting.sessionId,
+    deps,
+  );
+  assert.equal(rotated.orderId, 8);
+  assert.equal(rotated.projection.orderId, 8);
+});
+
+test("readReceipt serves persisted snapshot and deliverReceipt preserves post-dispatch claim state", async (context) => {
+  context.after(disconnectDatabase);
+  const baseAuth = fakeAuthTx(staff(["sales.manage"])).tx;
+  const snapshot = {
+    transactionCreatedAt: FIXED_NOW.toISOString(),
+    payment: {
+      method: "CASH" as const,
+      cashTendered: 50_000,
+      change: 5_000,
+      transferContent: null,
+      bankReference: null,
+    },
+    groups: {
+      items: [
+        {
+          orderId: 7,
+          orderCode: "ORD000007",
+          allocatedAmount: 45_000,
+          lines: [
+            {
+              orderItemId: 1,
+              menuItemName: "Original Espresso",
+              quantity: 1,
+              unitPrice: 45_000,
+              lineTotal: 45_000,
+            },
+          ],
+        },
+      ],
+      surcharges: [],
+      roomCharges: [],
+      discounts: [],
+    },
+    totals: {
+      itemsAmount: 45_000,
+      surchargesAmount: 0,
+      roomChargesAmount: 0,
+      discountAmount: 0,
+      transactionAmount: 45_000,
+    },
+  };
+
+  let deliveryState: "NOT_DELIVERED" | "PENDING" | "DELIVERED" = "NOT_DELIVERED";
+  let failAudit = false;
+  const auditActions: string[] = [];
+  installTransactionStub({
+    ...baseAuth,
+    paymentTransaction: {
+      findUnique: async () => ({
+        id: 91,
+        kind: "COLLECTION",
+        method: "CASH",
+        status: "SUCCEEDED",
+        amount: 45_000,
+        cashTendered: 50_000,
+        transferContent: null,
+        bankReference: null,
+        targetOrderId: 7,
+        createdAt: FIXED_NOW,
+        receipt: {
+          id: 11,
+          transactionId: 91,
+          snapshot,
+          originalDeliveryState: deliveryState,
+          createdAt: FIXED_NOW,
+        },
+        paymentAllocations: [
+          {
+            id: 1,
+            amount: 45_000,
+            orderId: 7,
+            eventSurchargeId: null,
+            roomRentalId: null,
+            order: {
+              id: 7,
+              orderItems: [
+                {
+                  id: 1,
+                  quantity: 1,
+                  cancelledQuantity: 0,
+                  unitPrice: 45_000,
+                  menuItem: { name: "Renamed Espresso" },
+                },
+                {
+                  id: 2,
+                  quantity: 1,
+                  cancelledQuantity: 0,
+                  unitPrice: 30_000,
+                  menuItem: { name: "Later Appended Cake" },
+                },
+              ],
+            },
+            eventSurcharge: null,
+            roomRental: null,
+          },
+        ],
+      }),
+    },
+    receipt: {
+      updateMany: async ({
+        where,
+        data,
+      }: {
+        where: { originalDeliveryState: "NOT_DELIVERED" | "PENDING" | "DELIVERED" };
+        data: { originalDeliveryState: "NOT_DELIVERED" | "PENDING" | "DELIVERED" };
+      }) => {
+        if (deliveryState !== where.originalDeliveryState) return { count: 0 };
+        deliveryState = data.originalDeliveryState;
+        return { count: 1 };
+      },
+    },
+    auditLog: {
+      create: async ({ data }: { data: { action: string } }) => {
+        if (failAudit) throw new Error("audit db outage");
+        auditActions.push(data.action);
+        return { id: BigInt(auditActions.length) };
+      },
+    },
+  });
+
+  const rendered = await readReceipt("staff-token", 91);
+  assert.equal(rendered.groups.items[0]?.lines.length, 1);
+  assert.equal(rendered.groups.items[0]?.lines[0]?.menuItemName, "Original Espresso");
+
+  await assert.rejects(
+    deliverReceipt(
+      "staff-token",
+      91,
+      { channel: "EMAIL", recipient: "a@example.com" },
+      {
+        mailer: async () => {
+          throw new Error("smtp down");
+        },
+      },
+    ),
+    { status: 502, code: PAYMENT_ERROR_CODES.RECEIPT_DELIVERY_FAILED },
+  );
+  assert.equal(deliveryState, "NOT_DELIVERED");
+
+  failAudit = true;
+  await assert.rejects(
+    deliverReceipt(
+      "staff-token",
+      91,
+      { channel: "EMAIL", recipient: "a@example.com" },
+      { mailer: async () => undefined },
+    ),
+    /audit db outage/,
+  );
+  assert.equal(deliveryState, "PENDING");
+
+  failAudit = false;
+  const retry = await deliverReceipt(
+    "staff-token",
+    91,
+    { channel: "EMAIL", recipient: "a@example.com" },
+    { mailer: async () => undefined },
+  );
+  assert.equal(retry.receipt.copyKind, "COPY");
+  assert.equal(deliveryState, "PENDING");
+  assert.deepEqual(auditActions, ["RECEIPT_REPRINTED"]);
 });

@@ -470,6 +470,13 @@ export const receiptOutput = z.strictObject({
   totals: receiptTotalsDto,
 });
 
+export const receiptSnapshotSchema = receiptOutput.pick({
+  transactionCreatedAt: true,
+  payment: true,
+  groups: true,
+  totals: true,
+});
+
 const receiptDeliveryCopyKind = {
   copyKind: receiptCopyKind.optional(),
 } as const;

@@ -19,11 +19,11 @@ import {
   RECEIPT_TRANSACTION_CODE_PREFIX,
 } from "./payments.constants.ts";
 import {
+  claimOriginalReceiptDelivery,
   createReceiptRow,
-  findOriginalReceiptDeliveryAudit,
-  findPaymentTransactionForReceipt,
-  findReceiptIdByTransactionId,
   findReceiptWithSources,
+  markOriginalReceiptDelivered,
+  releaseOriginalReceiptDeliveryClaim,
   type ReceiptSourceAllocation,
   type ReceiptSourceRow,
 } from "./payments.receipt.repository.ts";
@@ -42,6 +42,7 @@ import type {
   ReceiptSurchargeLineDto,
 } from "./payments.receipt.types.ts";
 import { buildActiveOrderItemLines } from "./payments.lines.ts";
+import { receiptSnapshotSchema } from "./payments.schema.ts";
 import { isUniqueConflict } from "./payments.settlement.ts";
 
 const RECEIPT_DELIVERY_FAILED_MESSAGE =
@@ -235,17 +236,12 @@ function sumAllocatedAmount(
   return lines.reduce((total, line) => total + line.allocatedAmount, 0);
 }
 
-/**
- * Render one receipt from the persisted record. The four totals always
- * reconcile to the collected amount, and completed refunds never alter the
- * original document.
- */
-function renderReceipt(
-  row: ReceiptSourceRow,
-  copyKind: ReceiptCopyKind,
-): ReceiptDto {
-  const receipt = row.receipt;
-  if (receipt === null) throw receiptNotFound();
+type ReceiptSnapshot = Pick<
+  ReceiptDto,
+  "transactionCreatedAt" | "payment" | "groups" | "totals"
+>;
+
+function buildReceiptSnapshot(row: ReceiptSourceRow): ReceiptSnapshot {
   assertConfirmedCollection(row);
   const items = receiptItemGroups(row.paymentAllocations);
   const surcharges = receiptSurchargeLines(row.paymentAllocations);
@@ -258,21 +254,11 @@ function renderReceipt(
     itemsAmount + surchargesAmount + roomChargesAmount - discountAmount;
   if (reconciledAmount !== row.amount) {
     throw new Error(
-      `Receipt ${receipt.id} allocates ${reconciledAmount} against transaction amount ${row.amount}.`,
+      `Receipt for transaction ${row.id} allocates ${reconciledAmount} against transaction amount ${row.amount}.`,
     );
   }
   return {
-    receiptId: receipt.id,
-    transactionId: row.id,
-    transactionCode: formatReceiptTransactionCode(row.id),
-    issuedAt: receipt.createdAt.toISOString(),
     transactionCreatedAt: row.createdAt.toISOString(),
-    documentLabel: INTERNAL_RECEIPT_LABEL,
-    isLegalInvoice: false,
-    disclaimer: INTERNAL_RECEIPT_DISCLAIMER,
-    copyKind,
-    isCopy: copyKind === "COPY",
-    currency: "VND",
     payment: receiptPaymentDetails(row),
     groups: {
       items,
@@ -288,6 +274,54 @@ function renderReceipt(
       transactionAmount: row.amount,
     },
   };
+}
+
+function assembleReceiptDto(
+  receiptId: number,
+  transactionId: number,
+  issuedAt: Date,
+  snapshot: ReceiptSnapshot,
+  copyKind: ReceiptCopyKind,
+): ReceiptDto {
+  return {
+    receiptId,
+    transactionId,
+    transactionCode: formatReceiptTransactionCode(transactionId),
+    issuedAt: issuedAt.toISOString(),
+    transactionCreatedAt: snapshot.transactionCreatedAt,
+    documentLabel: INTERNAL_RECEIPT_LABEL,
+    isLegalInvoice: false,
+    disclaimer: INTERNAL_RECEIPT_DISCLAIMER,
+    copyKind,
+    isCopy: copyKind === "COPY",
+    currency: "VND",
+    payment: snapshot.payment,
+    groups: snapshot.groups,
+    totals: snapshot.totals,
+  };
+}
+
+/**
+ * Render one receipt from its persisted issuance-time snapshot, falling back to
+ * live allocation sources only for pre-migration rows without a stored snapshot.
+ */
+function renderReceipt(
+  row: ReceiptSourceRow,
+  copyKind: ReceiptCopyKind,
+): ReceiptDto {
+  const receipt = row.receipt;
+  if (receipt === null) throw receiptNotFound();
+  const snapshot =
+    receipt.snapshot === null
+      ? buildReceiptSnapshot(row)
+      : receiptSnapshotSchema.parse(receipt.snapshot);
+  return assembleReceiptDto(
+    receipt.id,
+    row.id,
+    receipt.createdAt,
+    snapshot,
+    copyKind,
+  );
 }
 
 function formatVnd(amount: number): string {
@@ -381,9 +415,10 @@ function receiptNotFound(): ApiError {
 async function createReceiptOrConflict(
   tx: Transaction,
   transactionId: number,
-): Promise<{ id: number }> {
+  snapshot: ReceiptSnapshot,
+): Promise<{ id: number; createdAt: Date }> {
   try {
-    return await createReceiptRow(tx, transactionId);
+    return await createReceiptRow(tx, transactionId, snapshot);
   } catch (error) {
     if (isUniqueConflict(error)) throw receiptConflict();
     throw error;
@@ -402,7 +437,7 @@ async function loadRenderedReceipt(
 
 /**
  * Issue the original internal receipt for a confirmed collection transaction.
- * The transaction read, the unique receipt insert, and the `RECEIPT_ISSUED`
+ * The transaction snapshot, the unique receipt insert, and the `RECEIPT_ISSUED`
  * audit commit together; a duplicate receipt is rejected with
  * `409 RECEIPT_EXISTS`, including a concurrent insert that fails the unique
  * constraint.
@@ -413,36 +448,41 @@ export function issueReceipt(
 ): Promise<ReceiptDto> {
   return transaction(async (tx) => {
     const actor = await authorize(tx, token, PAYMENTS_MANAGE_PERMISSION);
-    const payment = await findPaymentTransactionForReceipt(tx, transactionId);
-    if (payment === null) {
+    const row = await findReceiptWithSources(tx, transactionId);
+    if (row === null) {
       throw new ApiError(
         404,
         PAYMENT_ERROR_CODES.PAYMENT_TRANSACTION_NOT_FOUND,
         "Payment transaction not found.",
       );
     }
-    if (payment.kind !== "COLLECTION" || payment.status !== "SUCCEEDED") {
+    if (row.kind !== "COLLECTION" || row.status !== "SUCCEEDED") {
       throw new ApiError(
         409,
         PAYMENT_ERROR_CODES.TRANSACTION_NOT_CONFIRMED,
         "Only a confirmed collection transaction can be receipted.",
       );
     }
-    if ((await findReceiptIdByTransactionId(tx, transactionId)) !== null) {
-      throw receiptConflict();
-    }
-    const receipt = await createReceiptOrConflict(tx, transactionId);
+    if (row.receipt !== null) throw receiptConflict();
+    const snapshot = buildReceiptSnapshot(row);
+    const receipt = await createReceiptOrConflict(tx, transactionId, snapshot);
     await audit(
       tx,
       buildReceiptIssuedAudit({
         receiptId: receipt.id,
         transactionId,
         employeeId: actor.id,
-        amount: payment.amount,
+        amount: row.amount,
       }),
     );
-    return loadRenderedReceipt(tx, transactionId, "ORIGINAL");
-  });
+    return assembleReceiptDto(
+      receipt.id,
+      transactionId,
+      receipt.createdAt,
+      snapshot,
+      "ORIGINAL",
+    );
+  }, "RepeatableRead");
 }
 
 /**
@@ -522,36 +562,27 @@ function sendReceiptToPrinter(
   return dispatchDelivery(() => printer(receipt));
 }
 
-const receiptDeliveryLocks = new Map<number, Promise<void>>();
-
-/**
- * Serialize deliveries for one payment transaction so concurrent first
- * deliveries cannot both observe no prior original delivery and emit two
- * `ORIGINAL` documents.
- */
-async function withReceiptDeliveryLock<T>(
-  transactionId: number,
-  work: () => Promise<T>,
-): Promise<T> {
-  const previous = receiptDeliveryLocks.get(transactionId) ?? Promise.resolve();
-  let release!: () => void;
-  const current = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const tail = previous.then(() => current);
-  receiptDeliveryLocks.set(transactionId, tail);
-  await previous;
-  try {
-    return await work();
-  } finally {
-    release();
-    if (receiptDeliveryLocks.get(transactionId) === tail) {
-      receiptDeliveryLocks.delete(transactionId);
-    }
+async function dispatchChannel(
+  input: ReceiptDeliveryInput,
+  receipt: ReceiptDto,
+  deps: ReceiptServiceDeps | undefined,
+): Promise<{ status: "DELIVERED" | "READY_TO_PRINT"; recipient: string | null }> {
+  if (input.channel === "EMAIL") {
+    await sendReceiptEmail(input.recipient, receipt, deps?.mailer);
+    return { status: "DELIVERED", recipient: input.recipient };
   }
+  await sendReceiptToPrinter(receipt, deps?.printer);
+  return { status: "READY_TO_PRINT", recipient: null };
 }
 
-async function runReceiptDelivery(
+/**
+ * Deliver an existing receipt over email or to the print dispatcher. Original
+ * delivery claims `originalDeliveryState = PENDING` before external dispatch:
+ * a definite dispatch failure releases the claim for an `ORIGINAL` retry, while
+ * a post-dispatch recording failure leaves the claim `PENDING` so retries never
+ * emit a second `ORIGINAL`.
+ */
+export async function deliverReceipt(
   token: string,
   transactionId: number,
   input: ReceiptDeliveryInput,
@@ -561,72 +592,63 @@ async function runReceiptDelivery(
     const actor = await authorize(tx, token, PAYMENTS_MANAGE_PERMISSION);
     const row = await findReceiptWithSources(tx, transactionId);
     if (!row?.receipt) throw receiptNotFound();
-    const originalDelivered =
-      (await findOriginalReceiptDeliveryAudit(tx, row.receipt.id)) !== null;
-    const copyKind: ReceiptCopyKind =
-      input.copyKind === "COPY" || originalDelivered ? "COPY" : "ORIGINAL";
+    const claimedOriginal =
+      input.copyKind !== "COPY" &&
+      (await claimOriginalReceiptDelivery(tx, row.receipt.id));
+    const copyKind: ReceiptCopyKind = claimedOriginal ? "ORIGINAL" : "COPY";
     return {
       actorId: actor.id,
       receiptId: row.receipt.id,
       amount: row.amount,
+      claimedOriginal,
       receipt: renderReceipt(row, copyKind),
     };
   }, "RepeatableRead");
-  const { receipt, actorId, receiptId, amount } = delivery;
-  let status: "DELIVERED" | "READY_TO_PRINT" = "READY_TO_PRINT";
-  let recipient: string | null = null;
-  if (input.channel === "EMAIL") {
-    await sendReceiptEmail(input.recipient, receipt, deps?.mailer);
-    status = "DELIVERED";
-    recipient = input.recipient;
-  } else {
-    await sendReceiptToPrinter(receipt, deps?.printer);
+  const { receipt, actorId, receiptId, amount, claimedOriginal } = delivery;
+  let dispatched: { status: "DELIVERED" | "READY_TO_PRINT"; recipient: string | null };
+  try {
+    dispatched = await dispatchChannel(input, receipt, deps);
+  } catch (error) {
+    if (claimedOriginal) {
+      await transaction((tx) =>
+        releaseOriginalReceiptDeliveryClaim(tx, receiptId),
+      );
+    }
+    throw error;
   }
   await transaction(async (tx) => {
-    const auditEntry =
-      receipt.copyKind === "COPY"
-        ? buildReceiptReprintedAudit({
-            receiptId,
-            transactionId,
-            employeeId: actorId,
-            amount,
-          })
-        : buildReceiptDeliveredAudit({
-            receiptId,
-            transactionId,
-            employeeId: actorId,
-            amount,
-          });
-    await audit(tx, auditEntry);
+    if (claimedOriginal) {
+      await audit(
+        tx,
+        buildReceiptDeliveredAudit({
+          receiptId,
+          transactionId,
+          employeeId: actorId,
+          amount,
+        }),
+      );
+      await markOriginalReceiptDelivered(tx, receiptId);
+      return;
+    }
+    await audit(
+      tx,
+      buildReceiptReprintedAudit({
+        receiptId,
+        transactionId,
+        employeeId: actorId,
+        amount,
+      }),
+    );
   });
   const deliveredAt = (deps?.now?.() ?? new Date()).toISOString();
   return {
     receiptId: receipt.receiptId,
     transactionId: receipt.transactionId,
     channel: input.channel,
-    status,
-    recipient,
+    status: dispatched.status,
+    recipient: dispatched.recipient,
     deliveredAt,
     retryable: false,
     receipt,
   };
-}
-
-/**
- * Deliver an existing receipt over email or to the print dispatcher. Calls for
- * the same transaction are serialized so concurrent first deliveries cannot
- * emit two `ORIGINAL` documents. The document is loaded inside a
- * `RepeatableRead` snapshot, then the side effect runs outside the transaction
- * so a failed send never removes or mutates the persisted receipt and remains
- * retryable.
- */
-export function deliverReceipt(
-  token: string,
-  transactionId: number,
-  input: ReceiptDeliveryInput,
-  deps?: ReceiptServiceDeps,
-): Promise<ReceiptDeliveryResultDto> {
-  return withReceiptDeliveryLock(transactionId, () =>
-    runReceiptDelivery(token, transactionId, input, deps),
-  );
 }

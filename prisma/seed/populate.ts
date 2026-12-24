@@ -138,7 +138,12 @@ export async function populate(
       await tx.eventSurcharge.createMany({ data: data.eventSurcharge });
       await tx.paymentTransaction.createMany({ data: data.paymentTransaction });
       await tx.paymentAllocation.createMany({ data: data.paymentAllocation });
-      await tx.receipt.createMany({ data: data.receipt });
+      await tx.receipt.createMany({
+        data: data.receipt.map((row) => ({
+          ...row,
+          snapshot: row.snapshot ?? undefined,
+        })),
+      });
       await tx.itemCancellationRequest.createMany({
         data: data.itemCancellationRequest,
       });
