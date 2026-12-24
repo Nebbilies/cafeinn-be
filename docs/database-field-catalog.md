@@ -549,7 +549,7 @@ Source: `YEU_CAU_HOAN`.
 
 ## ChargeAdjustmentRequest (`charge_adjustment_requests`)
 
-Added by migration `202612240002_refund_idempotency_and_charge_adjustments`. Approval-gated pre-collection waivers and discounts on an event surcharge or finalized room rental charge.
+Added by migration `202612240003_refund_idempotency_and_charge_adjustments`. Approval-gated pre-collection waivers and discounts on an event surcharge or finalized room rental charge.
 
 | Source field | SQL column | Prisma field | Native type | Nullable | Keys/reference | Default/update |
 | --- | --- | --- | --- | --- | --- | --- |

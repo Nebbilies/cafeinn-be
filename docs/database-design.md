@@ -316,7 +316,7 @@ Opening a shift stores its non-negative adjustment in the existing signed `openi
 
 ## Cancellation, refund idempotency, and charge adjustment extension (2026-12-24)
 
-Migration `202612240002_refund_idempotency_and_charge_adjustments` is additive and preserves all existing cancellation, refund, allocation, surcharge, and rental rows.
+Migration `202612240003_refund_idempotency_and_charge_adjustments` is additive and preserves all existing cancellation, refund, allocation, surcharge, and rental rows.
 
 - `item_cancellation_requests` gains nullable `employee_id` (`FK -> employees`, `RESTRICT`, indexed), binary-collated unique `request_key` (`VARCHAR(128) COLLATE utf8mb4_bin`), and nullable `request_fingerprint` (`VARCHAR(64)`) so legacy rows remain valid while new cancellations are attributed and idempotent.
 - `refund_requests` gains nullable `requested_by_id` (`FK -> employees`, `RESTRICT`, indexed), binary-collated unique `request_key` (`VARCHAR(128) COLLATE utf8mb4_bin`), nullable `request_fingerprint` (`VARCHAR(64)`), and nullable `returned_items` (`JSON`) so item-return quantities persist across approval and execution in later shifts.
