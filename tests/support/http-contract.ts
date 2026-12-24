@@ -14,6 +14,10 @@ export type OpenApiSchema = {
   required?: string[];
   anyOf?: OpenApiSchema[];
   additionalProperties?: boolean;
+  minimum?: number;
+  maximum?: number;
+  minLength?: number;
+  maxLength?: number;
 };
 
 export type OpenApiOperation = {
@@ -23,7 +27,7 @@ export type OpenApiOperation = {
     required?: boolean;
     content?: { 'application/json'?: { schema?: OpenApiSchema } };
   };
-  parameters?: { name: string }[];
+  parameters?: { name: string; schema?: Record<string, unknown> }[];
   responses: Record<
     string,
     { description?: string; content?: { 'application/json'?: { schema?: OpenApiSchema } } }
@@ -308,10 +312,13 @@ export const ROOM_RENTAL_ORDER_PROPERTY_NAMES = [
 ] as const;
 
 export function openApiParameters(operation: {
-  parameters: readonly { name: string; schema: Record<string, unknown> }[];
+  parameters?: readonly { name: string; schema?: Record<string, unknown> }[];
 }): Record<string, Record<string, unknown>> {
   return Object.fromEntries(
-    operation.parameters.map((parameter) => [parameter.name, parameter.schema]),
+    (operation.parameters ?? []).map((parameter) => [
+      parameter.name,
+      parameter.schema ?? {},
+    ]),
   );
 }
 

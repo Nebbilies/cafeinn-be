@@ -20,6 +20,7 @@ import { orderPaths } from "./orders-openapi.ts";
 import { paymentPaths, paymentSecuritySchemes } from "./payments-openapi.ts";
 import { rentalPaths } from "./rentals-openapi.ts";
 import { shiftPaths } from "./shifts-openapi.ts";
+import { refundPaths } from "./refunds-openapi.ts";
 
 export const openApiDocument = {
   openapi: "3.0.3",
@@ -72,6 +73,11 @@ export const openApiDocument = {
       description:
         "Order payable sources, collections, payment intents, and reconciliation.",
     },
+    {
+      name: "Refunds",
+      description:
+        "Item and order cancellations and refund request workflows.",
+    },
   ],
   components: {
     securitySchemes: {
@@ -104,6 +110,7 @@ export const openApiDocument = {
     ...orderPaths,
     ...paymentPaths,
     ...shiftPaths,
+    ...refundPaths,
     "/api/v1/health": {
       get: {
         tags: ["Health"],
