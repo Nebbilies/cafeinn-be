@@ -6,6 +6,7 @@ import { expensePaths } from "./expenses-openapi.ts";
 import { profitReportPaths } from "./profit-reports-openapi.ts";
 import { auditLogPaths } from "./audit-logs-openapi.ts";
 import { collectionRefundPaths } from "./collection-refunds-openapi.ts";
+import { chargeAdjustmentPaths } from "./charge-adjustments-openapi.ts";
 import { operationalMetricPaths } from "./operational-metrics-openapi.ts";
 import { menuPaths } from "./menu-openapi.ts";
 import { eventInvitationPaths } from "./event-invitations-openapi.ts";
@@ -78,6 +79,11 @@ export const openApiDocument = {
       description:
         "Item and order cancellations and refund request workflows.",
     },
+    {
+      name: "Charge adjustments",
+      description:
+        "Approval-gated pre-collection waivers and reductions on event surcharges and finalized room rental charges.",
+    },
   ],
   components: {
     securitySchemes: {
@@ -96,6 +102,7 @@ export const openApiDocument = {
     ...profitReportPaths,
     ...auditLogPaths,
     ...collectionRefundPaths,
+    ...chargeAdjustmentPaths,
     ...operationalMetricPaths,
     ...menuPaths,
     ...eventInvitationPaths,

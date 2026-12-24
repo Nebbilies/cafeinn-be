@@ -372,3 +372,55 @@ export async function withClosedShift(
     });
   }
 }
+
+/** Password of the refund-duty accounts created by `seedRefundStaff`. */
+export const REFUND_STAFF_PASSWORD = "refund-duty-Pass-123";
+
+/**
+ * The grants the refund and charge-adjustment suites sign in with: one cashier
+ * holding `sales.manage` and `refunds.request`, and one duty manager holding
+ * `refunds.approve`. The migrated schema starts without permission rows, so the
+ * suite creates the grants it needs.
+ */
+export async function seedRefundStaff(db: PrismaClient) {
+  const salesManage = await db.permission.create({
+    data: { code: "sales.manage" },
+  });
+  const refundRequest = await db.permission.create({
+    data: { code: "refunds.request" },
+  });
+  const refundApprove = await db.permission.create({
+    data: { code: "refunds.approve" },
+  });
+  const salesRole = await db.role.create({
+    data: {
+      name: "SALES_STAFF",
+      rolePermissions: {
+        create: [
+          { permissionId: salesManage.id },
+          { permissionId: refundRequest.id },
+        ],
+      },
+    },
+  });
+  const managerRole = await db.role.create({
+    data: {
+      name: "ADMIN",
+      rolePermissions: { create: [{ permissionId: refundApprove.id }] },
+    },
+  });
+  const passwordHash = await hashPassword(REFUND_STAFF_PASSWORD);
+  const cashier = await createStaffAccount(
+    db,
+    "refund-cashier",
+    salesRole.id,
+    passwordHash,
+  );
+  const manager = await createStaffAccount(
+    db,
+    "refund-manager",
+    managerRole.id,
+    passwordHash,
+  );
+  return { cashier, manager };
+}

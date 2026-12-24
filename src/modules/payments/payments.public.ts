@@ -3,7 +3,9 @@ import type { PaymentMethod } from "../../generated/prisma/enums.ts";
 import {
   findConfirmedCollectionRowById,
   listConfirmedCollectionRowsForOrder,
+  sumConfirmedSourceCollectionTotals,
   type ConfirmedCollectionRow,
+  type SourceCollectionTotals,
 } from "./payments.repository.ts";
 
 export { REFUND_RESERVING_STATUSES } from "./payments.constants.ts";
@@ -96,4 +98,21 @@ export async function listConfirmedCollectionsForOrder(
 ): Promise<ConfirmedCollectionRecord[]> {
   const rows = await listConfirmedCollectionRowsForOrder(tx, orderId);
   return rows.map(toConfirmedCollectionRecord);
+}
+
+export type { SourceCollectionTotals };
+
+/**
+ * Narrow read seam for charge adjustments: how much confirmed collection money
+ * already covers each event surcharge and room rental, so a reduction can be
+ * bounded by what the guest still owes.
+ */
+export function sumConfirmedSourceCollections(
+  tx: Transaction,
+  source: {
+    eventSurchargeIds: readonly number[];
+    roomRentalIds: readonly number[];
+  },
+): Promise<SourceCollectionTotals> {
+  return sumConfirmedSourceCollectionTotals(tx, source);
 }

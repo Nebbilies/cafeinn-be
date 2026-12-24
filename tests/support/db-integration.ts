@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { getPrisma } from '../../src/database/prisma.ts';
-import type { Transaction } from '../../src/database/transaction.ts';
+import { transaction, type Transaction } from '../../src/database/transaction.ts';
 
 /** Sends one JSON request and parses the body, so guarded suites share one HTTP idiom. */
 export async function requestJson(
@@ -44,8 +44,8 @@ export async function login(base: string, identifier: string, password: string) 
  * A `Prisma.join` interpolation arrives as one value wrapping the joined ID list.
  */
 export function isRowLockOn(
-  strings: TemplateStringsArray,
-  values: unknown[],
+  strings: readonly string[],
+  values: readonly unknown[],
   table: string,
   id: number,
 ) {
@@ -99,4 +99,38 @@ export async function waitForLockPoint(
   if (outcome === 'timeout') {
     throw new Error(`${label} did not reach its lock query within 5000 ms`);
   }
+}
+
+/** One release-once gate that lets a test hold and then free a worker. */
+export function createGate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((res) => {
+    resolve = res;
+  });
+  return { promise, open: resolve };
+}
+
+/**
+ * Empty every base table of the isolated schema except Prisma's migration
+ * ledger. View definitions stay intact; foreign-key checks are disabled only
+ * inside this connection so a suite can reset any seeded chain.
+ */
+export async function clearTestDatabase() {
+  const db = getPrisma();
+  const tables = await db.$queryRaw<{ name: string }[]>`
+    SELECT table_name AS name
+    FROM information_schema.tables
+    WHERE table_schema = DATABASE()
+      AND table_type = 'BASE TABLE'
+      AND table_name <> '_prisma_migrations'`;
+  await transaction(async (tx) => {
+    await tx.$executeRawUnsafe('SET FOREIGN_KEY_CHECKS = 0');
+    try {
+      for (const { name } of tables) {
+        await tx.$executeRawUnsafe(`DELETE FROM \`${name}\``); // NOSONAR -- sequential cleanup on one connection.
+      }
+    } finally {
+      await tx.$executeRawUnsafe('SET FOREIGN_KEY_CHECKS = 1');
+    }
+  });
 }

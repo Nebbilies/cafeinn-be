@@ -22,6 +22,7 @@ export type OpenApiSchema = {
 };
 
 export type OpenApiOperation = {
+  summary?: string;
   description?: string;
   security?: unknown;
   requestBody?: {

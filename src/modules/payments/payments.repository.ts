@@ -99,6 +99,55 @@ export type OrderPaymentSourcesRecord = {
   allocations: OrderSucceededAllocationRow[];
 };
 
+/** Per-source confirmed collection sums for charge-adjustment decisions. */
+export type SourceCollectionTotals = {
+  eventSurcharges: Map<number, number>;
+  roomRentals: Map<number, number>;
+};
+
+/**
+ * Sum `SUCCEEDED` `COLLECTION` allocation amounts per event surcharge and room
+ * rental. Both maps are keyed by source ID and omit sources with no collection.
+ */
+export async function sumConfirmedSourceCollectionTotals(
+  tx: Transaction,
+  source: {
+    eventSurchargeIds: readonly number[];
+    roomRentalIds: readonly number[];
+  },
+): Promise<SourceCollectionTotals> {
+  const totals: SourceCollectionTotals = {
+    eventSurcharges: new Map(),
+    roomRentals: new Map(),
+  };
+  const scopes: Prisma.PaymentAllocationWhereInput[] = [];
+  if (source.eventSurchargeIds.length > 0) {
+    scopes.push({ eventSurchargeId: { in: [...source.eventSurchargeIds] } });
+  }
+  if (source.roomRentalIds.length > 0) {
+    scopes.push({ roomRentalId: { in: [...source.roomRentalIds] } });
+  }
+  if (scopes.length === 0) return totals;
+  const rows = await tx.paymentAllocation.findMany({
+    where: {
+      transaction: { kind: "COLLECTION", status: "SUCCEEDED" },
+      OR: scopes,
+    },
+    select: { amount: true, eventSurchargeId: true, roomRentalId: true },
+  });
+  for (const row of rows) {
+    if (row.eventSurchargeId !== null) {
+      const current = totals.eventSurcharges.get(row.eventSurchargeId) ?? 0;
+      totals.eventSurcharges.set(row.eventSurchargeId, current + row.amount);
+    }
+    if (row.roomRentalId !== null) {
+      const current = totals.roomRentals.get(row.roomRentalId) ?? 0;
+      totals.roomRentals.set(row.roomRentalId, current + row.amount);
+    }
+  }
+  return totals;
+}
+
 export type ConfirmedCollectionRow = Prisma.PaymentTransactionGetPayload<{
   select: typeof confirmedCollectionFields;
 }>;

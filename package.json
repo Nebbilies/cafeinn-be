@@ -32,6 +32,7 @@
     "test:payments:db": "node --test tests/payments.integration.ts",
     "test:refunds:db": "node --test tests/refunds.integration.ts",
     "test:refund-ledger:db": "node --test tests/refund-ledger.integration.ts",
+    "test:charge-adjustments:db": "node --test tests/charge-adjustments.integration.ts",
     "db:validate": "prisma validate",
     "db:generate": "prisma generate"
   },

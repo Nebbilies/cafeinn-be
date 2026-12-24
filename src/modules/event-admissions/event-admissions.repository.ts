@@ -100,6 +100,66 @@ export function createSurcharge(
   });
 }
 
+/** One event surcharge as billed on its order, without attendance context. */
+export type LockedEventSurcharge = {
+  id: number;
+  orderId: number | null;
+  amount: number;
+};
+
+type RawLockedEventSurcharge = {
+  id: number | bigint;
+  orderId: number | bigint | null;
+  amount: number | bigint;
+};
+
+function toLockedEventSurcharge(
+  row: RawLockedEventSurcharge,
+): LockedEventSurcharge {
+  return {
+    id: Number(row.id),
+    orderId: row.orderId === null ? null : Number(row.orderId),
+    amount: Number(row.amount),
+  };
+}
+
+/** Lock one event surcharge row `FOR UPDATE` inside the caller's transaction. */
+export async function lockEventSurchargeRow(
+  tx: Transaction,
+  surchargeId: number,
+): Promise<LockedEventSurcharge | null> {
+  const [row] = await tx.$queryRaw<RawLockedEventSurcharge[]>`
+    SELECT id, order_id AS orderId, amount
+    FROM event_surcharges
+    WHERE id = ${surchargeId}
+    FOR UPDATE`;
+  return row === undefined ? null : toLockedEventSurcharge(row);
+}
+
+/** Read one event surcharge before the caller acquires its row lock. */
+export function findEventSurchargeRow(
+  tx: Transaction,
+  surchargeId: number,
+): Promise<LockedEventSurcharge | null> {
+  return tx.eventSurcharge.findUnique({
+    where: { id: surchargeId },
+    select: { id: true, orderId: true, amount: true },
+  });
+}
+
+/** Rewrite the billed amount of one locked surcharge row, leaving attendance untouched. */
+export function updateEventSurchargeAmount(
+  tx: Transaction,
+  surchargeId: number,
+  amount: number,
+): Promise<{ id: number; amount: number }> {
+  return tx.eventSurcharge.update({
+    where: { id: surchargeId },
+    data: { amount },
+    select: { id: true, amount: true },
+  });
+}
+
 export function setArrivalStatus(
   tx: Transaction,
   id: number,

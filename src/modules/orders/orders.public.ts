@@ -92,6 +92,21 @@ export async function readOrderAmountSummary(
   return { orderId, status: order.status, ...summarizeOrderAmounts(sources) };
 }
 
+/**
+ * Mark one locked order `PAID` once nothing remains due. A concurrently closed
+ * order is left untouched, so the caller can report whether the transition ran.
+ */
+export async function markOrderPaid(
+  tx: Transaction,
+  orderId: number,
+): Promise<boolean> {
+  const result = await tx.order.updateMany({
+    where: { id: orderId, status: "OPEN" },
+    data: { status: "PAID" },
+  });
+  return result.count === 1;
+}
+
 /** Totals of a closed order without rewriting collected history. */
 async function readClosedOrderTotals(
   tx: Transaction,

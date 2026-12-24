@@ -9,6 +9,7 @@ import {
   lockRentalRow,
   lockRentalRowsOrdered,
   readRentalChain,
+  updateRentalAmountRow,
   type RentalContext,
 } from "./rentals.repository.ts";
 
@@ -135,4 +136,16 @@ export function lockRentalWithChain(
   rentalId: number,
 ): Promise<LockedRentalWithChain> {
   return lockRentalWithChainAttempt(tx, rentalId, 1);
+}
+
+/**
+ * Persist the adjusted room-charge amount of one rental the caller already
+ * locked. The stay's check-in, check-out, and readiness state are untouched.
+ */
+export function updateRentalAmount(
+  tx: Transaction,
+  rentalId: number,
+  amount: number,
+): Promise<{ id: number; amount: number | null }> {
+  return updateRentalAmountRow(tx, rentalId, amount);
 }
