@@ -2,14 +2,20 @@ import { Router } from "express";
 import { requireToken } from "../auth/auth-cookie.ts";
 import {
   createRefundRequestInput,
+  executeRefundInput,
   itemCancellationInput,
   itemCancellationItemId,
   orderCancelInput,
   orderCancellationOrderId,
+  reconcileRefundInput,
   refundDecisionInput,
   refundListQuery,
   refundRequestId,
 } from "./refunds.schema.ts";
+import {
+  executeRefundRequest,
+  reconcileRefundRequest,
+} from "./refunds.execution.service.ts";
 import {
   approveRefundRequest,
   createManualRefundRequest,
@@ -74,4 +80,19 @@ refundRoutes.post("/:id/reject", async (req, res) => {
   const id = refundRequestId.parse(req.params.id);
   const input = refundDecisionInput.parse(req.body ?? {});
   res.json(await rejectRefundRequest(token, id, input));
+});
+
+refundRoutes.post("/:id/execute", async (req, res) => {
+  const token = requireToken(req);
+  const id = refundRequestId.parse(req.params.id);
+  const input = executeRefundInput.parse(req.body ?? {});
+  const result = await executeRefundRequest(token, id, input);
+  res.status(result.replayed ? 200 : 201).json(result);
+});
+
+refundRoutes.post("/:id/reconcile", async (req, res) => {
+  const token = requireToken(req);
+  const id = refundRequestId.parse(req.params.id);
+  const input = reconcileRefundInput.parse(req.body ?? {});
+  res.json(await reconcileRefundRequest(token, id, input));
 });

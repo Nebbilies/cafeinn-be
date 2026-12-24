@@ -66,7 +66,7 @@ function normalizeReturnedItems(
   );
 }
 
-function parseStoredReturnedItems(value: unknown): ReturnedItem[] | null {
+export function parseStoredReturnedItems(value: unknown): ReturnedItem[] | null {
   if (value === null || value === undefined) return null;
   const parsed = storedReturnedItemsSchema.safeParse(value);
   return parsed.success ? parsed.data : null;
@@ -121,7 +121,7 @@ export function presentCreatedRefundSummary(
   };
 }
 
-function presentRefundRequest(
+export function presentRefundRequest(
   row: RefundRequestDetailRow,
   balance: RefundBalanceBreakdown,
 ): RefundRequestDto {

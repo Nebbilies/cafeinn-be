@@ -288,6 +288,21 @@ export async function findRefundRequestAllocationId(
   return row?.allocationId ?? null;
 }
 
+export function findRefundRequestExecutionMeta(
+  tx: Transaction,
+  id: number,
+) {
+  return tx.refundRequest.findUnique({
+    where: { id },
+    select: {
+      id: true,
+      allocationId: true,
+      status: true,
+      refundTransactionId: true,
+    },
+  });
+}
+
 export function findRefundRequestsByKeyPrefix(
   tx: Transaction,
   prefix: string,
@@ -392,6 +407,18 @@ export function recordRefundDecision(
       approvalBasis: data.approvalBasis,
       approvedAt: data.approvedAt,
     },
+    select: refundRequestDetailSelect,
+  });
+}
+
+export function markRefundRequestStatus(
+  tx: Transaction,
+  id: number,
+  status: Extract<RefundStatus, "COMPLETED" | "FAILED">,
+): Promise<RefundRequestDetailRow> {
+  return tx.refundRequest.update({
+    where: { id },
+    data: { status },
     select: refundRequestDetailSelect,
   });
 }

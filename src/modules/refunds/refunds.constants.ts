@@ -1,10 +1,20 @@
 export const CANCELLATIONS_MANAGE_PERMISSION = "sales.manage" as const;
 export const REFUNDS_REQUEST_PERMISSION = "refunds.request" as const;
 export const REFUNDS_APPROVE_PERMISSION = "refunds.approve" as const;
+export const REFUNDS_EXECUTE_PERMISSIONS = [
+  CANCELLATIONS_MANAGE_PERMISSION,
+  REFUNDS_REQUEST_PERMISSION,
+] as const;
 export const REFUNDS_READ_PERMISSIONS = [
   REFUNDS_REQUEST_PERMISSION,
   REFUNDS_APPROVE_PERMISSION,
 ] as const;
+
+export {
+  MAX_BANK_REFERENCE_LENGTH,
+  MAX_RECONCILIATION_NOTE_LENGTH,
+  MAX_TRANSFER_CONTENT_LENGTH,
+} from "../payments/payments.constants.ts";
 
 export const ORDER_ENTITY_TYPE = "Order" as const;
 export const ITEM_CANCELLATION_ENTITY_TYPE = "ItemCancellationRequest" as const;

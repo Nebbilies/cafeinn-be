@@ -4,6 +4,7 @@ import { paginationParameters } from "../common/pagination.ts";
 import {
   CANCELLATIONS_MANAGE_PERMISSION,
   REFUNDS_APPROVE_PERMISSION,
+  REFUNDS_EXECUTE_PERMISSIONS,
   REFUNDS_REQUEST_PERMISSION,
   REFUND_SOURCE_KINDS,
   REFUND_STATUSES,
@@ -11,11 +12,14 @@ import {
 import {
   createRefundRequestInput,
   createRefundRequestOutput,
+  executeRefundInput,
   itemCancellationInput,
   itemCancellationOutput,
   orderCancelInput,
   orderCancellationOutput,
+  reconcileRefundInput,
   refundDecisionInput,
+  refundExecutionOutput,
   refundRequestDto,
   refundRequestListOutput,
 } from "../modules/refunds/refunds.schema.ts";
@@ -47,8 +51,11 @@ const refundsPath = "/api/v1/refunds";
 const refundDetailPath = "/api/v1/refunds/{id}";
 const refundApprovePath = "/api/v1/refunds/{id}/approve";
 const refundRejectPath = "/api/v1/refunds/{id}/reject";
+const refundExecutePath = "/api/v1/refunds/{id}/execute";
+const refundReconcilePath = "/api/v1/refunds/{id}/reconcile";
 
 const readPermissionsLabel = `${REFUNDS_REQUEST_PERMISSION} or ${REFUNDS_APPROVE_PERMISSION}`;
+const executePermissionsLabel = REFUNDS_EXECUTE_PERMISSIONS.join(" or ");
 
 function refundDecisionOperation(input: {
   summary: string;
@@ -296,4 +303,89 @@ export const refundPaths = {
     conflictDescription:
       "REFUND_DECISION_FINAL when the request is already APPROVED, REJECTED, or COMPLETED.",
   }),
+  [refundExecutePath]: {
+    post: {
+      tags,
+      security,
+      summary: "Execute an approved refund request",
+      description:
+        `Executes an APPROVED refund request at most once inside an open cashier shift using the original collection's ` +
+        `payment method and acquiring locks in the shared deadlock-free order (shift -> collection -> rental -> order -> ` +
+        `allocation -> refund request). For CASH collections, execution atomically creates one SUCCEEDED REFUND ` +
+        `PaymentTransaction (cashTendered null, linked to the open shift and uniquely to the request), transitions the ` +
+        `request to COMPLETED, and writes REFUND_COMPLETED with transactionId, amount, returnedItems, and a unique ` +
+        `revenueImpact DEDUCTION key so shift expectedCash reflects the payout immediately. For BANK_TRANSFER collections, ` +
+        `execution atomically creates one PENDING REFUND PaymentTransaction (cashTendered null) while keeping the request ` +
+        `APPROVED with its reservation intact and outside completed revenue until reconciled; the pending transfer appears ` +
+        `in shift pending handover. Repeated calls against an already-executed APPROVED (PENDING transfer) or COMPLETED ` +
+        `request replay idempotently with 200 replayed true without creating a second transaction or payout. Completing a ` +
+        `surcharge or room-rental refund never releases event attendance, deletes or re-opens a rental, or re-opens a ` +
+        `settled source's dueAmount. Requires ${executePermissionsLabel}.`,
+      parameters: [
+        pathId("id", "Positive 32-bit identifier of the refund request."),
+      ],
+      requestBody: {
+        required: false,
+        content: jsonContent(executeRefundInput, "input"),
+      },
+      responses: {
+        "201": {
+          description:
+            "A refund PaymentTransaction was created and linked uniquely to the request. CASH refunds complete immediately; BANK_TRANSFER refunds stay APPROVED with a PENDING transaction.",
+          content: jsonContent(refundExecutionOutput),
+        },
+        "200": {
+          description:
+            "An already-executed APPROVED (with a linked PENDING bank-transfer transaction) or COMPLETED refund request replayed idempotently without creating another payout.",
+          content: jsonContent(refundExecutionOutput),
+        },
+        ...errorResponses([400, 401, 403, 404, 409, 500], {
+          400: "INVALID_INPUT. The path identifier must be a positive 32-bit integer, transferContent must be 1 to 255 trimmed characters, and requestKey must be 1 to 128 characters without leading or trailing whitespace.",
+          401: "SESSION_REQUIRED. Missing or expired staff session.",
+          403: `ORIGIN_REJECTED on a foreign origin, or FORBIDDEN without ${executePermissionsLabel}.`,
+          404: "REFUND_REQUEST_NOT_FOUND or PAYMENT_ALLOCATION_NOT_FOUND.",
+          409: "SHIFT_NOT_OPEN when no cashier shift is open, REFUND_NOT_APPROVED when the request is not APPROVED (or is FAILED/REJECTED), TRANSACTION_NOT_CONFIRMED when the underlying allocation is not a SUCCEEDED COLLECTION, REFUND_EXCEEDS_BALANCE when the ledger reservation invariant fails, DUPLICATE_IDENTIFIER when requestKey collides with another transaction, or PAYMENT_NOT_RECONCILABLE when an existing linked transaction is invalid.",
+          500: "INTERNAL_ERROR. Details are withheld.",
+        }),
+      },
+    },
+  },
+  [refundReconcilePath]: {
+    post: {
+      tags,
+      security,
+      summary: "Reconcile a pending bank-transfer refund transaction",
+      description:
+        `Resolves a PENDING BANK_TRANSFER refund transaction linked to an APPROVED refund request via the shared payments ` +
+        `refund ledger seam. On outcome SUCCEEDED (requiring a unique trimmed bankReference up to 50 characters), marks ` +
+        `the transaction SUCCEEDED, transitions the request to COMPLETED, and writes REFUND_COMPLETED with transactionId, ` +
+        `amount, returnedItems, and a unique revenueImpact DEDUCTION key in the same transaction. On outcome FAILED ` +
+        `(requiring a non-empty trimmed reason up to 255 characters), marks the transaction RETURNED and sets the request ` +
+        `FAILED while keeping the reservation intact until an approver explicitly rejects it with ${REFUNDS_APPROVE_PERMISSION}. ` +
+        `Repeated identical reconcile calls replay idempotently with replayed true. Completing a refund never releases event ` +
+        `attendance, deletes or re-opens a rental, or re-opens a settled source's dueAmount. Requires ${REFUNDS_APPROVE_PERMISSION}.`,
+      parameters: [
+        pathId("id", "Positive 32-bit identifier of the refund request."),
+      ],
+      requestBody: {
+        required: true,
+        content: jsonContent(reconcileRefundInput, "input"),
+      },
+      responses: {
+        "200": {
+          description:
+            "The pending bank-transfer refund transaction was finalized (or replayed idempotently) with the requested outcome.",
+          content: jsonContent(refundExecutionOutput),
+        },
+        ...errorResponses([400, 401, 403, 404, 409, 500], {
+          400: "INVALID_INPUT. The path identifier must be a positive 32-bit integer; SUCCEEDED requires trimmed bankReference (1 to 50 chars) and optional reconciliationNote; FAILED requires trimmed reason (1 to 255 chars) and optional bankReference.",
+          401: "SESSION_REQUIRED. Missing or expired staff session.",
+          403: `ORIGIN_REJECTED on a foreign origin, or FORBIDDEN without ${REFUNDS_APPROVE_PERMISSION}.`,
+          404: "REFUND_REQUEST_NOT_FOUND, PAYMENT_TRANSACTION_NOT_FOUND, or PAYMENT_ALLOCATION_NOT_FOUND.",
+          409: "PAYMENT_NOT_RECONCILABLE when the request has no linked PENDING bank-transfer refund transaction or conflicts with a finalized state, DUPLICATE_IDENTIFIER when bankReference is already recorded on another transaction, REFUND_NOT_APPROVED when the request is not APPROVED, REFUND_DECISION_FINAL when a failed request was already rejected, or SHIFT_NOT_OPEN when no shift can be attributed.",
+          500: "INTERNAL_ERROR. Details are withheld.",
+        }),
+      },
+    },
+  },
 } as const;

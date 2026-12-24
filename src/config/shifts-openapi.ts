@@ -216,7 +216,7 @@ export const shiftPaths = {
       description:
         `Returns the open shift, expected drawer cash, movement breakdown, pending handover and closing revision. ` +
         `Cash collected and awaiting reconciliation is included in drawer cash and displayed separately. ` +
-        `Pending payments and bank transfers are excluded from expected drawer cash. ` +
+        `Pending bank-transfer collections and refunds are excluded from expected drawer cash and listed in pending handover. ` +
         `Reconciliation transactions recorded without a shift carry a null receivedInShiftId. ` +
         `Requires ${SHIFTS_MANAGE_PERMISSION}.`,
       security: [{ staffCookie: [] }],

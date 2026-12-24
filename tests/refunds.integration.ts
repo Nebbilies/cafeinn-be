@@ -6,9 +6,14 @@ import {
   createRefundRequestOutput,
   itemCancellationOutput,
   orderCancellationOutput,
+  refundExecutionOutput,
   refundRequestDto,
   refundRequestListOutput,
 } from "../src/modules/refunds/refunds.schema.ts";
+import { collectionReportOutput } from "../src/modules/collection-refunds/collection-refunds.schema.ts";
+import { collectRevenueDeductions } from "../src/modules/profit-reports/profit-revenue-deductions.ts";
+import { currentShiftOutput, handoverPreviewOutput, shiftCloseOutput } from "../src/modules/shifts/shifts.schema.ts";
+import { vietnamDateRange } from "../src/common/utils/time-interval.ts";
 import { hashPassword } from "../src/modules/auth/auth-password.ts";
 import { login, requestJson } from "./support/db-integration.ts";
 import { serve } from "./support/http-fixture.ts";
@@ -26,6 +31,7 @@ import {
   seedOrdersBase,
   seedOrderStaff,
   seedRental,
+  withClosedShift,
 } from "./support/orders-fixture.ts";
 import { refundsTestDatabaseUrl } from "./support/refunds-test-database.ts";
 
@@ -43,6 +49,8 @@ const orderCancelPath = (orderId: number) => `${ordersPath}/${orderId}/cancel`;
 const refundDetailPath = (id: number) => `${refundsPath}/${id}`;
 const refundApprovePath = (id: number) => `${refundsPath}/${id}/approve`;
 const refundRejectPath = (id: number) => `${refundsPath}/${id}/reject`;
+const refundExecutePath = (id: number) => `${refundsPath}/${id}/execute`;
+const refundReconcilePath = (id: number) => `${refundsPath}/${id}/reconcile`;
 
 async function seedRefundStaff() {
   const passwordHash = await hashPassword(ORDERS_STAFF_PASSWORD);
@@ -87,7 +95,10 @@ async function seedRefundStaff() {
   return { requester, approver };
 }
 
-async function refundAudits(action: "REFUND_REQUESTED" | "REFUND_APPROVED" | "REFUND_REJECTED", refundId: number) {
+async function refundAudits(
+  action: "REFUND_REQUESTED" | "REFUND_APPROVED" | "REFUND_REJECTED" | "REFUND_COMPLETED",
+  refundId: number,
+) {
   const rows = await db.auditLog.findMany({
     where: { action, entityType: "RefundRequest" },
     orderBy: { id: "asc" },
@@ -1078,5 +1089,511 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
     assert.equal(persisted.length, 1);
     assert.equal(persisted[0]!.amount, 60_000);
     assert.equal(persisted[0]!.status, "PENDING_APPROVAL");
+  });
+
+  await context.test("executes cash refunds atomically, updates expectedCash, replays idempotently, and blocks unapproved or closed-shift execution", async () => {
+    const reportsPerm = await db.permission.create({
+      data: { code: "reports.read" },
+    });
+    const adminRole = await db.role.findUniqueOrThrow({ where: { name: "ADMIN" } });
+    await db.rolePermission.create({
+      data: { roleId: adminRole.id, permissionId: reportsPerm.id },
+    });
+
+    const shiftBeforeRes = await requestJson(server, "GET", "/api/v1/shifts/current", requester.cookie);
+    assert.equal(shiftBeforeRes.status, 200);
+    const shiftBefore = currentShiftOutput.parse(shiftBeforeRes.body);
+
+    const order = await seedOrder(db, { shiftId: base.shift.id, status: "PAID", totalAmount: 80_000 });
+    const item = await seedOrderItem(db, {
+      orderId: order.id,
+      menuItemId: base.menuItem.id,
+      quantity: 2,
+      unitPrice: 40_000,
+    });
+    const cashCollection = await db.paymentTransaction.create({
+      data: {
+        receivedInShiftId: base.shift.id,
+        kind: "COLLECTION",
+        method: "CASH",
+        amount: 80_000,
+        status: "SUCCEEDED",
+        cashTendered: 100_000,
+        targetOrderId: order.id,
+        paymentAllocations: { create: { orderId: order.id, amount: 80_000 } },
+      },
+      include: { paymentAllocations: true },
+    });
+    const allocId = cashCollection.paymentAllocations[0]!.id;
+
+    const createdRes = await requestJson(server, "POST", refundsPath, requester.cookie, {
+      allocationId: allocId,
+      amount: 40_000,
+      reason: "Cash guest returned one drink",
+      returnedItems: [{ orderItemId: item.id, quantity: 1 }],
+    });
+    assert.equal(createdRes.status, 201);
+    const refund = createRefundRequestOutput.parse(createdRes.body);
+
+    // Unapproved execution is refused.
+    const unapprovedExec = await requestJson(server, "POST", refundExecutePath(refund.id), requester.cookie, {});
+    assert.equal(unapprovedExec.status, 409);
+    assert.equal(unapprovedExec.body.error.code, "REFUND_NOT_APPROVED");
+
+    const approvedRes = await requestJson(server, "POST", refundApprovePath(refund.id), approver.cookie, {
+      approvalBasis: "Verified cash refund",
+    });
+    assert.equal(approvedRes.status, 200);
+
+    // Execution without an open shift is refused.
+    await withClosedShift(db, base.shift.id, async () => {
+      const closedExec = await requestJson(server, "POST", refundExecutePath(refund.id), requester.cookie, {});
+      assert.equal(closedExec.status, 409);
+      assert.equal(closedExec.body.error.code, "SHIFT_NOT_OPEN");
+    });
+
+    // Concurrent execute calls create at most one PaymentTransaction and payout.
+    const [execA, execB] = await Promise.all([
+      requestJson(server, "POST", refundExecutePath(refund.id), requester.cookie, {}),
+      requestJson(server, "POST", refundExecutePath(refund.id), requester.cookie, {}),
+    ]);
+    const execStatuses = [execA.status, execB.status].toSorted((left, right) => left - right);
+    assert.deepEqual(execStatuses, [200, 201]);
+    const firstExec = refundExecutionOutput.parse(execA.status === 201 ? execA.body : execB.body);
+    const replayExec = refundExecutionOutput.parse(execA.status === 200 ? execA.body : execB.body);
+
+    assert.equal(firstExec.replayed, false);
+    assert.equal(replayExec.replayed, true);
+    assert.equal(firstExec.status, "COMPLETED");
+    assert.equal(replayExec.status, "COMPLETED");
+    assert.equal(firstExec.refundTransaction.id, replayExec.refundTransaction.id);
+    assert.equal(firstExec.refundTransaction.kind, "REFUND");
+    assert.equal(firstExec.refundTransaction.method, "CASH");
+    assert.equal(firstExec.refundTransaction.status, "SUCCEEDED");
+    assert.equal(firstExec.refundTransaction.cashTendered, null);
+    assert.equal(firstExec.refundTransaction.receivedInShiftId, base.shift.id);
+    assert.equal(firstExec.refundTransactionId, firstExec.refundTransaction.id);
+
+    const shiftAfterRes = await requestJson(server, "GET", "/api/v1/shifts/current", requester.cookie);
+    assert.equal(shiftAfterRes.status, 200);
+    const shiftAfter = currentShiftOutput.parse(shiftAfterRes.body);
+    assert.equal(shiftAfter.expectedCash, shiftBefore.expectedCash + 80_000 - 40_000);
+    assert.equal(shiftAfter.cash.cashRefunds.count, shiftBefore.cash.cashRefunds.count + 1);
+    assert.equal(shiftAfter.cash.cashRefunds.total, shiftBefore.cash.cashRefunds.total + 40_000);
+
+    // Reconcile rejects cash refunds.
+    const reconcileCash = await requestJson(server, "POST", refundReconcilePath(refund.id), approver.cookie, {
+      outcome: "SUCCEEDED",
+      bankReference: "CASH-NOT-BANK-1",
+    });
+    assert.equal(reconcileCash.status, 409);
+    assert.equal(reconcileCash.body.error.code, "PAYMENT_NOT_RECONCILABLE");
+
+    // Verify REFUND_COMPLETED audit evidence satisfies collection-refund and profit report contracts.
+    const completedAudits = await refundAudits("REFUND_COMPLETED", refund.id);
+    assert.equal(completedAudits.length, 1);
+    const completedAudit = completedAudits[0]!;
+    const persistedTx = await db.paymentTransaction.findUniqueOrThrow({
+      where: { id: firstExec.refundTransaction.id },
+    });
+    const persistedReq = await db.refundRequest.findUniqueOrThrow({
+      where: { id: refund.id },
+    });
+    assert.ok(completedAudit.createdAt >= persistedTx.createdAt);
+    assert.ok(completedAudit.createdAt >= persistedReq.createdAt);
+    assert.deepEqual(auditDetails(completedAudit), {
+      transactionId: firstExec.refundTransaction.id,
+      amount: 40_000,
+      returnedItems: [{ orderItemId: item.id, quantity: 1 }],
+      revenueImpact: {
+        kind: "DEDUCTION",
+        key: `refund-request-${refund.id}`,
+      },
+    });
+    const orderSummaryRes = await requestJson(server, "GET", `/api/v1/orders/${order.id}`, requester.cookie);
+    assert.equal(orderSummaryRes.status, 200);
+    assert.equal(orderSummaryRes.body.dueAmount, 0);
+  });
+
+  await context.test("handles bank-transfer pending holds, shift handover, unique bankReference reconciliation, failed holds, and reporting parity", async () => {
+    const shiftOpenRes = await requestJson(server, "GET", "/api/v1/shifts/current", requester.cookie);
+    assert.equal(shiftOpenRes.status, 200);
+    const initialShift = currentShiftOutput.parse(shiftOpenRes.body);
+
+    const order = await seedOrder(db, { shiftId: base.shift.id, status: "PAID", totalAmount: 100_000 });
+    const item = await seedOrderItem(db, {
+      orderId: order.id,
+      menuItemId: base.menuItem.id,
+      quantity: 2,
+      unitPrice: 50_000,
+    });
+    const bankCollection = await seedCollection(db, {
+      shiftId: base.shift.id,
+      amount: 100_000,
+      allocations: [{ orderId: order.id, amount: 100_000 }],
+    });
+    await db.auditLog.create({
+      data: {
+        action: "PAYMENT_CONFIRMED",
+        entityType: "PaymentTransaction",
+        entityKey: { id: bankCollection.id },
+        employeeId: base.employee.id,
+        createdAt: bankCollection.createdAt,
+        details: {
+          transactionId: bankCollection.id,
+          amount: 100_000,
+          fullyPaidOrderIds: [order.id],
+          paidItems: [{ orderItemId: item.id, quantity: 2 }],
+        },
+      },
+    });
+    const allocId = bankCollection.paymentAllocations[0]!.id;
+
+    // 1. Create and approve first bank-transfer refund (will succeed after handover).
+    const todayVietnam = new Date(Date.now() + 7 * 3600_000).toISOString().slice(0, 10);
+    const range = vietnamDateRange(todayVietnam, todayVietnam);
+    const baselineDeductions = await collectRevenueDeductions(
+      db,
+      { fromDate: todayVietnam, toDate: todayVietnam },
+      range,
+    );
+    const firstReq = createRefundRequestOutput.parse(
+      (await requestJson(server, "POST", refundsPath, requester.cookie, {
+        allocationId: allocId,
+        amount: 50_000,
+        reason: "Returned first item paid by transfer",
+        returnedItems: [{ orderItemId: item.id, quantity: 1 }],
+      })).body,
+    );
+    await requestJson(server, "POST", refundApprovePath(firstReq.id), approver.cookie, {
+      approvalBasis: "Verified bank transfer receipt",
+    });
+
+    const execBankRes = await requestJson(server, "POST", refundExecutePath(firstReq.id), requester.cookie, {
+      transferContent: "Refund order #1",
+    });
+    assert.equal(execBankRes.status, 201);
+    const execBank = refundExecutionOutput.parse(execBankRes.body);
+    assert.equal(execBank.status, "APPROVED");
+    assert.equal(execBank.refundTransaction.method, "BANK_TRANSFER");
+    assert.equal(execBank.refundTransaction.status, "PENDING");
+    assert.equal(execBank.refundTransaction.cashTendered, null);
+    assert.equal(execBank.balance.reservedRefundAmount, 50_000);
+    assert.equal(execBank.balance.refundableAmount, 50_000);
+    assert.equal((await refundAudits("REFUND_COMPLETED", firstReq.id)).length, 0);
+
+    // Repeated execute replays idempotently without creating a second transaction.
+    const execBankReplayRes = await requestJson(server, "POST", refundExecutePath(firstReq.id), requester.cookie, {});
+    assert.equal(execBankReplayRes.status, 200);
+    const execBankReplay = refundExecutionOutput.parse(execBankReplayRes.body);
+    assert.equal(execBankReplay.replayed, true);
+    assert.equal(execBankReplay.refundTransaction.id, execBank.refundTransaction.id);
+
+    // Pending bank-transfer refund does not change expectedCash and appears in shift pending handover.
+    const shiftWithPending = currentShiftOutput.parse(
+      (await requestJson(server, "GET", "/api/v1/shifts/current", requester.cookie)).body,
+    );
+    assert.equal(shiftWithPending.expectedCash, initialShift.expectedCash);
+    const pendingEntry = shiftWithPending.pendingHandover.pendingQrTransactions.find(
+      (row) => row.id === execBank.refundTransaction.id,
+    );
+    assert.ok(pendingEntry);
+    assert.equal(pendingEntry.kind, "REFUND");
+    assert.equal(pendingEntry.method, "BANK_TRANSFER");
+    assert.equal(pendingEntry.status, "PENDING");
+    assert.equal(pendingEntry.amount, 50_000);
+
+    // Pending bank-transfer refund is outside completed profit-report deductions.
+    const nowIso = new Date().toISOString();
+    const pendingDeductions = await collectRevenueDeductions(
+      db,
+      { fromDate: todayVietnam, toDate: todayVietnam },
+      range,
+    );
+    assert.ok(
+      pendingDeductions.entries.every(
+        (entry) => entry.sourceId !== `refund:${firstReq.id}`,
+      ),
+    );
+    assert.deepEqual(pendingDeductions.issues, baselineDeductions.issues);
+
+    // Duplicate bankReference is rejected and leaves pending state intact.
+    const otherTx = await db.paymentTransaction.create({
+      data: {
+        receivedInShiftId: base.shift.id,
+        kind: "COLLECTION",
+        method: "BANK_TRANSFER",
+        amount: 10_000,
+        status: "SUCCEEDED",
+        bankReference: "FT-DUP-REF-999",
+      },
+    });
+    try {
+      assert.ok(otherTx.id > 0);
+      const dupRefRes = await requestJson(server, "POST", refundReconcilePath(firstReq.id), approver.cookie, {
+        outcome: "SUCCEEDED",
+        bankReference: "FT-DUP-REF-999",
+      });
+      assert.equal(dupRefRes.status, 409);
+      assert.equal(dupRefRes.body.error.code, "DUPLICATE_IDENTIFIER");
+    } finally {
+      await db.paymentTransaction.delete({ where: { id: otherTx.id } });
+    }
+
+    // Close Shift 1 and verify the pending bank-transfer refund survives in handover snapshot.
+    const closeRes = await requestJson(server, "POST", `/api/v1/shifts/${base.shift.id}/close`, requester.cookie, {
+      revision: shiftWithPending.revision,
+      countedCash: shiftWithPending.expectedCash,
+    });
+    assert.equal(closeRes.status, 200);
+    const closedShift = shiftCloseOutput.parse(closeRes.body);
+    assert.ok(
+      closedShift.handover.pendingQrTransactions.some(
+        (row) => row.id === execBank.refundTransaction.id && row.kind === "REFUND",
+      ),
+    );
+
+    const preview = handoverPreviewOutput.parse(
+      (await requestJson(server, "GET", "/api/v1/shifts/handover-preview", requester.cookie)).body,
+    );
+    const openShift2Res = await requestJson(server, "POST", "/api/v1/shifts/open", requester.cookie, {
+      revision: preview.revision,
+      openingCashAdjustment: 0,
+    });
+    assert.equal(openShift2Res.status, 201);
+
+    // Reconcile SUCCEEDED with unique bankReference completes the request and emits REFUND_COMPLETED.
+    const reconcileOkRes = await requestJson(server, "POST", refundReconcilePath(firstReq.id), approver.cookie, {
+      outcome: "SUCCEEDED",
+      bankReference: "FT-UNIQUE-REF-001",
+      reconciliationNote: "Bank confirmed payout",
+    });
+    assert.equal(reconcileOkRes.status, 200);
+    const reconcileOk = refundExecutionOutput.parse(reconcileOkRes.body);
+    assert.equal(reconcileOk.replayed, false);
+    assert.equal(reconcileOk.status, "COMPLETED");
+    assert.equal(reconcileOk.refundTransaction.status, "SUCCEEDED");
+    assert.equal(reconcileOk.refundTransaction.bankReference, "FT-UNIQUE-REF-001");
+    assert.equal(reconcileOk.refundTransaction.receivedInShiftId, base.shift.id);
+    assert.equal((await refundAudits("REFUND_COMPLETED", firstReq.id)).length, 1);
+
+    // Repeated reconcile SUCCEEDED replays idempotently.
+    const reconcileReplayRes = await requestJson(server, "POST", refundReconcilePath(firstReq.id), approver.cookie, {
+      outcome: "SUCCEEDED",
+      bankReference: "FT-UNIQUE-REF-001",
+    });
+    assert.equal(reconcileReplayRes.status, 200);
+    assert.equal(refundExecutionOutput.parse(reconcileReplayRes.body).replayed, true);
+
+    // Pending handover no longer lists the reconciled refund transaction.
+    const shift2Current = currentShiftOutput.parse(
+      (await requestJson(server, "GET", "/api/v1/shifts/current", requester.cookie)).body,
+    );
+    assert.ok(
+      shift2Current.pendingHandover.pendingQrTransactions.every(
+        (row) => row.id !== execBank.refundTransaction.id,
+      ),
+    );
+
+    // Verify completed refund is included in profit-reports deductions without adding new issues.
+    const afterDeductions = await collectRevenueDeductions(
+      db,
+      { fromDate: todayVietnam, toDate: todayVietnam },
+      range,
+    );
+    assert.deepEqual(afterDeductions.issues, baselineDeductions.issues);
+    const matchedDeduction = afterDeductions.entries.find(
+      (entry) => entry.sourceId === `refund:${firstReq.id}`,
+    );
+    assert.ok(matchedDeduction);
+    assert.equal(matchedDeduction.amount, 50_000);
+
+    // Verify collection-refunds report includes our completed refund cleanly with COMPLETE status.
+    const fromIso = new Date(Date.now() - 2 * 3600_000).toISOString();
+    const toIso = new Date(Date.parse(nowIso) + 2 * 3600_000).toISOString();
+    const reportRes = await requestJson(
+      server,
+      "GET",
+      `/api/v1/collection-refund-reports?from=${encodeURIComponent(fromIso)}&to=${encodeURIComponent(toIso)}&orderId=${order.id}`,
+      approver.cookie,
+    );
+    assert.equal(reportRes.status, 200);
+    const report = collectionReportOutput.parse(reportRes.body);
+    assert.equal(report.dataStatus, "COMPLETE");
+    assert.deepEqual(report.issues, []);
+    assert.ok(report.items.some((row) => row.kind === "REFUND" && row.id === firstReq.id && row.amount === "50000"));
+    assert.equal(report.summary.collected, "100000");
+    assert.equal(report.summary.refunded, "50000");
+    assert.equal(report.summary.net, "50000");
+    assert.equal(report.bestSellingItems.status, "COMPLETE");
+    assert.equal(report.bestSellingItems.items[0]?.quantity, 1);
+
+    // 2. Second bank-transfer refund: reconcile FAILED keeps hold until approver rejects.
+    const secondReq = createRefundRequestOutput.parse(
+      (await requestJson(server, "POST", refundsPath, requester.cookie, {
+        allocationId: allocId,
+        amount: 50_000,
+        reason: "Second item transfer refund",
+      })).body,
+    );
+    await requestJson(server, "POST", refundApprovePath(secondReq.id), approver.cookie, {
+      approvalBasis: "Approved second transfer",
+    });
+    const execSecondRes = await requestJson(server, "POST", refundExecutePath(secondReq.id), requester.cookie, {});
+    assert.equal(execSecondRes.status, 201);
+
+    const failRes = await requestJson(server, "POST", refundReconcilePath(secondReq.id), approver.cookie, {
+      outcome: "FAILED",
+      reason: "Beneficiary account closed",
+    });
+    assert.equal(failRes.status, 200);
+    const failBody = refundExecutionOutput.parse(failRes.body);
+    assert.equal(failBody.replayed, false);
+    assert.equal(failBody.status, "FAILED");
+    assert.equal(failBody.refundTransaction.status, "RETURNED");
+    assert.equal(failBody.refundTransaction.reconciliationNote, "Beneficiary account closed");
+    assert.equal(failBody.balance.reservedRefundAmount, 50_000);
+    assert.equal(failBody.balance.refundableAmount, 0);
+    assert.equal((await refundAudits("REFUND_COMPLETED", secondReq.id)).length, 0);
+
+    // Repeated reconcile FAILED replays idempotently; execute or SUCCEEDED is refused.
+    const failReplayRes = await requestJson(server, "POST", refundReconcilePath(secondReq.id), approver.cookie, {
+      outcome: "FAILED",
+      reason: "Beneficiary account closed",
+    });
+    assert.equal(failReplayRes.status, 200);
+    assert.equal(refundExecutionOutput.parse(failReplayRes.body).replayed, true);
+
+    const execAfterFail = await requestJson(server, "POST", refundExecutePath(secondReq.id), requester.cookie, {});
+    assert.equal(execAfterFail.status, 409);
+    assert.equal(execAfterFail.body.error.code, "REFUND_NOT_APPROVED");
+
+    const okAfterFail = await requestJson(server, "POST", refundReconcilePath(secondReq.id), approver.cookie, {
+      outcome: "SUCCEEDED",
+      bankReference: "FT-CANNOT-REVIVE",
+    });
+    assert.equal(okAfterFail.status, 409);
+    assert.equal(okAfterFail.body.error.code, "PAYMENT_NOT_RECONCILABLE");
+
+    // Only approver rejection releases the hold.
+    const rejectFailedRes = await requestJson(server, "POST", refundRejectPath(secondReq.id), approver.cookie, {
+      approvalBasis: "Confirmed failed transfer; release hold",
+    });
+    assert.equal(rejectFailedRes.status, 200);
+    const rejectedFailed = refundRequestDto.parse(rejectFailedRes.body);
+    assert.equal(rejectedFailed.status, "REJECTED");
+    assert.equal(rejectedFailed.balance.reservedRefundAmount, 0);
+    assert.equal(rejectedFailed.balance.refundableAmount, 50_000);
+
+    // Reconcile FAILED after rejection reports REFUND_DECISION_FINAL.
+    const failAfterReject = await requestJson(server, "POST", refundReconcilePath(secondReq.id), approver.cookie, {
+      outcome: "FAILED",
+      reason: "Already rejected",
+    });
+    assert.equal(failAfterReject.status, 409);
+    assert.equal(failAfterReject.body.error.code, "REFUND_DECISION_FINAL");
+
+    // Restore clean open shift id reference isn't needed because this is the last suite section;
+    // keep surcharge & rental independence test using the currently open shift.
+    const currentShift2 = currentShiftOutput.parse(
+      (await requestJson(server, "GET", "/api/v1/shifts/current", requester.cookie)).body,
+    );
+    const surchargeOrder = await seedOrder(db, {
+      shiftId: currentShift2.shift.id,
+      status: "PAID",
+      totalAmount: 30_000,
+    });
+    const surcharge = await seedEventSurcharge(db, {
+      areaId: base.area.id,
+      orderId: surchargeOrder.id,
+      amount: 30_000,
+    });
+    const checkInBefore = await db.eventCheckIn.findUniqueOrThrow({
+      where: { id: surcharge.checkInId },
+      include: { attendance: true },
+    });
+    const surchargeCashTx = await db.paymentTransaction.create({
+      data: {
+        receivedInShiftId: currentShift2.shift.id,
+        kind: "COLLECTION",
+        method: "CASH",
+        amount: 30_000,
+        status: "SUCCEEDED",
+        cashTendered: 30_000,
+        targetOrderId: surchargeOrder.id,
+        paymentAllocations: {
+          create: { eventSurchargeId: surcharge.id, amount: 30_000 },
+        },
+      },
+      include: { paymentAllocations: true },
+    });
+    const surchargeReq = createRefundRequestOutput.parse(
+      (await requestJson(server, "POST", refundsPath, requester.cookie, {
+        allocationId: surchargeCashTx.paymentAllocations[0]!.id,
+        amount: 30_000,
+        reason: "Event surcharge goodwill refund",
+      })).body,
+    );
+    await requestJson(server, "POST", refundApprovePath(surchargeReq.id), approver.cookie, {
+      approvalBasis: "Approved surcharge refund",
+    });
+    const execSurchargeRes = await requestJson(server, "POST", refundExecutePath(surchargeReq.id), requester.cookie, {});
+    assert.equal(execSurchargeRes.status, 201);
+    const checkInAfter = await db.eventCheckIn.findUnique({
+      where: { id: checkInBefore.id },
+      include: { attendance: true },
+    });
+    assert.ok(checkInAfter !== null);
+    assert.equal(checkInAfter.guestCount, checkInBefore.guestCount);
+    assert.equal(checkInAfter.attendance.id, checkInBefore.attendance.id);
+    const surchargeOrderAfter = await requestJson(server, "GET", `/api/v1/orders/${surchargeOrder.id}`, requester.cookie);
+    assert.equal(surchargeOrderAfter.body.dueAmount, 0);
+
+    // Room-rental refund leaves rental record intact and never re-opens dueAmount.
+    const rental = await seedRental(db, {
+      roomId: base.room.id,
+      checkedInAt: addHours(POS_NOON, -1),
+      checkedOutAt: POS_NOON,
+      amount: 60_000,
+    });
+    const rentalOrder = await seedOrder(db, {
+      shiftId: currentShift2.shift.id,
+      roomRentalId: rental.id,
+      status: "PAID",
+      totalAmount: 60_000,
+    });
+    await linkRentalToOrder(db, rental.id, rentalOrder.id);
+    const rentalCashTx = await db.paymentTransaction.create({
+      data: {
+        receivedInShiftId: currentShift2.shift.id,
+        kind: "COLLECTION",
+        method: "CASH",
+        amount: 60_000,
+        status: "SUCCEEDED",
+        cashTendered: 60_000,
+        targetOrderId: rentalOrder.id,
+        paymentAllocations: {
+          create: { roomRentalId: rental.id, amount: 60_000 },
+        },
+      },
+      include: { paymentAllocations: true },
+    });
+    const rentalReq = createRefundRequestOutput.parse(
+      (await requestJson(server, "POST", refundsPath, requester.cookie, {
+        allocationId: rentalCashTx.paymentAllocations[0]!.id,
+        amount: 60_000,
+        reason: "Room rental AC outage refund",
+      })).body,
+    );
+    await requestJson(server, "POST", refundApprovePath(rentalReq.id), approver.cookie, {
+      approvalBasis: "Approved room refund",
+    });
+    const execRentalRes = await requestJson(server, "POST", refundExecutePath(rentalReq.id), requester.cookie, {});
+    assert.equal(execRentalRes.status, 201);
+    const rentalAfter = await db.roomRental.findUnique({ where: { id: rental.id } });
+    assert.ok(rentalAfter !== null);
+    assert.deepEqual(rentalAfter.checkedOutAt, POS_NOON);
+    const rentalOrderAfter = await requestJson(server, "GET", `/api/v1/orders/${rentalOrder.id}`, requester.cookie);
+    assert.equal(rentalOrderAfter.body.dueAmount, 0);
   });
 });

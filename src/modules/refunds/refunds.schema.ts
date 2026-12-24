@@ -8,9 +8,12 @@ import { paginatedResponse, paginationQuery } from "../../common/pagination.ts";
 import { positiveIntId } from "../../common/schemas/positive-int-id.schema.ts";
 import {
   MAX_APPROVAL_BASIS_LENGTH,
+  MAX_BANK_REFERENCE_LENGTH,
   MAX_CANCELLATION_REASON_LENGTH,
   MAX_CANCELLATION_REQUEST_KEY_LENGTH,
+  MAX_RECONCILIATION_NOTE_LENGTH,
   MAX_RETURNED_ITEMS,
+  MAX_TRANSFER_CONTENT_LENGTH,
   REFUND_SOURCE_KINDS,
   REFUND_STATUSES,
 } from "./refunds.constants.ts";
@@ -99,6 +102,37 @@ export const createRefundRequestInput = z.strictObject({
 });
 
 export const refundDecisionInput = z.strictObject({ approvalBasis });
+
+const bankReference = trimmedText(
+  MAX_BANK_REFERENCE_LENGTH,
+  "Unique bank transfer reference; surrounding whitespace is trimmed.",
+);
+
+const reconciliationNote = trimmedText(
+  MAX_RECONCILIATION_NOTE_LENGTH,
+  "Reconciliation note or failure reason; surrounding whitespace is trimmed.",
+);
+
+export const executeRefundInput = z.strictObject({
+  transferContent: trimmedText(
+    MAX_TRANSFER_CONTENT_LENGTH,
+    "Optional transfer note stored on bank-transfer refund transactions.",
+  ).optional(),
+  requestKey,
+});
+
+export const reconcileRefundInput = z.discriminatedUnion("outcome", [
+  z.strictObject({
+    outcome: z.literal("SUCCEEDED"),
+    bankReference,
+    reconciliationNote: reconciliationNote.optional(),
+  }),
+  z.strictObject({
+    outcome: z.literal("FAILED"),
+    reason: reconciliationNote,
+    bankReference: bankReference.optional(),
+  }),
+]);
 
 export const refundListQuery = paginationQuery
   .extend({
@@ -217,6 +251,27 @@ export const createRefundRequestOutput = refundRequestDto.extend({
   replayed: z.boolean(),
 });
 
+export const refundTransactionDto = z.strictObject({
+  id,
+  receivedInShiftId: id.nullable(),
+  kind: z.literal("REFUND"),
+  method: paymentMethod,
+  amount: money,
+  status: transactionStatus,
+  cashTendered: z.null(),
+  bankReference: z.string().nullable(),
+  transferContent: z.string().nullable(),
+  targetOrderId: id.nullable(),
+  reconciliationNote: z.string().nullable(),
+  createdAt: instant,
+  updatedAt: instant,
+});
+
+export const refundExecutionOutput = refundRequestDto.extend({
+  refundTransaction: refundTransactionDto,
+  replayed: z.boolean(),
+});
+
 export const refundRequestListOutput = paginatedResponse(refundRequestDto);
 
 export type ReturnedItem = z.infer<typeof returnedItemDto>;
@@ -224,10 +279,14 @@ export type ItemCancellationInput = z.infer<typeof itemCancellationInput>;
 export type OrderCancelInput = z.infer<typeof orderCancelInput>;
 export type CreateRefundRequestInput = z.infer<typeof createRefundRequestInput>;
 export type RefundDecisionInput = z.infer<typeof refundDecisionInput>;
+export type ExecuteRefundInput = z.infer<typeof executeRefundInput>;
+export type ReconcileRefundInput = z.infer<typeof reconcileRefundInput>;
 export type RefundListQuery = z.infer<typeof refundListQuery>;
 export type ItemCancellationOutput = z.infer<typeof itemCancellationOutput>;
 export type OrderCancellationOutput = z.infer<typeof orderCancellationOutput>;
 export type CreatedRefundSummaryDto = z.infer<typeof createdRefundSummaryDto>;
 export type RefundRequestDto = z.infer<typeof refundRequestDto>;
+export type RefundTransactionDto = z.infer<typeof refundTransactionDto>;
+export type RefundExecutionOutput = z.infer<typeof refundExecutionOutput>;
 export type CreateRefundRequestOutput = z.infer<typeof createRefundRequestOutput>;
 export type RefundRequestListOutput = z.infer<typeof refundRequestListOutput>;

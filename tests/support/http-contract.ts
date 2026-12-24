@@ -13,6 +13,7 @@ export type OpenApiSchema = {
   items?: OpenApiSchema;
   required?: string[];
   anyOf?: OpenApiSchema[];
+  oneOf?: OpenApiSchema[];
   additionalProperties?: boolean;
   minimum?: number;
   maximum?: number;

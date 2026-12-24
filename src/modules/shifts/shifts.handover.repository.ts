@@ -138,7 +138,7 @@ function findPendingTransactions(tx: Transaction) {
   return tx.paymentTransaction.findMany({
     where: { OR: [
       { status: "RECONCILIATION_REQUIRED" },
-      { status: "PENDING", method: "BANK_TRANSFER", kind: "COLLECTION" },
+      { status: "PENDING", method: "BANK_TRANSFER" },
     ] },
     select: reconciliationTransactionSelect,
     orderBy: { id: "asc" },

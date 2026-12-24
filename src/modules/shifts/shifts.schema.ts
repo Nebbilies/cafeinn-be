@@ -194,7 +194,7 @@ export const pendingHandover = z.strictObject({
   reconciliationTransactions: z.array(pendingReconciliationTransaction),
   pendingQrTransactions: z.array(pendingReconciliationTransaction.extend({
     status: z.literal("PENDING"),
-    kind: z.literal("COLLECTION"),
+    kind: z.enum(["COLLECTION", "REFUND"]),
     method: z.literal("BANK_TRANSFER"),
   })).default([]),
 });

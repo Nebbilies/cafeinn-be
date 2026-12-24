@@ -6,6 +6,7 @@ import {
   createRefundRequestOutput,
   itemCancellationOutput,
   orderCancellationOutput,
+  refundExecutionOutput,
   refundRequestDto,
   refundRequestListOutput,
 } from "../src/modules/refunds/refunds.schema.ts";
@@ -35,6 +36,8 @@ const orderCancelPath = (orderId: string | number) => `${ordersPath}/${orderId}/
 const refundDetailPath = (id: string | number) => `${refundsPath}/${id}`;
 const refundApprovePath = (id: string | number) => `${refundsPath}/${id}/approve`;
 const refundRejectPath = (id: string | number) => `${refundsPath}/${id}/reject`;
+const refundExecutePath = (id: string | number) => `${refundsPath}/${id}/execute`;
+const refundReconcilePath = (id: string | number) => `${refundsPath}/${id}/reconcile`;
 
 const validItemCancellationBody = {
   quantity: 1,
@@ -50,6 +53,15 @@ const validCreateRefundBody = {
   requestKey: "refund-request-0001",
 };
 const validDecisionBody = { approvalBasis: "Verified against POS order log" };
+const validExecuteBody = {
+  transferContent: "Refund order #7",
+  requestKey: "refund-exec-0001",
+};
+const validReconcileSuccessBody = {
+  outcome: "SUCCEEDED",
+  bankReference: "FT-REFUND-0001",
+  reconciliationNote: "Confirmed on bank statement",
+};
 
 const invalidItemCancellationBodies = [
   {},
@@ -115,6 +127,39 @@ const invalidDecisionBodies = [
   { approvalBasis: "a".repeat(256) },
   { approvalBasis: 7 },
   { approvalBasis: "Valid basis", unexpected: true },
+  "not-an-object",
+];
+
+const invalidExecuteBodies = [
+  { transferContent: "" },
+  { transferContent: "   " },
+  { transferContent: "a".repeat(256) },
+  { transferContent: 7 },
+  { requestKey: "" },
+  { requestKey: " leading" },
+  { requestKey: "trailing " },
+  { requestKey: "a".repeat(129) },
+  { unexpected: true },
+  "not-an-object",
+];
+
+const invalidReconcileBodies = [
+  {},
+  { outcome: "UNKNOWN" },
+  { outcome: "SUCCEEDED" },
+  { outcome: "SUCCEEDED", bankReference: "" },
+  { outcome: "SUCCEEDED", bankReference: "   " },
+  { outcome: "SUCCEEDED", bankReference: "a".repeat(51) },
+  { outcome: "SUCCEEDED", bankReference: "FT-1", reconciliationNote: "   " },
+  { outcome: "SUCCEEDED", bankReference: "FT-1", reconciliationNote: "a".repeat(256) },
+  { outcome: "SUCCEEDED", bankReference: "FT-1", extra: true },
+  { outcome: "FAILED" },
+  { outcome: "FAILED", reason: "" },
+  { outcome: "FAILED", reason: "   " },
+  { outcome: "FAILED", reason: "a".repeat(256) },
+  { outcome: "FAILED", reason: "Account closed", bankReference: "   " },
+  { outcome: "FAILED", reason: "Account closed", bankReference: "a".repeat(51) },
+  { outcome: "FAILED", reason: "Account closed", extra: true },
   "not-an-object",
 ];
 
@@ -195,6 +240,8 @@ test("cancellation and refund endpoints require a staff session and reject forei
     ["GET", refundDetailPath(7)],
     ["POST", refundApprovePath(7), validDecisionBody],
     ["POST", refundRejectPath(7), validDecisionBody],
+    ["POST", refundExecutePath(7), validExecuteBody],
+    ["POST", refundReconcilePath(7), validReconcileSuccessBody],
   ]);
   await expectForeignOriginRejected(base, [
     ["POST", itemCancellationPath(7, 3)],
@@ -202,6 +249,8 @@ test("cancellation and refund endpoints require a staff session and reject forei
     ["POST", refundsPath],
     ["POST", refundApprovePath(7)],
     ["POST", refundRejectPath(7)],
+    ["POST", refundExecutePath(7)],
+    ["POST", refundReconcilePath(7)],
   ]);
 });
 
@@ -229,6 +278,8 @@ test("cancellation and refund endpoints validate identifiers, queries, and bodie
       { path: (id) => refundDetailPath(id), method: "GET" },
       { path: (id) => refundApprovePath(id), method: "POST", body: validDecisionBody },
       { path: (id) => refundRejectPath(id), method: "POST", body: validDecisionBody },
+      { path: (id) => refundExecutePath(id), method: "POST", body: validExecuteBody },
+      { path: (id) => refundReconcilePath(id), method: "POST", body: validReconcileSuccessBody },
     ],
     { cookie: TEST_STAFF_COOKIE },
   );
@@ -273,6 +324,20 @@ test("cancellation and refund endpoints validate identifiers, queries, and bodie
     invalidDecisionBodies,
     TEST_STAFF_COOKIE,
   );
+  await expectInvalidBodies(
+    base,
+    "POST",
+    refundExecutePath(7),
+    invalidExecuteBodies,
+    TEST_STAFF_COOKIE,
+  );
+  await expectInvalidBodies(
+    base,
+    "POST",
+    refundReconcilePath(7),
+    invalidReconcileBodies,
+    TEST_STAFF_COOKIE,
+  );
 });
 
 test("cancellation and refund endpoints enforce permissions server-side before touching storage", async (context) => {
@@ -314,6 +379,20 @@ test("cancellation and refund endpoints enforce permissions server-side before t
     refundRejectPath(7),
     ["sales.manage", "refunds.request"],
     validDecisionBody,
+  );
+  await expectForbidden(
+    base,
+    "POST",
+    refundExecutePath(7),
+    ["events.manage", "refunds.approve"],
+    validExecuteBody,
+  );
+  await expectForbidden(
+    base,
+    "POST",
+    refundReconcilePath(7),
+    ["sales.manage", "refunds.request"],
+    validReconcileSuccessBody,
   );
 });
 
@@ -481,5 +560,74 @@ test("OpenAPI documents cancellation and refund endpoints, schemas, and error co
       refundRequestDto,
     );
   }
+
+  const executeTemplate = "/api/v1/refunds/{id}/execute";
+  const executeOp = openApiStaffOnlyOperations(document, executeTemplate, ["post"]).post;
+  assert.ok(executeOp);
+  assert.match(executeOp.description ?? "", /sales\.manage/);
+  assert.match(executeOp.description ?? "", /refunds\.request/);
+  assertOperationResponses(
+    executeOp,
+    ["200", "201", "400", "401", "403", "404", "409", "500"],
+    `POST ${executeTemplate}`,
+  );
+  assert.deepEqual(openApiParameters(executeOp), {
+    id: { type: "integer", minimum: 1, maximum: 2_147_483_647 },
+  });
+  assertStrictBodyProperties(executeOp, ["requestKey", "transferContent"]);
+  assertOperationMentionsErrors(executeOp, [
+    "INVALID_INPUT",
+    "SESSION_REQUIRED",
+    "ORIGIN_REJECTED",
+    "FORBIDDEN",
+    "REFUND_REQUEST_NOT_FOUND",
+    "PAYMENT_ALLOCATION_NOT_FOUND",
+    "SHIFT_NOT_OPEN",
+    "REFUND_NOT_APPROVED",
+    "TRANSACTION_NOT_CONFIRMED",
+    "REFUND_EXCEEDS_BALANCE",
+    "DUPLICATE_IDENTIFIER",
+    "PAYMENT_NOT_RECONCILABLE",
+  ]);
+  for (const status of ["200", "201"]) {
+    assertZodSchemaMatches(
+      executeOp.responses[status].content?.["application/json"]?.schema,
+      refundExecutionOutput,
+    );
+  }
+
+  const reconcileTemplate = "/api/v1/refunds/{id}/reconcile";
+  const reconcileOp = openApiStaffOnlyOperations(document, reconcileTemplate, ["post"]).post;
+  assert.ok(reconcileOp);
+  assert.match(reconcileOp.description ?? "", /refunds\.approve/);
+  assertOperationResponses(
+    reconcileOp,
+    ["200", "400", "401", "403", "404", "409", "500"],
+    `POST ${reconcileTemplate}`,
+  );
+  assert.deepEqual(openApiParameters(reconcileOp), {
+    id: { type: "integer", minimum: 1, maximum: 2_147_483_647 },
+  });
+  const reconcileVariants =
+    reconcileOp.requestBody?.content?.["application/json"]?.schema?.oneOf ?? [];
+  assert.equal(reconcileVariants.length, 2);
+  assertOperationMentionsErrors(reconcileOp, [
+    "INVALID_INPUT",
+    "SESSION_REQUIRED",
+    "ORIGIN_REJECTED",
+    "FORBIDDEN",
+    "REFUND_REQUEST_NOT_FOUND",
+    "PAYMENT_TRANSACTION_NOT_FOUND",
+    "PAYMENT_ALLOCATION_NOT_FOUND",
+    "PAYMENT_NOT_RECONCILABLE",
+    "DUPLICATE_IDENTIFIER",
+    "REFUND_NOT_APPROVED",
+    "REFUND_DECISION_FINAL",
+    "SHIFT_NOT_OPEN",
+  ]);
+  assertZodSchemaMatches(
+    reconcileOp.responses["200"].content?.["application/json"]?.schema,
+    refundExecutionOutput,
+  );
   assert.equal((await fetch(`${base}/api-docs/`)).status, 200);
 });
