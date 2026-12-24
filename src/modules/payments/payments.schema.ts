@@ -9,8 +9,16 @@ import {
 } from "../../common/pagination.ts";
 import { positiveIntId } from "../../common/schemas/positive-int-id.schema.ts";
 import {
+  DISPLAY_PAYMENT_STATUSES,
+  DISPLAY_SESSION_STATUSES,
+  DISPLAY_SESSION_TOKEN_HEX_LENGTH,
+  INTERNAL_RECEIPT_DISCLAIMER,
+  INTERNAL_RECEIPT_LABEL,
   MAX_BANK_REFERENCE_LENGTH,
+  MAX_RECEIPT_EMAIL_LENGTH,
   MAX_RECONCILIATION_NOTE_LENGTH,
+  RECEIPT_COPY_KINDS,
+  RECEIPT_DELIVERY_CHANNELS,
 } from "./payments.constants.ts";
 
 const id = z.int().positive().max(MAX_SIGNED_INT);
@@ -261,6 +269,247 @@ export const bankTransferReturnOutput = recordBankTransferReturnInput.extend({
   status: z.literal("RETURNED"),
 });
 
+/** Payment method shared by customer display sessions and receipt output. */
+export const paymentMethodSchema = z.enum(["CASH", "BANK_TRANSFER"]);
+
+/** UUID value of a customer display session, shared by path and response schemas. */
+export const displaySessionIdValue = z
+  .uuid()
+  .describe("UUID identifier of a customer display session.");
+
+/** Path identifier of a customer display session, normalized to lowercase. */
+export const displaySessionId = displaySessionIdValue.transform((value) =>
+  value.toLowerCase(),
+);
+
+/** Path token presented by a paired guest-facing display screen. */
+export const displayToken = z
+  .string()
+  .regex(new RegExp(`^[0-9a-f]{${DISPLAY_SESSION_TOKEN_HEX_LENGTH}}$`))
+  .describe("Opaque 64-character lowercase hexadecimal display token.");
+
+export const displaySessionStatus = z.enum(DISPLAY_SESSION_STATUSES);
+export const displayPaymentStatus = z.enum(DISPLAY_PAYMENT_STATUSES);
+
+export const createDisplaySessionInput = z.strictObject({
+  orderId: id,
+  method: paymentMethodSchema,
+});
+
+export const updateDisplaySessionInput = z
+  .strictObject({
+    orderId: id.optional(),
+    method: paymentMethodSchema.optional(),
+  })
+  .refine(
+    (input) => input.orderId !== undefined || input.method !== undefined,
+    { message: "Provide orderId, method, or both." },
+  );
+
+export const displayOrderLineDto = z.strictObject({
+  orderItemId: id,
+  menuItemName: z.string(),
+  quantity: z.int().nonnegative(),
+  unitPrice: money,
+  lineTotal: money,
+});
+
+export const displaySurchargeLineDto = z.strictObject({
+  eventSurchargeId: id,
+  unitPrice: money,
+  amount: money,
+});
+
+export const displayRoomChargeLineDto = z.strictObject({
+  roomRentalId: id,
+  roomCode: z.string(),
+  roomName: z.string(),
+  checkedInAt: instant,
+  checkedOutAt: instant.nullable(),
+  amount: money,
+});
+
+export const displayQrDto = z.strictObject({
+  transactionId: id,
+  amount: positiveMoney,
+  transferContent: z.string(),
+  qrPayload: z.string(),
+  expiresAt: instant,
+});
+
+/**
+ * Read-only guest-facing projection derived from the order and payment ledger.
+ * Strictly excludes guest contact PII and exposes QR data only when the
+ * selected method is `BANK_TRANSFER` with an active unexpired pending intent.
+ */
+export const displayProjectionDto = z.strictObject({
+  orderId: id,
+  orderCode: z.string(),
+  serviceType: z.enum(["DINE_IN", "STUDY_ROOM", "TAKEAWAY"]),
+  method: paymentMethodSchema,
+  paymentStatus: displayPaymentStatus,
+  currency: z.literal("VND"),
+  items: z.array(displayOrderLineDto),
+  surcharges: z.array(displaySurchargeLineDto),
+  roomCharges: z.array(displayRoomChargeLineDto),
+  itemsAmount: money,
+  surchargeAmount: money,
+  roomChargeAmount: money,
+  totalAmount: money,
+  collectedAmount: money,
+  remainingAmount: money,
+  qr: displayQrDto.nullable(),
+  updatedAt: instant,
+});
+
+/** Staff-facing display session lifecycle record (returned on close). */
+export const displaySessionStateDto = z.strictObject({
+  sessionId: displaySessionIdValue,
+  token: displayToken,
+  orderId: id,
+  method: paymentMethodSchema,
+  status: displaySessionStatus,
+  createdByEmployeeId: id,
+  createdAt: instant,
+  updatedAt: instant,
+  expiresAt: instant,
+  closedAt: instant.nullable(),
+});
+
+/** Staff-facing display session response including the live guest projection. */
+export const displaySessionOutput = displaySessionStateDto.extend({
+  projection: displayProjectionDto,
+});
+
+export const receiptCopyKind = z.enum(RECEIPT_COPY_KINDS);
+export const receiptDeliveryChannel = z.enum(RECEIPT_DELIVERY_CHANNELS);
+/** Validated receipt recipient email shared by request and OpenAPI schemas. */
+export const receiptEmailValue = z.email().max(MAX_RECEIPT_EMAIL_LENGTH);
+export const receiptEmail = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .pipe(receiptEmailValue);
+
+export const receiptItemLineDto = displayOrderLineDto.extend({
+  quantity: z.number().int().positive(),
+});
+
+export const receiptItemGroupDto = z.strictObject({
+  orderId: id,
+  orderCode: z.string(),
+  allocatedAmount: money,
+  lines: z.array(receiptItemLineDto),
+});
+
+export const receiptSurchargeLineDto = z.strictObject({
+  eventSurchargeId: id,
+  orderId: id,
+  orderCode: z.string(),
+  checkInId: id,
+  unitPrice: money,
+  amount: money,
+  allocatedAmount: money,
+});
+
+export const receiptRoomChargeLineDto = z.strictObject({
+  roomRentalId: id,
+  orderId: id,
+  orderCode: z.string(),
+  roomId: id,
+  roomCode: z.string(),
+  roomName: z.string(),
+  checkedInAt: instant,
+  checkedOutAt: instant.nullable(),
+  amount: money,
+  allocatedAmount: money,
+});
+
+export const receiptDiscountLineDto = z.strictObject({
+  code: z.string(),
+  label: z.string(),
+  amount: money,
+});
+
+export const receiptPaymentDetailsDto = z.strictObject({
+  method: paymentMethodSchema,
+  cashTendered: positiveMoney.nullable(),
+  change: money.nullable(),
+  transferContent: z.string().nullable(),
+  bankReference: z.string().nullable(),
+});
+
+export const receiptTotalsDto = z.strictObject({
+  itemsAmount: money,
+  surchargesAmount: money,
+  roomChargesAmount: money,
+  discountAmount: money,
+  transactionAmount: positiveMoney,
+});
+
+/** Rendered internal receipt derived from a confirmed collection transaction. */
+export const receiptOutput = z.strictObject({
+  receiptId: id,
+  transactionId: id,
+  transactionCode: z.string(),
+  issuedAt: instant,
+  transactionCreatedAt: instant,
+  documentLabel: z.literal(INTERNAL_RECEIPT_LABEL),
+  isLegalInvoice: z.literal(false),
+  disclaimer: z.literal(INTERNAL_RECEIPT_DISCLAIMER),
+  copyKind: receiptCopyKind,
+  isCopy: z.boolean(),
+  currency: z.literal("VND"),
+  payment: receiptPaymentDetailsDto,
+  groups: z.strictObject({
+    items: z.array(receiptItemGroupDto),
+    surcharges: z.array(receiptSurchargeLineDto),
+    roomCharges: z.array(receiptRoomChargeLineDto),
+    discounts: z.array(receiptDiscountLineDto),
+  }),
+  totals: receiptTotalsDto,
+});
+
+export const receiptSnapshotSchema = receiptOutput.pick({
+  transactionCreatedAt: true,
+  payment: true,
+  groups: true,
+  totals: true,
+});
+
+const receiptDeliveryCopyKind = {
+  copyKind: receiptCopyKind.optional(),
+} as const;
+
+export function buildReceiptDeliveryInput<TEmail extends z.ZodType>(
+  emailSchema: TEmail,
+) {
+  return z.discriminatedUnion("channel", [
+    z.strictObject({
+      channel: z.literal("PRINT"),
+      ...receiptDeliveryCopyKind,
+    }),
+    z.strictObject({
+      channel: z.literal("EMAIL"),
+      recipient: emailSchema,
+      ...receiptDeliveryCopyKind,
+    }),
+  ]);
+}
+
+export const receiptDeliveryInput = buildReceiptDeliveryInput(receiptEmail);
+
+export const receiptDeliveryOutput = z.strictObject({
+  receiptId: id,
+  transactionId: id,
+  channel: receiptDeliveryChannel,
+  status: z.enum(["DELIVERED", "READY_TO_PRINT"]),
+  recipient: z.string().nullable(),
+  deliveredAt: instant,
+  retryable: z.literal(false),
+  receipt: receiptOutput,
+});
+
 export type ItemPaymentSourceDto = z.infer<typeof itemPaymentSourceDto>;
 export type EventSurchargePaymentSourceDto = z.infer<
   typeof eventSurchargePaymentSourceDto
@@ -282,3 +531,30 @@ export type ReconciliationResolutionDto = z.infer<
   typeof reconciliationResolutionOutput
 >;
 export type BankTransferReturnDto = z.infer<typeof bankTransferReturnOutput>;
+export type DisplaySessionStatus = z.infer<typeof displaySessionStatus>;
+export type DisplayPaymentStatus = z.infer<typeof displayPaymentStatus>;
+export type CreateDisplaySessionInput = z.infer<
+  typeof createDisplaySessionInput
+>;
+export type UpdateDisplaySessionInput = z.infer<
+  typeof updateDisplaySessionInput
+>;
+export type DisplayOrderLineDto = z.infer<typeof displayOrderLineDto>;
+export type DisplaySurchargeLineDto = z.infer<typeof displaySurchargeLineDto>;
+export type DisplayRoomChargeLineDto = z.infer<typeof displayRoomChargeLineDto>;
+export type DisplayQrDto = z.infer<typeof displayQrDto>;
+export type DisplayProjectionDto = z.infer<typeof displayProjectionDto>;
+export type DisplaySessionStateDto = z.infer<typeof displaySessionStateDto>;
+export type DisplaySessionOutputDto = z.infer<typeof displaySessionOutput>;
+export type ReceiptCopyKind = z.infer<typeof receiptCopyKind>;
+export type ReceiptDeliveryChannel = z.infer<typeof receiptDeliveryChannel>;
+export type ReceiptItemLineDto = z.infer<typeof receiptItemLineDto>;
+export type ReceiptItemGroupDto = z.infer<typeof receiptItemGroupDto>;
+export type ReceiptSurchargeLineDto = z.infer<typeof receiptSurchargeLineDto>;
+export type ReceiptRoomChargeLineDto = z.infer<typeof receiptRoomChargeLineDto>;
+export type ReceiptDiscountLineDto = z.infer<typeof receiptDiscountLineDto>;
+export type ReceiptPaymentDetailsDto = z.infer<typeof receiptPaymentDetailsDto>;
+export type ReceiptTotalsDto = z.infer<typeof receiptTotalsDto>;
+export type ReceiptDto = z.infer<typeof receiptOutput>;
+export type ReceiptDeliveryInput = z.infer<typeof receiptDeliveryInput>;
+export type ReceiptDeliveryResultDto = z.infer<typeof receiptDeliveryOutput>;

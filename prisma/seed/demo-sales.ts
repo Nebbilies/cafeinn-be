@@ -236,6 +236,9 @@ function addDemoCollection(
   data.receipt.push({
     id: data.receipt.length + 1,
     transactionId,
+    snapshot: null,
+    originalDeliveryState: "NOT_DELIVERED",
+    originalDeliveryClaimId: null,
     createdAt: paidAt,
   });
   order.updatedAt = paidAt;
