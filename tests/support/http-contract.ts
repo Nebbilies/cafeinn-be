@@ -344,3 +344,57 @@ export function openApiStaffOnlyOperations<
   }
   return detail as TDocument['paths'][string];
 }
+
+export const ORDERS_PATH = '/api/v1/orders';
+export const REFUNDS_PATH = '/api/v1/refunds';
+export const itemCancellationPath = (orderId: string | number, itemId: string | number) =>
+  `${ORDERS_PATH}/${orderId}/items/${itemId}/cancellations`;
+export const orderCancelPath = (orderId: string | number) => `${ORDERS_PATH}/${orderId}/cancel`;
+export const refundDetailPath = (id: string | number) => `${REFUNDS_PATH}/${id}`;
+export const refundApprovePath = (id: string | number) => `${REFUNDS_PATH}/${id}/approve`;
+export const refundRejectPath = (id: string | number) => `${REFUNDS_PATH}/${id}/reject`;
+export const refundExecutePath = (id: string | number) => `${REFUNDS_PATH}/${id}/execute`;
+export const refundReconcilePath = (id: string | number) => `${REFUNDS_PATH}/${id}/reconcile`;
+
+export function openApiOperation(
+  document: Awaited<ReturnType<typeof fetchOpenApiDocument>>,
+  routePath: string,
+  method: 'get' | 'post',
+): OpenApiOperation {
+  const route = openApiStaffOnlyOperations(document, routePath, [method]) as Record<
+    string,
+    OpenApiOperation | undefined
+  >;
+  const operation = route[method];
+  assert.ok(operation, `${method.toUpperCase()} ${routePath}`);
+  return operation;
+}
+
+export function assertOperationMentionsErrors(
+  operation: { responses: Record<string, { description?: string }> },
+  codes: readonly string[],
+) {
+  const combined = Object.values(operation.responses)
+    .map((response) => response.description ?? '')
+    .join(' ');
+  for (const code of codes) {
+    assert.match(combined, new RegExp(code), code);
+  }
+}
+
+export function assertStrictBodyProperties(
+  operation: {
+    requestBody?: {
+      content?: {
+        'application/json'?: {
+          schema?: { properties?: Record<string, unknown>; additionalProperties?: boolean };
+        };
+      };
+    };
+  },
+  expected: readonly string[],
+) {
+  const schema = operation.requestBody?.content?.['application/json']?.schema;
+  assert.deepEqual(sortedKeys(schema?.properties ?? {}), expected);
+  assert.equal(schema?.additionalProperties, false);
+}

@@ -12,7 +12,9 @@ import {
 } from "../src/modules/refunds/refunds.schema.ts";
 import { fakeAuthTx, staff } from "./support/auth-fixture.ts";
 import {
+  assertOperationMentionsErrors,
   assertOperationResponses,
+  assertStrictBodyProperties,
   assertZodSchemaMatches,
   expectForeignOriginRejected,
   expectInvalidBodies,
@@ -21,23 +23,20 @@ import {
   expectStaffSessionRequired,
   fetchOpenApiDocument,
   INVALID_RESOURCE_IDS,
+  itemCancellationPath,
   openApiParameters,
   openApiStaffOnlyOperations,
+  orderCancelPath,
+  refundApprovePath,
+  refundDetailPath,
+  refundExecutePath,
+  refundReconcilePath,
+  refundRejectPath,
+  REFUNDS_PATH as refundsPath,
   sortedKeys,
   TEST_STAFF_COOKIE,
 } from "./support/http-contract.ts";
 import { serve } from "./support/http-fixture.ts";
-
-const ordersPath = "/api/v1/orders";
-const refundsPath = "/api/v1/refunds";
-const itemCancellationPath = (orderId: string | number, itemId: string | number) =>
-  `${ordersPath}/${orderId}/items/${itemId}/cancellations`;
-const orderCancelPath = (orderId: string | number) => `${ordersPath}/${orderId}/cancel`;
-const refundDetailPath = (id: string | number) => `${refundsPath}/${id}`;
-const refundApprovePath = (id: string | number) => `${refundsPath}/${id}/approve`;
-const refundRejectPath = (id: string | number) => `${refundsPath}/${id}/reject`;
-const refundExecutePath = (id: string | number) => `${refundsPath}/${id}/execute`;
-const refundReconcilePath = (id: string | number) => `${refundsPath}/${id}/reconcile`;
 
 const validItemCancellationBody = {
   quantity: 1,
@@ -106,6 +105,7 @@ const invalidCreateRefundBodies = [
   { ...validCreateRefundBody, reason: "a".repeat(256) },
   { ...validCreateRefundBody, requestKey: " leading" },
   { ...validCreateRefundBody, requestKey: "trailing " },
+  { ...validCreateRefundBody, requestKey: "item-cancel:1:2" },
   { ...validCreateRefundBody, requestKey: "a".repeat(129) },
   { ...validCreateRefundBody, returnedItems: [{ orderItemId: 4, quantity: 0 }] },
   {
@@ -177,33 +177,12 @@ const invalidRefundListQueries = [
   "extra=1",
 ];
 
-function assertOperationMentionsErrors(
-  operation: { responses: Record<string, { description?: string }> },
-  codes: readonly string[],
-) {
-  const combined = Object.values(operation.responses)
-    .map((response) => response.description ?? "")
-    .join(" ");
-  for (const code of codes) {
-    assert.match(combined, new RegExp(code), code);
-  }
-}
-
-function assertStrictBodyProperties(
-  operation: { requestBody?: { content?: { "application/json"?: { schema?: { properties?: Record<string, unknown>; additionalProperties?: boolean } } } } },
-  expected: readonly string[],
-) {
-  const schema = operation.requestBody?.content?.["application/json"]?.schema;
-  assert.deepEqual(sortedKeys(schema?.properties ?? {}), expected);
-  assert.equal(schema?.additionalProperties, false);
-}
-
 function stubStaffDb(permissions: readonly string[]) {
   const client = getPrisma("mysql://user:password@localhost:3306/unused");
   const auth = fakeAuthTx(staff([...permissions]));
   Object.defineProperty(client, "$transaction", {
     configurable: true,
-    value: async (work: (transactionClient: typeof auth.tx) => Promise<unknown>) =>
+    value: (work: (transactionClient: typeof auth.tx) => Promise<unknown>) =>
       work(auth.tx),
   });
   return auth;

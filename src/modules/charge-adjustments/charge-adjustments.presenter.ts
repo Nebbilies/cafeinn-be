@@ -1,3 +1,4 @@
+import { ApiError } from "../../common/api-error.ts";
 import { formatOrderCode } from "../../common/utils/order-code.ts";
 import type { ChargeAdjustmentRow } from "./charge-adjustments.repository.ts";
 import type { ChargeAdjustmentOutput } from "./charge-adjustments.schema.ts";
@@ -26,13 +27,11 @@ export function presentChargeAdjustment(
 ): ChargeAdjustmentOutput {
   const orderId = sourceOrderId(row);
   if (orderId === null) {
-    throw new Error(`Charge adjustment request ${row.id} has no target order.`);
+    throw new ApiError(500, "INTERNAL_ERROR", "An unexpected error occurred.");
   }
   const amount = sourceAmount(row);
   if (amount === null) {
-    throw new Error(
-      `Charge adjustment request ${row.id} targets an unfinalized source amount.`,
-    );
+    throw new ApiError(500, "INTERNAL_ERROR", "An unexpected error occurred.");
   }
   return {
     id: row.id,

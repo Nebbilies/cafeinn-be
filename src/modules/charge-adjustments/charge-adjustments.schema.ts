@@ -1,10 +1,12 @@
 import { z } from "zod";
-import { MAX_UNSIGNED_INT } from "../../common/constants/database-limits.constants.ts";
+import {
+  MAX_SIGNED_INT,
+  MAX_UNSIGNED_INT,
+} from "../../common/constants/database-limits.constants.ts";
 import {
   paginatedResponse,
   paginationQuery,
 } from "../../common/pagination.ts";
-import { resourceIdValue } from "../../common/schemas/resource-id.schema.ts";
 import { positiveIntId } from "../../common/schemas/positive-int-id.schema.ts";
 import {
   MAX_CHARGE_ADJUSTMENT_APPROVAL_BASIS_LENGTH,
@@ -12,7 +14,7 @@ import {
   MAX_CHARGE_ADJUSTMENT_REQUEST_KEY_LENGTH,
 } from "./charge-adjustments.constants.ts";
 
-const id = z.int().positive().max(MAX_UNSIGNED_INT);
+const id = z.int().positive().max(MAX_SIGNED_INT);
 const money = z.int().nonnegative();
 const positiveMoney = z.int().positive().max(MAX_UNSIGNED_INT);
 const instant = z.iso.datetime();
@@ -21,7 +23,7 @@ const instant = z.iso.datetime();
 export const chargeAdjustmentId = positiveIntId.transform(Number);
 
 /** Path identifier schema shared by the OpenAPI path parameter. */
-export { resourceIdValue as chargeAdjustmentIdValue };
+export { resourceIdValue as chargeAdjustmentIdValue } from "../../common/schemas/resource-id.schema.ts";
 
 const requestKeyValue = z
   .string()

@@ -1,7 +1,6 @@
 import { ApiError } from "../../common/api-error.ts";
 import { audit } from "../../common/audit/audit.ts";
 import type { Transaction } from "../../database/transaction.ts";
-import { Prisma } from "../../generated/prisma/client.ts";
 import { buildPaymentConfirmedAudit } from "./payments.audit.ts";
 import {
   findSettledItemsForOrders,
@@ -43,14 +42,6 @@ export function allocationRentalIds(
       ),
     ),
   ];
-}
-
-/** Whether a Prisma error is a unique-constraint violation (`P2002`). */
-export function isUniqueConflict(error: unknown): boolean {
-  return (
-    error instanceof Prisma.PrismaClientKnownRequestError &&
-    error.code === "P2002"
-  );
 }
 
 /** Remaining due per payable source key of one order (items, surcharges, rentals). */

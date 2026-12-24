@@ -3,7 +3,6 @@ import test from "node:test";
 import { createApp } from "../src/app.ts";
 import { ApiError } from "../src/common/api-error.ts";
 import { disconnectDatabase, getPrisma } from "../src/database/prisma.ts";
-import type { Transaction } from "../src/database/transaction.ts";
 import {
   approveChargeAdjustment,
   rejectChargeAdjustment,
@@ -14,7 +13,7 @@ import { chargeAdjustmentsTestDatabaseUrl } from "./support/charge-adjustments-t
 import {
   clearTestDatabase,
   createGate,
-  isRowLockOn,
+  createRowLockProbe,
   login,
   requestJson,
   waitForLockPoint,
@@ -44,52 +43,17 @@ const adjustmentsPath = "/api/v1/charge-adjustments";
 
 type OrdersBase = Awaited<ReturnType<typeof seedOrdersBase>>;
 
-/** Normalize a tagged raw query and a `Prisma.sql` query into its text and values. */
-function rawQuery(
-  first: unknown,
-  rest: readonly unknown[],
-): { strings: readonly string[]; values: readonly unknown[] } | null {
-  if (Array.isArray(first)) {
-    return { strings: first as readonly string[], values: rest };
-  }
-  const query = first as { strings?: unknown; values?: unknown } | null;
-  if (Array.isArray(query?.strings) && Array.isArray(query.values)) {
-    return { strings: query.strings as readonly string[], values: query.values };
-  }
-  return null;
-}
-
-/**
- * Wrap every transaction so the first `FOR UPDATE` on one table row acquires
- * that lock and then waits for `hold` before the caller sees the result. Later
- * locks on the same row pass straight through.
- */
-function armRowLock(
+function armRowLockAfter(
   table: string,
   rowId: number,
   hold: () => Promise<void>,
 ) {
-  const hits = { count: 0 };
-  const arm = (tx: Transaction): Transaction =>
-    new Proxy(tx, {
-      get(target, prop, receiver) {
-        if (prop !== "$queryRaw") return Reflect.get(target, prop, receiver);
-        return async (strings: TemplateStringsArray, ...values: unknown[]) => {
-          const query = rawQuery(strings, values);
-          if (
-            query === null ||
-            !isRowLockOn(query.strings, query.values, table, rowId)
-          ) {
-            return target.$queryRaw(strings, ...values);
-          }
-          const locked = await target.$queryRaw(strings, ...values);
-          hits.count += 1;
-          if (hits.count === 1) await hold();
-          return locked;
-        };
-      },
-    });
-  return { arm, hits };
+  return createRowLockProbe(table, rowId, {
+    timing: "after",
+    onHit: async (hit) => {
+      if (hit === 1) await hold();
+    },
+  });
 }
 
 async function seedAdjustmentContext() {
@@ -565,7 +529,7 @@ test("approval refuses when a collection commits after the request locked the or
 
   const orderLocked = createGate();
   const releaseApproval = createGate();
-  const probe = armRowLock("orders", order.id, async () => {
+  const probe = armRowLockAfter("orders", order.id, async () => {
     orderLocked.open();
     await releaseApproval.promise;
   });
@@ -636,7 +600,7 @@ test("two concurrent requests cannot reserve more than the uncollected due", asy
 
   const firstLocked = createGate();
   const releaseFirst = createGate();
-  const probe = armRowLock("event_surcharges", surcharge.id, async () => {
+  const probe = armRowLockAfter("event_surcharges", surcharge.id, async () => {
     firstLocked.open();
     await releaseFirst.promise;
   });
@@ -757,4 +721,95 @@ test("reads page adjustment requests newest first and expose the reviewed decisi
   );
   assert.equal(missing.status, 404);
   assert.equal(missing.body.error.code, "CHARGE_ADJUSTMENT_NOT_FOUND");
+});
+
+test("approving an adjustment does not mark an order PAID when an over-collected item masks an uncollected source", async (context) => {
+  const { base: seeded } = await seedAdjustmentContext();
+  const { order, surcharge } = await seedSurchargeOrder(seeded, 30_000, 2, 25_000);
+  // Over-collect ORDER_ITEMS by 15,000 while leaving the surcharge uncollected.
+  await seedCollection(db, {
+    shiftId: seeded.shift.id,
+    amount: 65_000,
+    allocations: [{ orderId: order.id, amount: 65_000 }],
+  });
+  const server = await serve(createApp(), context);
+  const cashier = await login(server, "refund-cashier", REFUND_STAFF_PASSWORD);
+  const manager = await login(server, "refund-manager", REFUND_STAFF_PASSWORD);
+
+  const created = await createAdjustment(server, cashier.cookie, {
+    eventSurchargeId: surcharge.id,
+    reductionAmount: 15_000,
+    reason: "Partial surcharge waiver leaves 15,000 due on surcharge.",
+    requestKey: "partial-waiver-overcollected-items",
+  });
+  assert.equal(created.status, 201);
+  const request = chargeAdjustmentCreationOutput.parse(created.body);
+
+  const approved = await decide(server, manager.cookie, request.id, "approve");
+  assert.equal(approved.status, 200);
+
+  const updatedSurcharge = await db.eventSurcharge.findUniqueOrThrow({
+    where: { id: surcharge.id },
+  });
+  assert.equal(updatedSurcharge.amount, 15_000);
+  // Netted order total is 65,000 == paidAmount (65,000), but surcharge still owes 15,000.
+  const storedOrder = await db.order.findUniqueOrThrow({ where: { id: order.id } });
+  assert.equal(storedOrder.totalAmount, 65_000);
+  assert.equal(storedOrder.status, "OPEN");
+});
+
+test("rejects creating or approving charge adjustments on CANCELLED orders", async (context) => {
+  const { base: seeded } = await seedAdjustmentContext();
+  const { order: cancelledOrder, surcharge: cancelledSurcharge } =
+    await seedSurchargeOrder(seeded, 30_000);
+  await db.order.update({
+    where: { id: cancelledOrder.id },
+    data: { status: "CANCELLED" },
+  });
+
+  const { order: laterCancelledOrder, surcharge: pendingSurcharge } =
+    await seedSurchargeOrder(seeded, 20_000);
+  const server = await serve(createApp(), context);
+  const cashier = await login(server, "refund-cashier", REFUND_STAFF_PASSWORD);
+  const manager = await login(server, "refund-manager", REFUND_STAFF_PASSWORD);
+
+  const createOnCancelled = await createAdjustment(server, cashier.cookie, {
+    eventSurchargeId: cancelledSurcharge.id,
+    reductionAmount: 10_000,
+    reason: "Attempt on cancelled order",
+  });
+  assert.equal(createOnCancelled.status, 409);
+  assert.equal(createOnCancelled.body.error.code, "ORDER_CANCELLED");
+
+  const pendingCreated = await createAdjustment(server, cashier.cookie, {
+    eventSurchargeId: pendingSurcharge.id,
+    reductionAmount: 10_000,
+    reason: "Created before order cancellation",
+    requestKey: "before-order-cancel",
+  });
+  assert.equal(pendingCreated.status, 201);
+  const pendingRequest = chargeAdjustmentCreationOutput.parse(pendingCreated.body);
+
+  await db.order.update({
+    where: { id: laterCancelledOrder.id },
+    data: { status: "CANCELLED" },
+  });
+
+  const approveOnCancelled = await decide(
+    server,
+    manager.cookie,
+    pendingRequest.id,
+    "approve",
+  );
+  assert.equal(approveOnCancelled.status, 409);
+  assert.equal(approveOnCancelled.body.error.code, "ORDER_CANCELLED");
+
+  const unchanged = await db.eventSurcharge.findUniqueOrThrow({
+    where: { id: pendingSurcharge.id },
+  });
+  assert.equal(unchanged.amount, 20_000);
+  const stillPending = await db.chargeAdjustmentRequest.findUniqueOrThrow({
+    where: { id: pendingRequest.id },
+  });
+  assert.equal(stillPending.status, "PENDING_APPROVAL");
 });

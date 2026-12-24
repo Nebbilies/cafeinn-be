@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { disconnectDatabase, getPrisma } from "../src/database/prisma.ts";
-import { transaction, type Transaction } from "../src/database/transaction.ts";
-import { Prisma } from "../src/generated/prisma/client.ts";
+import { transaction } from "../src/database/transaction.ts";
 import { ApiError } from "../src/common/api-error.ts";
+import { isUniqueConflict } from "../src/common/utils/prisma-errors.ts";
 import {
   createRefundTransactionForRequest,
   finalizePendingBankRefundTransaction,
@@ -13,6 +13,9 @@ import {
 import { findPendingHandover } from "../src/modules/shifts/shifts.handover.repository.ts";
 import { readShiftCash } from "../src/modules/shifts/shifts.expected-cash.ts";
 import {
+  clearTestDatabase,
+  createGate,
+  createRowLockProbe,
   isRowLockOn,
   waitForLockPoint,
   withArmedTransactions,
@@ -21,11 +24,13 @@ import {
   addHours,
   linkRentalToOrder,
   POS_NOON,
+  seedCashCollection,
   seedCollection,
   seedEventSurcharge,
   seedOrder,
   seedOrderLine,
   seedOrdersBase,
+  seedRefundRequest,
   seedRental,
   withClosedShift,
 } from "./support/orders-fixture.ts";
@@ -37,64 +42,6 @@ process.env.DATABASE_URL = paymentsTestDatabaseUrl(
 );
 
 const db = getPrisma();
-
-async function resetDb() {
-  const tables = [
-    "charge_adjustment_requests",
-    "refund_requests",
-    "item_cancellation_requests",
-    "receipts",
-    "payment_allocations",
-    "payment_transactions",
-    "order_idempotency_keys",
-    "order_items",
-    "event_surcharges",
-    "event_check_ins",
-    "event_attendances",
-    "event_bookings",
-    "special_events",
-    "programs",
-    "orders",
-    "room_rentals",
-    "room_bookings",
-    "study_rooms",
-    "dining_tables",
-    "service_areas",
-    "menu_items",
-    "menu_categories",
-    "shift_cash_movements",
-    "cashier_shifts",
-    "audit_logs",
-    "auth_sessions",
-    "employee_roles",
-    "employees",
-  ];
-  await transaction(async (tx) => {
-    await tx.$executeRawUnsafe("SET FOREIGN_KEY_CHECKS = 0");
-    try {
-      for (const table of tables) {
-        await tx.$executeRawUnsafe(`DELETE FROM \`${table}\``); // NOSONAR -- sequential cleanup inside one connection.
-      }
-    } finally {
-      await tx.$executeRawUnsafe("SET FOREIGN_KEY_CHECKS = 1");
-    }
-  });
-}
-
-function createGate() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((res) => {
-    resolve = res;
-  });
-  return { promise, open: resolve };
-}
-
-function isUniqueError(error: unknown): boolean {
-  return (
-    error instanceof Prisma.PrismaClientKnownRequestError &&
-    error.code === "P2002"
-  );
-}
 
 function isCheckOrConstraintError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
@@ -108,58 +55,7 @@ function isCheckOrConstraintError(error: unknown): boolean {
   );
 }
 
-async function seedCashCollection(input: {
-  shiftId: number;
-  orderId: number;
-  amount: number;
-  allocations: Prisma.PaymentAllocationUncheckedCreateWithoutTransactionInput[];
-}) {
-  return db.paymentTransaction.create({
-    data: {
-      receivedInShiftId: input.shiftId,
-      kind: "COLLECTION",
-      method: "CASH",
-      amount: input.amount,
-      cashTendered: input.amount,
-      status: "SUCCEEDED",
-      targetOrderId: input.orderId,
-      paymentAllocations: { create: input.allocations },
-    },
-    include: { paymentAllocations: true },
-  });
-}
-
-async function seedRefundRequest(input: {
-  allocationId: number;
-  amount: number;
-  status: "PENDING_APPROVAL" | "APPROVED" | "REJECTED" | "COMPLETED" | "FAILED";
-  reason?: string;
-  requestedById?: number;
-  reviewerId?: number;
-}) {
-  const decided =
-    input.status === "APPROVED" ||
-    input.status === "REJECTED" ||
-    input.status === "COMPLETED";
-  let reviewerId: number | null = null;
-  if (decided && input.reviewerId !== undefined) {
-    reviewerId = input.reviewerId;
-  }
-  return db.refundRequest.create({
-    data: {
-      allocationId: input.allocationId,
-      amount: input.amount,
-      reason: input.reason ?? "Test refund request",
-      status: input.status,
-      requestedById: input.requestedById ?? null,
-      reviewerId,
-      approvalBasis: decided ? "Verified by supervisor" : null,
-      approvedAt: decided ? POS_NOON : null,
-    },
-  });
-}
-
-test.beforeEach(resetDb);
+test.beforeEach(clearTestDatabase);
 test.after(async () => {
   await disconnectDatabase();
 });
@@ -220,7 +116,7 @@ test("migration extends item_cancellation_requests and refund_requests with attr
         requestKey: "CANCEL-Key",
       },
     }),
-    isUniqueError,
+    isUniqueConflict,
   );
 
   const collection = await seedCollection(db, {
@@ -282,7 +178,7 @@ test("migration extends item_cancellation_requests and refund_requests with attr
         requestKey: "REFUND-Key",
       },
     }),
-    isUniqueError,
+    isUniqueConflict,
   );
 });
 
@@ -344,7 +240,7 @@ test("charge_adjustment_requests enforces single-source, positive reduction, non
         requestKey: "ADJ-Key",
       },
     }),
-    isUniqueError,
+    isUniqueConflict,
   );
 
   // Both sources NULL rejected.
@@ -440,29 +336,29 @@ test("refundable balance sums completed and reserving statuses against SUCCEEDED
   );
   assert.ok(itemAlloc && surchargeAlloc && rentalAlloc);
 
-  await seedRefundRequest({
+  await seedRefundRequest(db, {
     allocationId: itemAlloc.id,
     amount: 20_000,
     status: "COMPLETED",
     reviewerId: base.employee.id,
   });
-  await seedRefundRequest({
+  await seedRefundRequest(db, {
     allocationId: itemAlloc.id,
     amount: 15_000,
     status: "PENDING_APPROVAL",
   });
-  await seedRefundRequest({
+  await seedRefundRequest(db, {
     allocationId: itemAlloc.id,
     amount: 10_000,
     status: "APPROVED",
     reviewerId: base.employee.id,
   });
-  await seedRefundRequest({
+  await seedRefundRequest(db, {
     allocationId: itemAlloc.id,
     amount: 5_000,
     status: "FAILED",
   });
-  await seedRefundRequest({
+  await seedRefundRequest(db, {
     allocationId: itemAlloc.id,
     amount: 30_000,
     status: "REJECTED",
@@ -549,7 +445,7 @@ test("createRefundTransactionForRequest creates at most one REFUND transaction i
     unitPrice: 25_000,
   });
 
-  const cashCollection = await seedCashCollection({
+  const cashCollection = await seedCashCollection(db, {
     shiftId: base.shift.id,
     orderId: order.id,
     amount: 50_000,
@@ -558,7 +454,7 @@ test("createRefundTransactionForRequest creates at most one REFUND transaction i
   const cashAlloc = cashCollection.paymentAllocations[0];
   assert.ok(cashAlloc);
 
-  const pendingReq = await seedRefundRequest({
+  const pendingReq = await seedRefundRequest(db, {
     allocationId: cashAlloc.id,
     amount: 10_000,
     status: "PENDING_APPROVAL",
@@ -570,7 +466,7 @@ test("createRefundTransactionForRequest creates at most one REFUND transaction i
     (err: unknown) => err instanceof ApiError && err.code === "REFUND_NOT_APPROVED",
   );
 
-  const approvedCashReq = await seedRefundRequest({
+  const approvedCashReq = await seedRefundRequest(db, {
     allocationId: cashAlloc.id,
     amount: 20_000,
     status: "APPROVED",
@@ -603,14 +499,48 @@ test("createRefundTransactionForRequest creates at most one REFUND transaction i
   assert.equal(first.transaction.receivedInShiftId, base.shift.id);
   assert.equal(first.transaction.targetOrderId, order.id);
 
-  // Replay returns the same transaction and does not insert a second row.
-  const replay = await transaction((tx) =>
-    createRefundTransactionForRequest(tx, {
-      refundRequestId: approvedCashReq.id,
-    }),
-  );
-  assert.equal(replay.created, false);
-  assert.equal(replay.transaction.id, first.transaction.id);
+  // Replay returns the same transaction and does not insert a second row, even after shift close.
+  await withClosedShift(db, base.shift.id, async () => {
+    const replay = await transaction((tx) =>
+      createRefundTransactionForRequest(tx, {
+        refundRequestId: approvedCashReq.id,
+        requestKey: "exec-cash-1",
+        requestFingerprint: "e".repeat(64),
+      }),
+    );
+    assert.equal(replay.created, false);
+    assert.equal(replay.transaction.id, first.transaction.id);
+
+    const keylessReplay = await transaction((tx) =>
+      createRefundTransactionForRequest(tx, {
+        refundRequestId: approvedCashReq.id,
+      }),
+    );
+    assert.equal(keylessReplay.created, false);
+    assert.equal(keylessReplay.transaction.id, first.transaction.id);
+
+    await assert.rejects(
+      transaction((tx) =>
+        createRefundTransactionForRequest(tx, {
+          refundRequestId: approvedCashReq.id,
+          requestKey: "exec-cash-other",
+          requestFingerprint: "e".repeat(64),
+        }),
+      ),
+      (err: unknown) => err instanceof ApiError && err.code === "DUPLICATE_IDENTIFIER",
+    );
+
+    await assert.rejects(
+      transaction((tx) =>
+        createRefundTransactionForRequest(tx, {
+          refundRequestId: approvedCashReq.id,
+          requestKey: "exec-cash-1",
+          requestFingerprint: "f".repeat(64),
+        }),
+      ),
+      (err: unknown) => err instanceof ApiError && err.code === "DUPLICATE_IDENTIFIER",
+    );
+  });
 
   const bankCollection = await seedCollection(db, {
     shiftId: base.shift.id,
@@ -619,7 +549,7 @@ test("createRefundTransactionForRequest creates at most one REFUND transaction i
   });
   const bankAlloc = bankCollection.paymentAllocations[0];
   assert.ok(bankAlloc);
-  const approvedBankReq = await seedRefundRequest({
+  const approvedBankReq = await seedRefundRequest(db, {
     allocationId: bankAlloc.id,
     amount: 25_000,
     status: "APPROVED",
@@ -658,13 +588,13 @@ test("finalizePendingBankRefundTransaction transitions PENDING to SUCCEEDED or R
     data: { bankReference: "EXISTING-REF" },
   });
 
-  const req1 = await seedRefundRequest({
+  const req1 = await seedRefundRequest(db, {
     allocationId: bankAlloc.id,
     amount: 30_000,
     status: "APPROVED",
     reviewerId: base.employee.id,
   });
-  const req2 = await seedRefundRequest({
+  const req2 = await seedRefundRequest(db, {
     allocationId: bankAlloc.id,
     amount: 20_000,
     status: "APPROVED",
@@ -790,41 +720,24 @@ test("lockAllocationForRefund serializes concurrent refund reservations against 
   const firstLocked = createGate();
   const releaseFirst = createGate();
   const secondAtLock = createGate();
-  let txLockProbeHits = 0;
   let sawAllocationLock = false;
 
-  const arm = (tx: Transaction): Transaction =>
-    new Proxy(tx, {
-      get(target, prop, receiver) {
-        if (prop === "$queryRaw") {
-          return async (strings: TemplateStringsArray, ...values: unknown[]) => {
-            if (Array.isArray(strings)) {
-              if (
-                isRowLockOn(
-                  strings,
-                  values,
-                  "payment_transactions",
-                  collection.id,
-                )
-              ) {
-                txLockProbeHits += 1;
-                if (txLockProbeHits === 2) secondAtLock.open();
-              }
-              if (isRowLockOn(strings, values, "payment_allocations", alloc.id)) {
-                sawAllocationLock = true;
-              }
-            }
-            return target.$queryRaw(strings, ...values);
-          };
-        }
-        return Reflect.get(target, prop, receiver);
-      },
-    });
+  const probe = createRowLockProbe("payment_transactions", collection.id, {
+    timing: "before",
+    onHit: (hit) => {
+      if (hit === 2) secondAtLock.open();
+    },
+    onQuery: (strings, values) => {
+      if (isRowLockOn(strings, values, "payment_allocations", alloc.id)) {
+        sawAllocationLock = true;
+      }
+    },
+  });
 
   let firstWorker: Promise<"reserved" | "rejected"> | undefined;
   let secondWorker: Promise<"reserved" | "rejected"> | undefined;
   try {
-    await withArmedTransactions(arm, async () => {
+    await withArmedTransactions(probe.arm, async () => {
       firstWorker = transaction(async (tx) => {
         const locked = await lockAllocationForRefund(tx, {
           allocationId: alloc.id,
@@ -884,7 +797,7 @@ test("lockAllocationForRefund serializes concurrent refund reservations against 
 test("concurrent createRefundTransactionForRequest calls create exactly one REFUND transaction", async () => {
   const base = await seedOrdersBase(db);
   const order = await seedOrder(db, { shiftId: base.shift.id, totalAmount: 50_000 });
-  const collection = await seedCashCollection({
+  const collection = await seedCashCollection(db, {
     shiftId: base.shift.id,
     orderId: order.id,
     amount: 50_000,
@@ -892,7 +805,7 @@ test("concurrent createRefundTransactionForRequest calls create exactly one REFU
   });
   const alloc = collection.paymentAllocations[0];
   assert.ok(alloc);
-  const req = await seedRefundRequest({
+  const req = await seedRefundRequest(db, {
     allocationId: alloc.id,
     amount: 25_000,
     status: "APPROVED",

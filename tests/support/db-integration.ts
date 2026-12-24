@@ -59,6 +59,63 @@ export function isRowLockOn(
   });
 }
 
+/** Normalize a tagged raw query and a `Prisma.sql` query into its text and values. */
+export function rawQuery(
+  first: unknown,
+  rest: readonly unknown[],
+): { strings: readonly string[]; values: readonly unknown[] } | null {
+  if (Array.isArray(first)) {
+    return { strings: first as readonly string[], values: rest };
+  }
+  const query = first as { strings?: unknown; values?: unknown } | null;
+  if (Array.isArray(query?.strings) && Array.isArray(query.values)) {
+    return { strings: query.strings as readonly string[], values: query.values };
+  }
+  return null;
+}
+
+/**
+ * Wrap every transaction so `FOR UPDATE` locks on one table row trigger `onHit`
+ * before or after the lock query executes. Keeps proxy setup hoisted out of
+ * individual test bodies.
+ */
+export function createRowLockProbe(
+  table: string,
+  rowId: number,
+  options: {
+    timing?: 'before' | 'after';
+    onHit?: (hit: number) => Promise<void> | void;
+    onQuery?: (strings: readonly string[], values: readonly unknown[]) => void;
+  } = {},
+) {
+  const timing = options.timing ?? 'after';
+  const hits = { count: 0 };
+  const arm = (tx: Transaction): Transaction =>
+    new Proxy(tx, {
+      get(target, prop, receiver) {
+        if (prop !== '$queryRaw') return Reflect.get(target, prop, receiver);
+        return async (strings: TemplateStringsArray, ...values: unknown[]) => {
+          const query = rawQuery(strings, values);
+          if (query === null) return target.$queryRaw(strings, ...values);
+          options.onQuery?.(query.strings, query.values);
+          if (!isRowLockOn(query.strings, query.values, table, rowId)) {
+            return target.$queryRaw(strings, ...values);
+          }
+          if (timing === 'before') {
+            hits.count += 1;
+            await options.onHit?.(hits.count);
+            return target.$queryRaw(strings, ...values);
+          }
+          const locked = await target.$queryRaw(strings, ...values);
+          hits.count += 1;
+          await options.onHit?.(hits.count);
+          return locked;
+        };
+      },
+    });
+  return { arm, hits };
+}
+
 /**
  * Arms `arm` on every transaction Prisma opens while `run` is in flight, so the in-process
  * HTTP workers pass through the probe. The original client method is restored in `finally`.

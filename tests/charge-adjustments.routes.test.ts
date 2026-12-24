@@ -10,7 +10,9 @@ import {
 } from "../src/modules/charge-adjustments/charge-adjustments.schema.ts";
 import { fakeAuthTx, staff } from "./support/auth-fixture.ts";
 import {
+  assertOperationMentionsErrors,
   assertOperationResponses,
+  assertStrictBodyProperties,
   assertZodSchemaMatches,
   expectForeignOriginRejected,
   expectInvalidBodies,
@@ -19,10 +21,9 @@ import {
   expectStaffSessionRequired,
   fetchOpenApiDocument,
   INVALID_RESOURCE_IDS,
+  openApiOperation,
   openApiStaffOnlyOperations,
-  sortedKeys,
   TEST_STAFF_COOKIE,
-  type OpenApiOperation,
 } from "./support/http-contract.ts";
 import { serve } from "./support/http-fixture.ts";
 
@@ -90,18 +91,22 @@ function stubAdjustmentDb(
   const tx = {
     ...auth,
     chargeAdjustmentRequest: {
-      findMany: async () => rows,
-      count: async () => rows.length,
-      findUnique: async ({ where }: { where: { id: number } }) =>
-        where.id === (options.detail as { id?: number } | undefined)?.id
-          ? options.detail
-          : null,
+      findMany: () => Promise.resolve(rows),
+      count: () => Promise.resolve(rows.length),
+      findUnique: ({ where }: { where: { id: number } }) =>
+        Promise.resolve(
+          where.id === (options.detail as { id?: number } | undefined)?.id
+            ? options.detail
+            : null,
+        ),
     },
-    paymentAllocation: { findMany: async () => options.allocations ?? [] },
+    paymentAllocation: {
+      findMany: () => Promise.resolve(options.allocations ?? []),
+    },
   };
   Object.defineProperty(client, "$transaction", {
     configurable: true,
-    value: async (work: (transactionClient: typeof tx) => Promise<unknown>) =>
+    value: (work: (transactionClient: typeof tx) => Promise<unknown>) =>
       work(tx),
   });
 }
@@ -275,20 +280,6 @@ test("charge-adjustment reads expose approved room-charge reductions", async (co
   assert.equal(adjustment.reviewedAt, "2026-12-18T06:00:00.000Z");
 });
 
-function operationOf(
-  document: Awaited<ReturnType<typeof fetchOpenApiDocument>>,
-  routePath: string,
-  method: "get" | "post",
-): OpenApiOperation {
-  const route = openApiStaffOnlyOperations(document, routePath, [method]) as Record<
-    string,
-    OpenApiOperation | undefined
-  >;
-  const operation = route[method];
-  assert.ok(operation, `${method.toUpperCase()} ${routePath}`);
-  return operation;
-}
-
 test("OpenAPI documents every charge-adjustment operation, schema, and error code", async (context) => {
   const base = await serve(createApp(), context);
   const document = await fetchOpenApiDocument(base);
@@ -297,13 +288,13 @@ test("OpenAPI documents every charge-adjustment operation, schema, and error cod
     "get",
     "post",
   ]);
-  const detail = operationOf(document, "/api/v1/charge-adjustments/{id}", "get");
-  const approve = operationOf(
+  const detail = openApiOperation(document, "/api/v1/charge-adjustments/{id}", "get");
+  const approve = openApiOperation(
     document,
     "/api/v1/charge-adjustments/{id}/approve",
     "post",
   );
-  const reject = operationOf(
+  const reject = openApiOperation(
     document,
     "/api/v1/charge-adjustments/{id}/reject",
     "post",
@@ -337,10 +328,11 @@ test("OpenAPI documents every charge-adjustment operation, schema, and error cod
     assert.match(operation.responses["404"].description ?? "", /CHARGE_ADJUSTMENT_NOT_FOUND/);
     assert.match(operation.responses["409"].description ?? "", /CHARGE_ADJUSTMENT_NOT_PENDING/);
   }
-  assert.match(
-    createOperation.responses["409"].description ?? "",
-    /CHARGE_ADJUSTMENT_EXCEEDS_UNCOLLECTED/,
-  );
+  assertOperationMentionsErrors(createOperation, [
+    "ORDER_CANCELLED",
+    "CHARGE_ADJUSTMENT_EXCEEDS_UNCOLLECTED",
+  ]);
+  assertOperationMentionsErrors(approve, ["ORDER_CANCELLED"]);
 
   assertZodSchemaMatches(
     listOperation.responses["200"].content?.["application/json"]?.schema,
@@ -363,16 +355,13 @@ test("OpenAPI documents every charge-adjustment operation, schema, and error cod
     chargeAdjustmentOutput,
   );
 
-  const bodySchema =
-    createOperation.requestBody?.content?.["application/json"]?.schema;
-  assert.deepEqual(sortedKeys(bodySchema?.properties ?? {}), [
+  assertStrictBodyProperties(createOperation, [
     "eventSurchargeId",
     "reason",
     "reductionAmount",
     "requestKey",
     "roomRentalId",
   ]);
-  assert.equal(bodySchema?.additionalProperties, false);
   assert.deepEqual(
     (listOperation.parameters ?? []).map((parameter) => parameter.name),
     ["page", "pageSize"],

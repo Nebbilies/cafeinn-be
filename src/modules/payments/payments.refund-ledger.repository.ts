@@ -69,6 +69,8 @@ const refundTransactionFields = {
   cashTendered: true,
   bankReference: true,
   transferContent: true,
+  requestKey: true,
+  requestFingerprint: true,
   targetOrderId: true,
   reconciliationNote: true,
   createdAt: true,
@@ -97,7 +99,7 @@ function toLockedPaymentTransaction(
   };
 }
 
-function resolveOriginalOrderId(row: {
+export function resolveOriginalOrderId(row: {
   orderId: number | null;
   eventSurcharge: { orderId: number | null } | null;
   roomRental: { roomChargeOrderId: number | null } | null;

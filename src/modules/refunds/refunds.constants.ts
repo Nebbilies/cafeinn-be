@@ -25,6 +25,7 @@ export const MAX_CANCELLATION_REQUEST_KEY_LENGTH = 128;
 export const MAX_APPROVAL_BASIS_LENGTH = 255;
 export const MAX_RETURNED_ITEMS = 100;
 export const MAX_CANCEL_LOCK_ATTEMPTS = 5;
+export const AUTO_REFUND_KEY_PREFIX = "item-cancel:" as const;
 
 export const REFUND_STATUSES = [
   "PENDING_APPROVAL",

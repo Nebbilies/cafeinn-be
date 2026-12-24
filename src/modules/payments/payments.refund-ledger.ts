@@ -1,4 +1,5 @@
 import { ApiError } from "../../common/api-error.ts";
+import { isUniqueConflict } from "../../common/utils/prisma-errors.ts";
 import type { Transaction } from "../../database/transaction.ts";
 import type {
   OrderStatus,
@@ -28,7 +29,6 @@ import {
   type RefundTransactionRow,
 } from "./payments.refund-ledger.repository.ts";
 import { findTransactionIdByBankReference } from "./payments.repository.ts";
-import { isUniqueConflict } from "./payments.settlement.ts";
 
 const RESERVING_STATUS_SET = new Set<RefundStatus>(REFUND_RESERVING_STATUSES);
 
@@ -109,7 +109,7 @@ export type FinalizePendingBankRefundResult = {
   finalized: boolean;
 };
 
-function resolveSourceKind(row: {
+export function resolveSourceKind(row: {
   orderId: number | null;
   eventSurchargeId: number | null;
 }): PaymentAllocationSourceKind {
@@ -297,6 +297,23 @@ export async function lockAllocationForRefund(
   return { shift: locks.shift, balance };
 }
 
+function assertMatchingExecutionReplayKey(
+  existing: RefundTransactionRow,
+  input: CreateRefundTransactionInput,
+): void {
+  if (input.requestKey === undefined || input.requestKey === null) return;
+  if (
+    existing.requestKey !== input.requestKey ||
+    existing.requestFingerprint !== (input.requestFingerprint ?? null)
+  ) {
+    throw new ApiError(
+      409,
+      "DUPLICATE_IDENTIFIER",
+      "requestKey or payload conflicts with the already executed refund request.",
+    );
+  }
+}
+
 /**
  * Create at most one `REFUND` `PaymentTransaction` (`cashTendered = null`) linked
  * uniquely to a `RefundRequest`, always using the original collection's method:
@@ -305,7 +322,9 @@ export async function lockAllocationForRefund(
  *
  * Acquires locks in the shared order (`shift -> transaction -> rental -> order
  * -> allocation -> refund request`) and returns the existing linked transaction
- * on replay without inserting a second row.
+ * on replay without inserting a second row, even after the original shift closes.
+ * When `requestKey` is supplied on replay, it must match the stored key and
+ * fingerprint or the call rejects with `409 DUPLICATE_IDENTIFIER`.
  */
 export async function createRefundTransactionForRequest(
   tx: Transaction,
@@ -320,21 +339,12 @@ export async function createRefundTransactionForRequest(
   }
   const locked = await lockAllocationForRefund(tx, {
     allocationId,
-    requireShift: true,
+    requireShift: false,
+    lockOpenShift: true,
     lockOwners: true,
   });
   if (locked === null) {
     throw new ApiError(404, "PAYMENT_ALLOCATION_NOT_FOUND");
-  }
-  if (locked.shift === null) {
-    throw new ApiError(409, "SHIFT_NOT_OPEN");
-  }
-  const openShiftId = locked.shift.id;
-  if (
-    input.receivedInShiftId !== undefined &&
-    input.receivedInShiftId !== openShiftId
-  ) {
-    throw new ApiError(409, "SHIFT_NOT_OPEN");
   }
   const request = await lockRefundRequestRow(tx, input.refundRequestId);
   if (request === null) {
@@ -352,7 +362,18 @@ export async function createRefundTransactionForRequest(
         "Refund request is linked to an invalid payment transaction.",
       );
     }
+    assertMatchingExecutionReplayKey(existing, input);
     return { transaction: existing, created: false };
+  }
+  if (locked.shift === null) {
+    throw new ApiError(409, "SHIFT_NOT_OPEN");
+  }
+  const openShiftId = locked.shift.id;
+  if (
+    input.receivedInShiftId !== undefined &&
+    input.receivedInShiftId !== openShiftId
+  ) {
+    throw new ApiError(409, "SHIFT_NOT_OPEN");
   }
   if (request.status !== "APPROVED") {
     throw new ApiError(409, "REFUND_NOT_APPROVED");

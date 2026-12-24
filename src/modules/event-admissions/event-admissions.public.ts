@@ -6,7 +6,7 @@ import {
   type LockedEventSurcharge,
 } from "./event-admissions.repository.ts";
 
-export type { LockedEventSurcharge };
+export type { LockedEventSurcharge } from "./event-admissions.repository.ts";
 
 /**
  * Read one event surcharge's billing fields without locking. Callers use it to

@@ -2,11 +2,13 @@ import type { Transaction } from "../../database/transaction.ts";
 import type { PaymentMethod } from "../../generated/prisma/enums.ts";
 import {
   findConfirmedCollectionRowById,
+  findOrderPaymentSources,
   listConfirmedCollectionRowsForOrder,
   sumConfirmedSourceCollectionTotals,
   type ConfirmedCollectionRow,
   type SourceCollectionTotals,
 } from "./payments.repository.ts";
+import { summarizePaymentSources } from "./payments.summary.ts";
 
 export { REFUND_RESERVING_STATUSES } from "./payments.constants.ts";
 export {
@@ -17,6 +19,7 @@ export {
   listOrderItemCollectionLockMeta,
   lockAllocationForRefund,
   lockOrderItemRefundBalances,
+  resolveSourceKind,
   type CreateRefundTransactionInput,
   type CreateRefundTransactionResult,
   type FinalizePendingBankRefundInput,
@@ -31,6 +34,7 @@ export {
 } from "./payments.refund-ledger.ts";
 export {
   lockRefundRequestRow,
+  resolveOriginalOrderId,
   type LockedRefundRequest,
 } from "./payments.refund-ledger.repository.ts";
 
@@ -115,4 +119,25 @@ export function sumConfirmedSourceCollections(
   },
 ): Promise<SourceCollectionTotals> {
   return sumConfirmedSourceCollectionTotals(tx, source);
+}
+
+/**
+ * Check whether every payable source on one order (items, event surcharges,
+ * and room rentals) has zero remaining due, without netting an over-collected
+ * source against an uncollected one.
+ */
+export async function readOrderPaymentDueSummary(
+  tx: Transaction,
+  orderId: number,
+): Promise<{ totalDue: number; allSourcesSettled: boolean } | null> {
+  const record = await findOrderPaymentSources(tx, orderId);
+  if (record === null) return null;
+  const summary = summarizePaymentSources(record);
+  const allSourcesSettled =
+    summary.sources.items.dueAmount === 0 &&
+    summary.sources.eventSurcharges.every(
+      (surcharge) => surcharge.dueAmount === 0,
+    ) &&
+    summary.sources.roomRentals.every((rental) => rental.dueAmount === 0);
+  return { totalDue: summary.dueAmount, allSourcesSettled };
 }

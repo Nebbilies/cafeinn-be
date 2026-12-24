@@ -7,6 +7,7 @@ import {
 import { paginatedResponse, paginationQuery } from "../../common/pagination.ts";
 import { positiveIntId } from "../../common/schemas/positive-int-id.schema.ts";
 import {
+  AUTO_REFUND_KEY_PREFIX,
   MAX_APPROVAL_BASIS_LENGTH,
   MAX_BANK_REFERENCE_LENGTH,
   MAX_CANCELLATION_REASON_LENGTH,
@@ -64,12 +65,22 @@ const approvalBasis = trimmedText(
   "Mandatory approver decision basis; surrounding whitespace is trimmed.",
 );
 
-const requestKey = z
+const trimmedRequestKey = z
   .string()
   .min(1)
   .max(MAX_CANCELLATION_REQUEST_KEY_LENGTH)
   .refine((value) => value === value.trim())
-  .describe("Optional client request key without leading or trailing whitespace.")
+  .describe("Optional client request key without leading or trailing whitespace.");
+
+const requestKey = trimmedRequestKey.optional();
+
+const manualRefundRequestKey = trimmedRequestKey
+  .refine((value) => !value.startsWith(AUTO_REFUND_KEY_PREFIX), {
+    message: `requestKey must not start with reserved prefix "${AUTO_REFUND_KEY_PREFIX}".`,
+  })
+  .describe(
+    `Optional client request key without leading or trailing whitespace; values starting with "${AUTO_REFUND_KEY_PREFIX}" are reserved.`,
+  )
   .optional();
 
 export const returnedItemDto = z.strictObject({
@@ -98,7 +109,7 @@ export const createRefundRequestInput = z.strictObject({
   amount: z.int().min(1).max(MAX_UNSIGNED_INT),
   reason: refundReason,
   returnedItems: returnedItemsInput.optional(),
-  requestKey,
+  requestKey: manualRefundRequestKey,
 });
 
 export const refundDecisionInput = z.strictObject({ approvalBasis });

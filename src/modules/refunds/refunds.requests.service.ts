@@ -1,10 +1,10 @@
-import { createHash } from "node:crypto";
 import { z } from "zod";
 import { ApiError } from "../../common/api-error.ts";
 import { audit } from "../../common/audit/audit.ts";
 import { pageResult } from "../../common/pagination.ts";
+import { hashFingerprint } from "../../common/utils/fingerprint.ts";
+import { isUniqueConflict } from "../../common/utils/prisma-errors.ts";
 import { transaction, type Transaction } from "../../database/transaction.ts";
-import { Prisma } from "../../generated/prisma/client.ts";
 import { authorize, authorizeAnyOf } from "../auth/auth.service.ts";
 import { formatOrderCode } from "../orders/orders.public.ts";
 import {
@@ -12,7 +12,8 @@ import {
   getAllocationRefundBalances,
   lockAllocationForRefund,
   lockRefundRequestRow,
-  type PaymentAllocationSourceKind,
+  resolveOriginalOrderId,
+  resolveSourceKind,
   type RefundBalanceBreakdown,
 } from "../payments/payments.public.ts";
 import {
@@ -46,17 +47,6 @@ import {
 
 const storedReturnedItemsSchema = z.array(returnedItemDto);
 
-export function hashFingerprint(payload: unknown): string {
-  return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
-}
-
-export function isUniqueConflict(error: unknown): boolean {
-  return (
-    error instanceof Prisma.PrismaClientKnownRequestError &&
-    error.code === "P2002"
-  );
-}
-
 function normalizeReturnedItems(
   items: readonly ReturnedItem[] | undefined,
 ): ReturnedItem[] | null {
@@ -70,25 +60,6 @@ export function parseStoredReturnedItems(value: unknown): ReturnedItem[] | null 
   if (value === null || value === undefined) return null;
   const parsed = storedReturnedItemsSchema.safeParse(value);
   return parsed.success ? parsed.data : null;
-}
-
-function resolveSourceKind(allocation: {
-  orderId: number | null;
-  eventSurchargeId: number | null;
-}): PaymentAllocationSourceKind {
-  if (allocation.orderId !== null) return "ORDER_ITEMS";
-  if (allocation.eventSurchargeId !== null) return "EVENT_SURCHARGE";
-  return "ROOM_RENTAL";
-}
-
-function resolveOriginalOrderId(allocation: {
-  orderId: number | null;
-  eventSurcharge: { orderId: number | null } | null;
-  roomRental: { roomChargeOrderId: number | null } | null;
-}): number | null {
-  if (allocation.orderId !== null) return allocation.orderId;
-  if (allocation.eventSurcharge !== null) return allocation.eventSurcharge.orderId;
-  return allocation.roomRental?.roomChargeOrderId ?? null;
 }
 
 function refundRequestFingerprint(
@@ -222,6 +193,18 @@ async function replayRefundRequest(
   return { ...presentRefundRequest(existing, balance), replayed: true };
 }
 
+async function tryReplayRefundRequest(
+  tx: Transaction,
+  requestKey: string | undefined,
+  allocationId: number,
+  fingerprint: string,
+): Promise<CreateRefundRequestOutput | null> {
+  if (requestKey === undefined) return null;
+  const existing = await findRefundRequestByRequestKey(tx, requestKey);
+  if (existing === null) return null;
+  return replayRefundRequest(tx, existing, allocationId, fingerprint);
+}
+
 /**
  * Create a `PENDING_APPROVAL` refund request against a `SUCCEEDED` `COLLECTION`
  * allocation, atomically reserving the requested amount inside the shared lock
@@ -241,12 +224,13 @@ export function createManualRefundRequest(
       input.reason,
       returnedItems,
     );
-    if (input.requestKey !== undefined) {
-      const existing = await findRefundRequestByRequestKey(tx, input.requestKey);
-      if (existing !== null) {
-        return replayRefundRequest(tx, existing, input.allocationId, fingerprint);
-      }
-    }
+    const earlyReplay = await tryReplayRefundRequest(
+      tx,
+      input.requestKey,
+      input.allocationId,
+      fingerprint,
+    );
+    if (earlyReplay !== null) return earlyReplay;
     const locked = await lockAllocationForRefund(tx, {
       allocationId: input.allocationId,
       requireShift: false,
@@ -255,6 +239,13 @@ export function createManualRefundRequest(
     if (locked === null) {
       throw new ApiError(404, "PAYMENT_ALLOCATION_NOT_FOUND");
     }
+    const lockedReplay = await tryReplayRefundRequest(
+      tx,
+      input.requestKey,
+      input.allocationId,
+      fingerprint,
+    );
+    if (lockedReplay !== null) return lockedReplay;
     if (!locked.balance.isRefundableCollection) {
       throw new ApiError(
         409,

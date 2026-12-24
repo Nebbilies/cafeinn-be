@@ -14,14 +14,34 @@ import { collectionReportOutput } from "../src/modules/collection-refunds/collec
 import { collectRevenueDeductions } from "../src/modules/profit-reports/profit-revenue-deductions.ts";
 import { currentShiftOutput, handoverPreviewOutput, shiftCloseOutput } from "../src/modules/shifts/shifts.schema.ts";
 import { vietnamDateRange } from "../src/common/utils/time-interval.ts";
-import { hashPassword } from "../src/modules/auth/auth-password.ts";
-import { login, requestJson } from "./support/db-integration.ts";
+import { createManualRefundRequest } from "../src/modules/refunds/refunds.requests.service.ts";
+import { cancelOrderItem } from "../src/modules/refunds/refunds.service.ts";
+import {
+  createGate,
+  createRowLockProbe,
+  login,
+  requestJson,
+  waitForLockPoint,
+  withArmedTransactions,
+} from "./support/db-integration.ts";
+import {
+  itemCancellationPath,
+  orderCancelPath,
+  refundApprovePath,
+  refundDetailPath,
+  refundExecutePath,
+  refundReconcilePath,
+  refundRejectPath,
+  REFUNDS_PATH as refundsPath,
+} from "./support/http-contract.ts";
 import { serve } from "./support/http-fixture.ts";
 import {
   addHours,
   linkRentalToOrder,
   ORDERS_STAFF_PASSWORD,
   POS_NOON,
+  REFUND_STAFF_PASSWORD,
+  seedCashCollection,
   seedCollection,
   seedDiningTable,
   seedEventSurcharge,
@@ -30,6 +50,7 @@ import {
   seedOrderLine,
   seedOrdersBase,
   seedOrderStaff,
+  seedRefundStaff,
   seedRental,
   withClosedShift,
 } from "./support/orders-fixture.ts";
@@ -41,58 +62,42 @@ process.env.DATABASE_URL = refundsTestDatabaseUrl(
 );
 
 const db = getPrisma();
-const ordersPath = "/api/v1/orders";
-const refundsPath = "/api/v1/refunds";
-const itemCancellationPath = (orderId: number, itemId: number) =>
-  `${ordersPath}/${orderId}/items/${itemId}/cancellations`;
-const orderCancelPath = (orderId: number) => `${ordersPath}/${orderId}/cancel`;
-const refundDetailPath = (id: number) => `${refundsPath}/${id}`;
-const refundApprovePath = (id: number) => `${refundsPath}/${id}/approve`;
-const refundRejectPath = (id: number) => `${refundsPath}/${id}/reject`;
-const refundExecutePath = (id: number) => `${refundsPath}/${id}/execute`;
-const refundReconcilePath = (id: number) => `${refundsPath}/${id}/reconcile`;
 
-async function seedRefundStaff() {
-  const passwordHash = await hashPassword(ORDERS_STAFF_PASSWORD);
-  const requestPerm = await db.permission.create({
-    data: { code: "refunds.request" },
-  });
-  const approvePerm = await db.permission.create({
-    data: { code: "refunds.approve" },
-  });
-  const salesRole = await db.role.findUniqueOrThrow({
-    where: { name: "SALES_STAFF" },
-  });
-  await db.rolePermission.create({
-    data: { roleId: salesRole.id, permissionId: requestPerm.id },
-  });
-  const approverRole = await db.role.create({
-    data: {
-      name: "ADMIN",
-      rolePermissions: { create: { permissionId: approvePerm.id } },
+async function runSynchronizedRetryPair<T extends { replayed: boolean }>(
+  table: string,
+  rowId: number,
+  label: string,
+  runs: readonly [() => Promise<T>, () => Promise<T>],
+): Promise<[T, T]> {
+  const bothAtLock = createGate();
+  const release = createGate();
+  const probe = createRowLockProbe(table, rowId, {
+    timing: "before",
+    onHit: async (hit) => {
+      if (hit === 2) bothAtLock.open();
+      await release.promise;
     },
   });
-  const requester = await db.employee.create({
-    data: {
-      username: "refund-requester",
-      email: "refund-requester@example.test",
-      fullName: "Refund Requester",
-      passwordHash,
-      status: "ACTIVE",
-      employeeRoles: { create: { roleId: salesRole.id } },
-    },
-  });
-  const approver = await db.employee.create({
-    data: {
-      username: "refund-approver",
-      email: "refund-approver@example.test",
-      fullName: "Refund Approver",
-      passwordHash,
-      status: "ACTIVE",
-      employeeRoles: { create: { roleId: approverRole.id } },
-    },
-  });
-  return { requester, approver };
+  let first: Promise<T> | undefined;
+  let second: Promise<T> | undefined;
+  try {
+    const pair = await withArmedTransactions(probe.arm, async () => {
+      first = runs[0]();
+      second = runs[1]();
+      await waitForLockPoint(bothAtLock.promise, Promise.race([first, second]), label);
+      release.open();
+      return Promise.all([first, second]);
+    });
+    assert.equal(probe.hits.count, 2);
+    assert.deepEqual(
+      [pair[0].replayed, pair[1].replayed].toSorted((left, right) => Number(left) - Number(right)),
+      [false, true],
+    );
+    return pair;
+  } finally {
+    release.open();
+    await Promise.allSettled([first, second]);
+  }
 }
 
 async function refundAudits(
@@ -141,12 +146,12 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
   assert.equal(await db.employee.count(), 0, "Use a newly migrated, empty test database.");
   const base = await seedOrdersBase(db);
   const staff = await seedOrderStaff(db);
-  const refundStaff = await seedRefundStaff();
+  const refundStaff = await seedRefundStaff(db, { reuseOrderStaff: true });
   const server = await serve(createApp(), context);
   const cashier = await login(server, "orders-cashier", ORDERS_STAFF_PASSWORD);
   const floor = await login(server, "orders-floor", ORDERS_STAFF_PASSWORD);
-  const requester = await login(server, "refund-requester", ORDERS_STAFF_PASSWORD);
-  const approver = await login(server, "refund-approver", ORDERS_STAFF_PASSWORD);
+  const requester = await login(server, "refund-cashier", REFUND_STAFF_PASSWORD);
+  const approver = await login(server, "refund-manager", REFUND_STAFF_PASSWORD);
 
   await context.test("cancels part of an uncollected line, drops queue, preserves attached charges, and replays idempotently", async () => {
     const order = await seedOrder(db, {
@@ -844,7 +849,7 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
     assert.equal(createdDto.balance.completedRefundAmount, 0);
     assert.equal(createdDto.balance.reservedRefundAmount, 30_000);
     assert.equal(createdDto.balance.refundableAmount, 30_000);
-    assert.equal(createdDto.requestedBy?.id, refundStaff.requester.id);
+    assert.equal(createdDto.requestedBy?.id, refundStaff.cashier.id);
     assert.equal((await refundAudits("REFUND_REQUESTED", createdDto.id)).length, 1);
 
     // Replay returns 200 without double-reserving.
@@ -862,6 +867,16 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
     });
     assert.equal(mismatch.status, 409);
     assert.equal(mismatch.body.error.code, "REFUND_REQUEST_CONFLICT");
+
+    // Reserved auto-refund prefix is rejected on manual refund creation.
+    const reservedPrefix = await requestJson(server, "POST", refundsPath, requester.cookie, {
+      allocationId: itemAlloc.id,
+      amount: 1_000,
+      reason: "Attempt reserved prefix",
+      requestKey: "item-cancel:99:1",
+    });
+    assert.equal(reservedPrefix.status, 400);
+    assert.equal(reservedPrefix.body.error.code, "INVALID_INPUT");
 
     // Over-limit refused.
     const overLimit = await requestJson(server, "POST", refundsPath, requester.cookie, {
@@ -962,7 +977,7 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
     assert.equal(approvedRes.status, 200);
     const approved = refundRequestDto.parse(approvedRes.body);
     assert.equal(approved.status, "APPROVED");
-    assert.equal(approved.reviewer?.id, refundStaff.approver.id);
+    assert.equal(approved.reviewer?.id, refundStaff.manager.id);
     assert.equal(approved.approvalBasis, "Confirmed with manager");
     assert.ok(approved.approvedAt !== null);
     assert.equal(approved.balance.reservedRefundAmount, 40_000);
@@ -1046,13 +1061,15 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
       where: { id: req4.id },
       data: { status: "COMPLETED" },
     });
-    for (const path of [refundApprovePath(req4.id), refundRejectPath(req4.id)]) {
-      const immutable = await requestJson(server, "POST", path, approver.cookie, {
-        approvalBasis: "Too late",
-      });
-      assert.equal(immutable.status, 409);
-      assert.equal(immutable.body.error.code, "REFUND_DECISION_FINAL");
-    }
+    await Promise.all(
+      [refundApprovePath(req4.id), refundRejectPath(req4.id)].map(async (path) => {
+        const immutable = await requestJson(server, "POST", path, approver.cookie, {
+          approvalBasis: "Too late",
+        });
+        assert.equal(immutable.status, 409);
+        assert.equal(immutable.body.error.code, "REFUND_DECISION_FINAL");
+      }),
+    );
   });
 
   await context.test("serializes concurrent refund requests so they cannot exceed the allocation's refundable balance", async () => {
@@ -1111,18 +1128,12 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
       quantity: 2,
       unitPrice: 40_000,
     });
-    const cashCollection = await db.paymentTransaction.create({
-      data: {
-        receivedInShiftId: base.shift.id,
-        kind: "COLLECTION",
-        method: "CASH",
-        amount: 80_000,
-        status: "SUCCEEDED",
-        cashTendered: 100_000,
-        targetOrderId: order.id,
-        paymentAllocations: { create: { orderId: order.id, amount: 80_000 } },
-      },
-      include: { paymentAllocations: true },
+    const cashCollection = await seedCashCollection(db, {
+      shiftId: base.shift.id,
+      orderId: order.id,
+      amount: 80_000,
+      cashTendered: 100_000,
+      allocations: [{ orderId: order.id, amount: 80_000 }],
     });
     const allocId = cashCollection.paymentAllocations[0]!.id;
 
@@ -1153,9 +1164,10 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
     });
 
     // Concurrent execute calls create at most one PaymentTransaction and payout.
+    const execBody = { requestKey: "cash-exec-key-1" };
     const [execA, execB] = await Promise.all([
-      requestJson(server, "POST", refundExecutePath(refund.id), requester.cookie, {}),
-      requestJson(server, "POST", refundExecutePath(refund.id), requester.cookie, {}),
+      requestJson(server, "POST", refundExecutePath(refund.id), requester.cookie, execBody),
+      requestJson(server, "POST", refundExecutePath(refund.id), requester.cookie, execBody),
     ]);
     const execStatuses = [execA.status, execB.status].toSorted((left, right) => left - right);
     assert.deepEqual(execStatuses, [200, 201]);
@@ -1173,6 +1185,41 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
     assert.equal(firstExec.refundTransaction.cashTendered, null);
     assert.equal(firstExec.refundTransaction.receivedInShiftId, base.shift.id);
     assert.equal(firstExec.refundTransactionId, firstExec.refundTransaction.id);
+
+    // Replay after the shift closes succeeds for the matching requestKey and rejects mismatches.
+    await withClosedShift(db, base.shift.id, async () => {
+      const postCloseReplay = await requestJson(
+        server,
+        "POST",
+        refundExecutePath(refund.id),
+        requester.cookie,
+        execBody,
+      );
+      assert.equal(postCloseReplay.status, 200);
+      const postCloseDto = refundExecutionOutput.parse(postCloseReplay.body);
+      assert.equal(postCloseDto.replayed, true);
+      assert.equal(postCloseDto.refundTransaction.id, firstExec.refundTransaction.id);
+
+      const wrongKey = await requestJson(
+        server,
+        "POST",
+        refundExecutePath(refund.id),
+        requester.cookie,
+        { requestKey: "cash-exec-key-other" },
+      );
+      assert.equal(wrongKey.status, 409);
+      assert.equal(wrongKey.body.error.code, "DUPLICATE_IDENTIFIER");
+
+      const wrongPayload = await requestJson(
+        server,
+        "POST",
+        refundExecutePath(refund.id),
+        requester.cookie,
+        { requestKey: "cash-exec-key-1", transferContent: "Different note" },
+      );
+      assert.equal(wrongPayload.status, 409);
+      assert.equal(wrongPayload.body.error.code, "DUPLICATE_IDENTIFIER");
+    });
 
     const shiftAfterRes = await requestJson(server, "GET", "/api/v1/shifts/current", requester.cookie);
     assert.equal(shiftAfterRes.status, 200);
@@ -1512,20 +1559,11 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
       where: { id: surcharge.checkInId },
       include: { attendance: true },
     });
-    const surchargeCashTx = await db.paymentTransaction.create({
-      data: {
-        receivedInShiftId: currentShift2.shift.id,
-        kind: "COLLECTION",
-        method: "CASH",
-        amount: 30_000,
-        status: "SUCCEEDED",
-        cashTendered: 30_000,
-        targetOrderId: surchargeOrder.id,
-        paymentAllocations: {
-          create: { eventSurchargeId: surcharge.id, amount: 30_000 },
-        },
-      },
-      include: { paymentAllocations: true },
+    const surchargeCashTx = await seedCashCollection(db, {
+      shiftId: currentShift2.shift.id,
+      orderId: surchargeOrder.id,
+      amount: 30_000,
+      allocations: [{ eventSurchargeId: surcharge.id, amount: 30_000 }],
     });
     const surchargeReq = createRefundRequestOutput.parse(
       (await requestJson(server, "POST", refundsPath, requester.cookie, {
@@ -1563,20 +1601,11 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
       totalAmount: 60_000,
     });
     await linkRentalToOrder(db, rental.id, rentalOrder.id);
-    const rentalCashTx = await db.paymentTransaction.create({
-      data: {
-        receivedInShiftId: currentShift2.shift.id,
-        kind: "COLLECTION",
-        method: "CASH",
-        amount: 60_000,
-        status: "SUCCEEDED",
-        cashTendered: 60_000,
-        targetOrderId: rentalOrder.id,
-        paymentAllocations: {
-          create: { roomRentalId: rental.id, amount: 60_000 },
-        },
-      },
-      include: { paymentAllocations: true },
+    const rentalCashTx = await seedCashCollection(db, {
+      shiftId: currentShift2.shift.id,
+      orderId: rentalOrder.id,
+      amount: 60_000,
+      allocations: [{ roomRentalId: rental.id, amount: 60_000 }],
     });
     const rentalReq = createRefundRequestOutput.parse(
       (await requestJson(server, "POST", refundsPath, requester.cookie, {
@@ -1595,5 +1624,69 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
     assert.deepEqual(rentalAfter.checkedOutAt, POS_NOON);
     const rentalOrderAfter = await requestJson(server, "GET", `/api/v1/orders/${rentalOrder.id}`, requester.cookie);
     assert.equal(rentalOrderAfter.body.dueAmount, 0);
+  });
+
+  await context.test("replays concurrent identical item cancellation and manual refund retries after waiting on the row lock", async () => {
+    const cashier2 = await login(server, "orders-cashier-2", ORDERS_STAFF_PASSWORD);
+    const currentShift = currentShiftOutput.parse(
+      (await requestJson(server, "GET", "/api/v1/shifts/current", requester.cookie)).body,
+    );
+    const { order, line } = await seedOrderLine(db, {
+      shiftId: currentShift.shift.id,
+      menuItemId: base.menuItem.id,
+      quantity: 2,
+      unitPrice: 30_000,
+    });
+    const collection = await seedCollection(db, {
+      shiftId: currentShift.shift.id,
+      amount: 60_000,
+      allocations: [{ orderId: order.id, amount: 60_000 }],
+    });
+
+    // Distinct accounts avoid serializing on the auth employee lock before the target row lock.
+    const cancelInput = {
+      quantity: 2,
+      reason: "Concurrent identical cancel",
+      requestKey: "concurrent-identical-cancel",
+    };
+    // Probe the first lock (payment_transactions) so neither worker blocks the other before the gate.
+    const [cancelA, cancelB] = await runSynchronizedRetryPair(
+      "payment_transactions",
+      collection.id,
+      "concurrent item cancellations",
+      [
+        () => cancelOrderItem(cashier.token, order.id, line.id, cancelInput),
+        () => cancelOrderItem(cashier2.token, order.id, line.id, cancelInput),
+      ],
+    );
+    assert.equal(cancelA.cancellation.id, cancelB.cancellation.id);
+
+    // Fresh collection so step 1's auto-created refund request has not consumed this allocation's balance.
+    const manualOrder = await seedOrder(db, {
+      shiftId: currentShift.shift.id,
+      status: "PAID",
+      totalAmount: 60_000,
+    });
+    const manualCollection = await seedCollection(db, {
+      shiftId: currentShift.shift.id,
+      amount: 60_000,
+      allocations: [{ orderId: manualOrder.id, amount: 60_000 }],
+    });
+    const refundInput = {
+      allocationId: manualCollection.paymentAllocations[0]!.id,
+      amount: 60_000,
+      reason: "Concurrent identical manual refund",
+      requestKey: "concurrent-identical-refund",
+    };
+    const [refundA, refundB] = await runSynchronizedRetryPair(
+      "payment_transactions",
+      manualCollection.id,
+      "concurrent manual refund requests",
+      [
+        () => createManualRefundRequest(requester.token, refundInput),
+        () => createManualRefundRequest(cashier.token, refundInput),
+      ],
+    );
+    assert.equal(refundA.id, refundB.id);
   });
 });

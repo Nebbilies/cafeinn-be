@@ -1,5 +1,6 @@
 import { ApiError } from "../../common/api-error.ts";
 import { audit } from "../../common/audit/audit.ts";
+import { hashFingerprint } from "../../common/utils/fingerprint.ts";
 import { transaction, type Transaction } from "../../database/transaction.ts";
 import { authorize, authorizeAnyOf } from "../auth/auth.service.ts";
 import {
@@ -21,7 +22,6 @@ import {
   type RefundRequestDetailRow,
 } from "./refunds.repository.ts";
 import {
-  hashFingerprint,
   parseStoredReturnedItems,
   presentRefundRequest,
 } from "./refunds.requests.service.ts";
@@ -37,10 +37,8 @@ function completionTimestamp(
   transactionCreatedAt: Date,
   requestCreatedAt: Date,
 ): Date {
-  // NOSONAR: keep ternary over Dates so Math.max does not coerce them to numbers.
-  const later = transactionCreatedAt > requestCreatedAt ? transactionCreatedAt : requestCreatedAt;
-  // NOSONAR: keep ternary over Dates so Math.max does not coerce them to numbers.
-  return now > later ? now : later;
+  const later = transactionCreatedAt > requestCreatedAt ? transactionCreatedAt : requestCreatedAt; // NOSONAR: keep ternary so Math.max does not coerce Dates to numbers.
+  return now > later ? now : later; // NOSONAR: keep ternary so Math.max does not coerce Dates to numbers.
 }
 
 function presentRefundTransaction(row: RefundTransactionRow): RefundTransactionDto {

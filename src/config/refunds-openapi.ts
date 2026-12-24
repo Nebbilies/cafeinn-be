@@ -243,7 +243,7 @@ export const refundPaths = {
           content: jsonContent(createRefundRequestOutput),
         },
         ...errorResponses([400, 401, 403, 404, 409, 500], {
-          400: "INVALID_INPUT. allocationId must be a positive 32-bit integer, amount must be a positive 32-bit unsigned integer, reason must be non-empty trimmed text up to 255 characters, returnedItems must be unique valid ORDER_ITEMS entries within ordered quantity, and requestKey must be 1 to 128 trimmed characters.",
+          400: "INVALID_INPUT. allocationId must be a positive 32-bit integer, amount must be a positive 32-bit unsigned integer, reason must be non-empty trimmed text up to 255 characters, returnedItems must be unique valid ORDER_ITEMS entries within ordered quantity, and requestKey must be 1 to 128 trimmed characters without the reserved item-cancel: prefix.",
           401: "SESSION_REQUIRED. Missing or expired staff session.",
           403: `ORIGIN_REJECTED on a foreign origin, or FORBIDDEN without ${REFUNDS_REQUEST_PERMISSION}.`,
           404: "PAYMENT_ALLOCATION_NOT_FOUND. No payment allocation matches allocationId.",
@@ -318,7 +318,9 @@ export const refundPaths = {
         `execution atomically creates one PENDING REFUND PaymentTransaction (cashTendered null) while keeping the request ` +
         `APPROVED with its reservation intact and outside completed revenue until reconciled; the pending transfer appears ` +
         `in shift pending handover. Repeated calls against an already-executed APPROVED (PENDING transfer) or COMPLETED ` +
-        `request replay idempotently with 200 replayed true without creating a second transaction or payout. Completing a ` +
+        `request replay idempotently with 200 replayed true without creating a second transaction or payout, even after the ` +
+        `original shift closes; when requestKey is supplied on replay, it must match the stored requestKey and payload or ` +
+        `the call answers 409 DUPLICATE_IDENTIFIER. Completing a ` +
         `surcharge or room-rental refund never releases event attendance, deletes or re-opens a rental, or re-opens a ` +
         `settled source's dueAmount. Requires ${executePermissionsLabel}.`,
       parameters: [
@@ -344,7 +346,7 @@ export const refundPaths = {
           401: "SESSION_REQUIRED. Missing or expired staff session.",
           403: `ORIGIN_REJECTED on a foreign origin, or FORBIDDEN without ${executePermissionsLabel}.`,
           404: "REFUND_REQUEST_NOT_FOUND or PAYMENT_ALLOCATION_NOT_FOUND.",
-          409: "SHIFT_NOT_OPEN when no cashier shift is open, REFUND_NOT_APPROVED when the request is not APPROVED (or is FAILED/REJECTED), TRANSACTION_NOT_CONFIRMED when the underlying allocation is not a SUCCEEDED COLLECTION, REFUND_EXCEEDS_BALANCE when the ledger reservation invariant fails, DUPLICATE_IDENTIFIER when requestKey collides with another transaction, or PAYMENT_NOT_RECONCILABLE when an existing linked transaction is invalid.",
+          409: "SHIFT_NOT_OPEN when creating a new refund transaction and no cashier shift is open, REFUND_NOT_APPROVED when the request is not APPROVED (or is FAILED/REJECTED), TRANSACTION_NOT_CONFIRMED when the underlying allocation is not a SUCCEEDED COLLECTION, REFUND_EXCEEDS_BALANCE when the ledger reservation invariant fails, DUPLICATE_IDENTIFIER when requestKey collides with another transaction or does not match the executed refund's stored requestKey and payload, or PAYMENT_NOT_RECONCILABLE when an existing linked transaction is invalid.",
           500: "INTERNAL_ERROR. Details are withheld.",
         }),
       },

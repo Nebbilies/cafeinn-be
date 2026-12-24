@@ -1,5 +1,7 @@
 import { ApiError } from "../../common/api-error.ts";
 import { audit } from "../../common/audit/audit.ts";
+import { hashFingerprint } from "../../common/utils/fingerprint.ts";
+import { isUniqueConflict } from "../../common/utils/prisma-errors.ts";
 import { transaction, type Transaction } from "../../database/transaction.ts";
 import { authorize } from "../auth/auth.service.ts";
 import {
@@ -15,6 +17,7 @@ import {
   type RefundBalanceBreakdown,
 } from "../payments/payments.public.ts";
 import {
+  AUTO_REFUND_KEY_PREFIX,
   CANCELLATIONS_MANAGE_PERMISSION,
   ITEM_CANCELLATION_ENTITY_TYPE,
   MAX_CANCEL_LOCK_ATTEMPTS,
@@ -33,11 +36,7 @@ import {
   type OrderItemState,
   type StoredItemCancellation,
 } from "./refunds.repository.ts";
-import {
-  hashFingerprint,
-  isUniqueConflict,
-  presentCreatedRefundSummary,
-} from "./refunds.requests.service.ts";
+import { presentCreatedRefundSummary } from "./refunds.requests.service.ts";
 import type {
   CreatedRefundSummaryDto,
   ItemCancellationInput,
@@ -48,7 +47,7 @@ import type {
 const COLLECTION_RETRY_SENTINEL = Symbol("refund-collection-changed");
 
 function autoRefundKeyPrefix(cancellationId: number): string {
-  return `item-cancel:${cancellationId}:`;
+  return `${AUTO_REFUND_KEY_PREFIX}${cancellationId}:`;
 }
 
 function autoRefundRequestKey(cancellationId: number, allocationId: number): string {
@@ -310,7 +309,22 @@ async function persistItemCancellation(
   );
 }
 
-async function runItemCancellationTransaction(
+async function tryReplayItemCancellation(
+  tx: Transaction,
+  requestKey: string | undefined,
+  input: {
+    orderId: number;
+    orderItemId: number;
+    fingerprint: string;
+  },
+): Promise<ReturnType<typeof presentItemCancellationResult> | null> {
+  if (requestKey === undefined) return null;
+  const existing = await findItemCancellationByRequestKey(tx, requestKey);
+  if (existing === null) return null;
+  return replayItemCancellation(tx, existing, input);
+}
+
+function runItemCancellationTransaction(
   token: string,
   orderId: number,
   orderItemId: number,
@@ -322,22 +336,25 @@ async function runItemCancellationTransaction(
   return transaction(async (tx) => {
     const actor = await authorize(tx, token, CANCELLATIONS_MANAGE_PERMISSION);
     const fingerprint = itemCancellationFingerprint(orderId, orderItemId, input);
-    if (input.requestKey !== undefined) {
-      const existing = await findItemCancellationByRequestKey(tx, input.requestKey);
-      if (existing !== null) {
-        return replayItemCancellation(tx, existing, {
-          orderId,
-          orderItemId,
-          fingerprint,
-        });
-      }
-    }
+    const replayInput = { orderId, orderItemId, fingerprint };
+    const earlyReplay = await tryReplayItemCancellation(
+      tx,
+      input.requestKey,
+      replayInput,
+    );
+    if (earlyReplay !== null) return earlyReplay;
     const candidateMeta = await listOrderItemCollectionLockMeta(tx, orderId);
     const locked = await lockOrderItemRefundBalances(tx, orderId, candidateMeta);
     if (locked.status === "changed") return COLLECTION_RETRY_SENTINEL;
     if (locked.status === "order_not_found") {
       throw new ApiError(404, "ORDER_NOT_FOUND");
     }
+    const lockedReplay = await tryReplayItemCancellation(
+      tx,
+      input.requestKey,
+      replayInput,
+    );
+    if (lockedReplay !== null) return lockedReplay;
     if (locked.order.status === "CANCELLED") {
       throw new ApiError(409, "ORDER_CANCELLED");
     }

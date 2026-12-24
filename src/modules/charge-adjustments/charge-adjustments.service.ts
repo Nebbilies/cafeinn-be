@@ -1,9 +1,10 @@
-import { createHash } from "node:crypto";
 import { ApiError } from "../../common/api-error.ts";
 import { audit } from "../../common/audit/audit.ts";
 import { pageResult } from "../../common/pagination.ts";
+import { hashFingerprint } from "../../common/utils/fingerprint.ts";
+import { isUniqueConflict } from "../../common/utils/prisma-errors.ts";
 import { transaction, type Transaction } from "../../database/transaction.ts";
-import { Prisma } from "../../generated/prisma/client.ts";
+import type { OrderStatus } from "../../generated/prisma/enums.ts";
 import { authorize } from "../auth/auth.service.ts";
 import {
   findEventSurcharge,
@@ -15,7 +16,10 @@ import {
   markOrderPaid,
   recalculateOrderTotal,
 } from "../orders/orders.public.ts";
-import { sumConfirmedSourceCollections } from "../payments/payments.public.ts";
+import {
+  readOrderPaymentDueSummary,
+  sumConfirmedSourceCollections,
+} from "../payments/payments.public.ts";
 import { lockRental, updateRentalAmount } from "../rentals/rentals.public.ts";
 import {
   CHARGE_ADJUSTMENT_ENTITY_TYPE,
@@ -52,6 +56,7 @@ type SourceKeys = {
 
 type LockedAdjustmentTarget = SourceKeys & {
   orderId: number;
+  orderStatus: OrderStatus;
   amount: number;
 };
 
@@ -74,17 +79,13 @@ function sourceKey(source: SourceKeys): string {
 export function chargeAdjustmentFingerprint(
   input: ChargeAdjustmentRequestInput,
 ): string {
-  return createHash("sha256")
-    .update(
-      JSON.stringify({
-        operation: CHARGE_ADJUSTMENT_SCOPE,
-        eventSurchargeId: input.eventSurchargeId ?? null,
-        roomRentalId: input.roomRentalId ?? null,
-        reductionAmount: input.reductionAmount,
-        reason: input.reason,
-      }),
-    )
-    .digest("hex");
+  return hashFingerprint({
+    operation: CHARGE_ADJUSTMENT_SCOPE,
+    eventSurchargeId: input.eventSurchargeId ?? null,
+    roomRentalId: input.roomRentalId ?? null,
+    reductionAmount: input.reductionAmount,
+    reason: input.reason,
+  });
 }
 
 /**
@@ -131,9 +132,23 @@ function collectedFor(
 }
 
 /** Lock the target order row, reporting a disappeared order with `404 ORDER_NOT_FOUND`. */
-async function lockTargetOrder(tx: Transaction, orderId: number): Promise<void> {
-  const orders = await lockOrderRows(tx, [orderId]);
-  if (orders.length === 0) throw new ApiError(404, "ORDER_NOT_FOUND");
+async function lockTargetOrder(
+  tx: Transaction,
+  orderId: number,
+): Promise<OrderStatus> {
+  const [order] = await lockOrderRows(tx, [orderId]);
+  if (order === undefined) throw new ApiError(404, "ORDER_NOT_FOUND");
+  return order.status;
+}
+
+function assertOrderNotCancelled(orderStatus: OrderStatus): void {
+  if (orderStatus === "CANCELLED") {
+    throw new ApiError(
+      409,
+      "ORDER_CANCELLED",
+      "Charge adjustments cannot be requested or approved on a cancelled order.",
+    );
+  }
 }
 
 /**
@@ -162,7 +177,7 @@ async function lockSurchargeTarget(
       "The event surcharge is not billed on an order.",
     );
   }
-  await lockTargetOrder(tx, located.orderId);
+  const orderStatus = await lockTargetOrder(tx, located.orderId);
   const surcharge = await lockEventSurcharge(tx, surchargeId);
   if (surcharge === null) {
     throw new ApiError(
@@ -174,6 +189,7 @@ async function lockSurchargeTarget(
     eventSurchargeId: surcharge.id,
     roomRentalId: null,
     orderId: located.orderId,
+    orderStatus,
     amount: surcharge.amount,
   };
 }
@@ -194,11 +210,12 @@ async function lockRentalTarget(
       "The room rental charge is not finalized on an order.",
     );
   }
-  await lockTargetOrder(tx, rental.roomChargeOrderId);
+  const orderStatus = await lockTargetOrder(tx, rental.roomChargeOrderId);
   return {
     eventSurchargeId: null,
     roomRentalId: rental.id,
     orderId: rental.roomChargeOrderId,
+    orderStatus,
     amount: rental.amount,
   };
 }
@@ -213,7 +230,7 @@ function lockTarget(
   if (source.roomRentalId !== null) {
     return lockRentalTarget(tx, source.roomRentalId);
   }
-  throw new Error("A charge adjustment must target one payable source.");
+  throw new ApiError(500, "INTERNAL_ERROR", "An unexpected error occurred.");
 }
 
 async function writeTargetAmount(
@@ -226,7 +243,7 @@ async function writeTargetAmount(
     return;
   }
   if (target.roomRentalId === null) {
-    throw new Error("A charge adjustment must target one payable source.");
+    throw new ApiError(500, "INTERNAL_ERROR", "An unexpected error occurred.");
   }
   await updateRentalAmount(tx, target.roomRentalId, amount);
 }
@@ -257,13 +274,6 @@ async function loadReplay(
     ...(await presentRow(tx, existing)),
     replayed: true,
   };
-}
-
-function isUniqueConflict(error: unknown): boolean {
-  return (
-    error instanceof Prisma.PrismaClientKnownRequestError &&
-    error.code === "P2002"
-  );
 }
 
 async function runWithReplay(
@@ -300,6 +310,7 @@ async function createAdjustmentRequest(
   });
   const lockedReplay = await loadReplay(tx, input, fingerprint);
   if (lockedReplay !== null) return lockedReplay;
+  assertOrderNotCancelled(target.orderStatus);
 
   const collectedAmount = await readCollectedAmount(tx, target);
   const pendingReduction = await sumPendingReductions(tx, target);
@@ -396,6 +407,7 @@ async function approveAdjustmentRequest(
       "This adjustment request already has a final decision.",
     );
   }
+  assertOrderNotCancelled(target.orderStatus);
 
   const collectedAmount = await readCollectedAmount(tx, target);
   const adjustedAmount = target.amount - request.reductionAmount;
@@ -409,10 +421,11 @@ async function approveAdjustmentRequest(
 
   await writeTargetAmount(tx, target, adjustedAmount);
   const recalculated = await recalculateOrderTotal(tx, target.orderId);
+  const paymentDue = await readOrderPaymentDueSummary(tx, target.orderId);
   const settledHere =
     recalculated.status === "OPEN" &&
     recalculated.paidAmount > 0 &&
-    recalculated.dueAmount === 0;
+    paymentDue?.allSourcesSettled === true;
   const orderStatus =
     settledHere && (await markOrderPaid(tx, target.orderId))
       ? ("PAID" as const)
