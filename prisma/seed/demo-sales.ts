@@ -238,6 +238,7 @@ function addDemoCollection(
     transactionId,
     snapshot: null,
     originalDeliveryState: "NOT_DELIVERED",
+    originalDeliveryClaimId: null,
     createdAt: paidAt,
   });
   order.updatedAt = paidAt;

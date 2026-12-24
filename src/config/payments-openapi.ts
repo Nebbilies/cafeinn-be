@@ -636,9 +636,10 @@ export const paymentPaths = {
         `Loads and renders the existing receipt, then delivers it over PRINT (ready to print) or EMAIL ` +
         `to a trimmed, lowercased recipient address. The first successful ORIGINAL delivery renders and records ` +
         `the ORIGINAL document; later default deliveries or an explicit \`copyKind: "COPY"\` render a COPY with ` +
-        `a \`RECEIPT_REPRINTED\` audit row. Delivery side effects run after persistence; a failed send ` +
-        `returns \`502 RECEIPT_DELIVERY_FAILED\`, writes no delivery audit row, and preserves the receipt ` +
-        `for retry. Requires ${PAYMENTS_MANAGE_PERMISSION}.`,
+        `a \`RECEIPT_REPRINTED\` audit row. A default or ORIGINAL request returns \`409 RECEIPT_DELIVERY_PENDING\` ` +
+        `while the original dispatch is in progress or its outcome is unconfirmed. A failed dispatch returns ` +
+        `\`502 RECEIPT_DELIVERY_FAILED\` and writes no delivery audit. The original can be retried after its claim is released. ` +
+        `Requires ${PAYMENTS_MANAGE_PERMISSION}.`,
       parameters: [receiptTransactionParameter],
       requestBody: {
         required: true,
@@ -650,13 +651,14 @@ export const paymentPaths = {
             "Receipt delivery result with the rendered receipt (ORIGINAL on the first successful ORIGINAL delivery, COPY on later default or explicit copy delivery).",
           content: jsonContent(receiptDeliveryOutput),
         },
-        ...errorResponses([400, 401, 403, 404, 500, 502], {
+        ...errorResponses([400, 401, 403, 404, 409, 500, 502], {
           400: "INVALID_INPUT. Malformed transaction ID, channel, copyKind, or recipient email.",
           401: SESSION_REQUIRED_DESCRIPTION,
           403: MANAGED_FORBIDDEN_DESCRIPTION,
           404: "RECEIPT_NOT_FOUND. No receipt exists for the requested transaction.",
+          409: "RECEIPT_DELIVERY_PENDING. The original delivery is in progress or awaiting confirmation.",
           500: INTERNAL_ERROR_DESCRIPTION,
-          502: "RECEIPT_DELIVERY_FAILED. Email or print dispatch failed; the receipt is preserved and delivery may be retried.",
+          502: "RECEIPT_DELIVERY_FAILED. Email or print dispatch failed. The receipt is preserved.",
         }),
       },
     },

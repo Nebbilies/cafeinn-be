@@ -218,6 +218,28 @@ delivery. The command fills missing snapshots from the current receipt data
 and reports any receipt IDs that need reconciliation. It can be rerun after
 reconciliation. Compare with issued documents when the original wording matters.
 
+### Recover a failed original receipt delivery
+
+Original delivery uses a claim ID. Apply pending migrations before starting the
+updated backend. No seed or backfill is needed for the claim ID column.
+
+After a dispatch error, the backend tries up to three times to release the
+claim. If all attempts fail, it logs the receipt ID and claim ID. Once the
+database is available, an operator can release that specific claim after
+confirming through the mail or print system that the document was never
+accepted. Substitute the logged values in this statement.
+
+```sql
+UPDATE receipts
+SET original_delivery_state = 'NOT_DELIVERED',
+    original_delivery_claim_id = NULL
+WHERE id = <receipt_id>
+  AND original_delivery_state = 'PENDING'
+  AND original_delivery_claim_id = '<claim_id>';
+```
+
+Leave an unconfirmed outcome pending until the dispatch is reconciled.
+
 ### Upgrade legacy demo profit reports
 
 Fresh seeds already include the revised BM28 examples. For a database seeded by the earlier version, point `DATABASE_URL` at your authorized demo database. Run the [profit report version preflight](#preflight-existing-profit-report-versions) before applying any pending BL-065 migrations. After the migrations, preview the replacement:

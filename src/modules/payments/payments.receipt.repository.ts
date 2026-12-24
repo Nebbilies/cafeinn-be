@@ -168,10 +168,11 @@ export function findReceiptWithSources(
 export async function claimOriginalReceiptDelivery(
   tx: Transaction,
   receiptId: number,
+  claimId: string,
 ): Promise<boolean> {
   const result = await tx.receipt.updateMany({
     where: { id: receiptId, originalDeliveryState: "NOT_DELIVERED" },
-    data: { originalDeliveryState: "PENDING" },
+    data: { originalDeliveryState: "PENDING", originalDeliveryClaimId: claimId },
   });
   return result.count === 1;
 }
@@ -180,10 +181,15 @@ export async function claimOriginalReceiptDelivery(
 export async function releaseOriginalReceiptDeliveryClaim(
   tx: Transaction,
   receiptId: number,
+  claimId: string,
 ): Promise<void> {
   await tx.receipt.updateMany({
-    where: { id: receiptId, originalDeliveryState: "PENDING" },
-    data: { originalDeliveryState: "NOT_DELIVERED" },
+    where: {
+      id: receiptId,
+      originalDeliveryState: "PENDING",
+      originalDeliveryClaimId: claimId,
+    },
+    data: { originalDeliveryState: "NOT_DELIVERED", originalDeliveryClaimId: null },
   });
 }
 
@@ -191,9 +197,15 @@ export async function releaseOriginalReceiptDeliveryClaim(
 export async function markOriginalReceiptDelivered(
   tx: Transaction,
   receiptId: number,
+  claimId: string,
 ): Promise<void> {
-  await tx.receipt.updateMany({
-    where: { id: receiptId, originalDeliveryState: "PENDING" },
-    data: { originalDeliveryState: "DELIVERED" },
+  await tx.receipt.update({
+    where: {
+      id: receiptId,
+      originalDeliveryState: "PENDING",
+      originalDeliveryClaimId: claimId,
+    },
+    data: { originalDeliveryState: "DELIVERED", originalDeliveryClaimId: null },
+    select: { id: true },
   });
 }

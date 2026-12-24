@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { ApiError } from "../../common/api-error.ts";
 import { audit } from "../../common/audit/audit.ts";
 import { createLogger, resolveLogLevel } from "../../common/logger.ts";
@@ -15,6 +17,7 @@ import {
   INTERNAL_RECEIPT_LABEL,
   PAYMENTS_MANAGE_PERMISSION,
   PAYMENT_ERROR_CODES,
+  RECEIPT_CLAIM_RELEASE_DELAYS_MS,
   RECEIPT_TRANSACTION_CODE_MIN_DIGITS,
   RECEIPT_TRANSACTION_CODE_PREFIX,
 } from "./payments.constants.ts";
@@ -610,12 +613,30 @@ async function dispatchChannel(
   return { status: "READY_TO_PRINT", recipient: null };
 }
 
+async function releaseFailedReceiptDelivery(receiptId: number, claimId: string) {
+  let lastError: unknown;
+  for (const delayMs of RECEIPT_CLAIM_RELEASE_DELAYS_MS) { // NOSONAR Sequential retries must settle before the next attempt.
+    if (delayMs > 0) await delay(delayMs);
+    try {
+      await transaction((tx) =>
+        releaseOriginalReceiptDeliveryClaim(tx, receiptId, claimId),
+      );
+      return;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  deliveryLogger ??= createLogger(resolveLogLevel());
+  deliveryLogger.warn(
+    { err: lastError, receiptId, claimId },
+    "Could not release original receipt claim after dispatch failed.",
+  );
+}
+
 /**
  * Deliver an existing receipt over email or to the print dispatcher. Original
- * delivery claims `originalDeliveryState = PENDING` before external dispatch:
- * a definite dispatch failure releases the claim for an `ORIGINAL` retry, while
- * a post-dispatch recording failure leaves the claim `PENDING` so retries never
- * emit a second `ORIGINAL`.
+ * delivery claims the receipt before external dispatch. Pending originals
+ * block default delivery until the claim is finalized or released.
  */
 export async function deliverReceipt(
   token: string,
@@ -627,40 +648,41 @@ export async function deliverReceipt(
     const actor = await authorize(tx, token, PAYMENTS_MANAGE_PERMISSION);
     const persisted = await findPersistedReceipt(tx, transactionId);
     if (persisted === null) throw receiptNotFound();
-    const claimedOriginal =
-      input.copyKind !== "COPY" &&
-      (await claimOriginalReceiptDelivery(tx, persisted.id));
-    const copyKind: ReceiptCopyKind = claimedOriginal ? "ORIGINAL" : "COPY";
+    let claimId: string | null = null;
+    if (input.copyKind !== "COPY" && persisted.originalDeliveryState !== "DELIVERED") {
+      claimId = randomUUID();
+      if (
+        persisted.originalDeliveryState === "PENDING" ||
+        !(await claimOriginalReceiptDelivery(tx, persisted.id, claimId))
+      ) {
+        throw new ApiError(
+          409,
+          PAYMENT_ERROR_CODES.RECEIPT_DELIVERY_PENDING,
+          "The original receipt delivery is in progress or awaiting confirmation.",
+        );
+      }
+    }
+    const copyKind: ReceiptCopyKind = claimId === null ? "COPY" : "ORIGINAL";
     return {
       actorId: actor.id,
       receiptId: persisted.id,
       amount: persisted.transaction.amount,
-      claimedOriginal,
+      claimId,
       receipt: await renderPersistedReceipt(tx, persisted, copyKind),
     };
   }, "RepeatableRead");
-  const { receipt, actorId, receiptId, amount, claimedOriginal } = delivery;
+  const { receipt, actorId, receiptId, amount, claimId } = delivery;
   let dispatched: { status: "DELIVERED" | "READY_TO_PRINT"; recipient: string | null };
   try {
     dispatched = await dispatchChannel(input, receipt, deps);
   } catch (error) {
-    if (claimedOriginal) {
-      try {
-        await transaction((tx) =>
-          releaseOriginalReceiptDeliveryClaim(tx, receiptId),
-        );
-      } catch (releaseErr) {
-        deliveryLogger ??= createLogger(resolveLogLevel());
-        deliveryLogger.warn(
-          { err: releaseErr, receiptId },
-          "Failed to release original receipt delivery claim after dispatch failure.",
-        );
-      }
+    if (claimId !== null) {
+      await releaseFailedReceiptDelivery(receiptId, claimId);
     }
     throw error;
   }
   await transaction(async (tx) => {
-    if (claimedOriginal) {
+    if (claimId !== null) {
       await audit(
         tx,
         buildReceiptDeliveredAudit({
@@ -670,7 +692,7 @@ export async function deliverReceipt(
           amount,
         }),
       );
-      await markOriginalReceiptDelivered(tx, receiptId);
+      await markOriginalReceiptDelivered(tx, receiptId, claimId);
       return;
     }
     await audit(

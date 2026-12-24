@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { createConnection } from "mariadb";
 import { createApp } from "../src/app.ts";
 import { formatOrderCode } from "../src/common/utils/order-code.ts";
 import { disconnectDatabase, getPrisma } from "../src/database/prisma.ts";
@@ -43,9 +45,10 @@ import {
 import { paymentsTestDatabaseUrl } from "./support/payments-test-database.ts";
 
 // Explicit runner only; never executed by the ordinary offline *.test.ts suite.
-process.env.DATABASE_URL = paymentsTestDatabaseUrl(
+const testDatabaseUrl = paymentsTestDatabaseUrl(
   process.env.PAYMENTS_TEST_DATABASE_URL,
 );
+process.env.DATABASE_URL = testDatabaseUrl;
 
 const db = getPrisma();
 const PAYMENT_CONFIG = {
@@ -1495,8 +1498,8 @@ test("customer display sessions and receipts persist against a disposable MariaD
   );
 
   await context.test(
-    "concurrent first deliveries emit exactly one ORIGINAL and one COPY",
-    async () => {
+    "a pending original rejects default delivery but allows an explicit copy",
+    async (scenario) => {
       const bill = await seedBill(fixture, {
         roomCode: "R2",
         itemQuantity: 1,
@@ -1511,25 +1514,140 @@ test("customer display sessions and receipts persist against a disposable MariaD
         ).body,
       );
 
-      const [first, second] = await Promise.all([
-        deliverReceiptRequest(base, cashierSession.cookie, settled.id, {
-          channel: "EMAIL",
-          recipient: "race-a@example.com",
+      let signalStarted!: () => void;
+      const started = new Promise<void>((resolve) => {
+        signalStarted = resolve;
+      });
+      let releaseDispatch!: () => void;
+      const dispatchGate = new Promise<void>((resolve) => {
+        releaseDispatch = resolve;
+      });
+      const deadline = new AbortController();
+      const raceBase = await serve(
+        createApp({
+          paymentConfig: PAYMENT_CONFIG,
+          receiptDeps: {
+            mailer: async () => {
+              signalStarted();
+              await dispatchGate;
+              throw new Error("mail relay refused the original");
+            },
+          },
         }),
-        deliverReceiptRequest(base, cashierSession.cookie, settled.id, {
-          channel: "EMAIL",
-          recipient: "race-b@example.com",
-        }),
-      ]);
-      assert.equal(first.status, 200);
-      assert.equal(second.status, 200);
-      const kinds = [
-        receiptDeliveryOutput.parse(first.body).receipt.copyKind,
-        receiptDeliveryOutput.parse(second.body).receipt.copyKind,
-      ].sort((left, right) => left.localeCompare(right));
-      assert.deepEqual(kinds, ["COPY", "ORIGINAL"]);
+        scenario,
+      );
+      const original = deliverReceiptRequest(
+        raceBase,
+        cashierSession.cookie,
+        settled.id,
+        { channel: "EMAIL", recipient: "race-a@example.com" },
+      );
+      try {
+        await Promise.race([
+          started,
+          original.then(() => assert.fail("original completed before dispatch")),
+          delay(5_000, undefined, { signal: deadline.signal }).then(() =>
+            assert.fail("original did not reach dispatch"),
+          ),
+        ]);
+        const pending = await deliverReceiptRequest(
+          base, cashierSession.cookie, settled.id, { channel: "PRINT" },
+        );
+        assertApiError(pending, 409, "RECEIPT_DELIVERY_PENDING");
+
+        const explicitCopy = await deliverReceiptRequest(
+          base, cashierSession.cookie, settled.id,
+          { channel: "PRINT", copyKind: "COPY" },
+        );
+        assert.equal(explicitCopy.status, 200);
+        assert.equal(receiptDeliveryOutput.parse(explicitCopy.body).receipt.copyKind, "COPY");
+      } finally {
+        deadline.abort();
+        releaseDispatch();
+        await original;
+      }
+
+      assertApiError(await original, 502, "RECEIPT_DELIVERY_FAILED");
+      assert.equal(await receiptOriginalDeliveryAuditCount(issued.receiptId), 0);
+      const retry = await deliverReceiptRequest(
+        base, cashierSession.cookie, settled.id, { channel: "PRINT" },
+      );
+      assert.equal(retry.status, 200);
+      assert.equal(receiptDeliveryOutput.parse(retry.body).receipt.copyKind, "ORIGINAL");
       assert.equal(await receiptOriginalDeliveryAuditCount(issued.receiptId), 1);
       assert.equal(await receiptReprintAuditCount(issued.receiptId), 1);
     },
   );
+
+  await context.test("retries a failed claim release and keeps an unrecorded dispatch pending", async (scenario) => {
+    const bill = await seedBill(fixture, {
+      roomCode: "R2",
+      itemQuantity: 1,
+      itemUnitPrice: 60_000,
+    });
+    const settled = await seedBankTransferCollection(bill, {
+      requestKey: "receipt-release-retry-0001",
+    });
+    const issued = receiptOutput.parse(
+      (await issueReceiptRequest(base, cashierSession.cookie, settled.id)).body,
+    );
+    const receiptState = async () => (
+      await db.receipt.findUniqueOrThrow({ where: { id: issued.receiptId } })
+    ).originalDeliveryState;
+
+    const ddl = await createConnection(testDatabaseUrl.replace(/^mysql:/, "mariadb:"));
+    scenario.after(async () => {
+      try {
+        await ddl.query("DROP TRIGGER IF EXISTS receipt_test_delivery_failure");
+        await ddl.query("DROP TABLE IF EXISTS receipt_test_release_attempts");
+      } finally {
+        await ddl.end();
+      }
+    });
+    // Keep the attempt count even when the trigger aborts the first release.
+    await ddl.query("CREATE TABLE receipt_test_release_attempts (attempts INT NOT NULL) ENGINE=MyISAM");
+    await db.$executeRaw`INSERT INTO receipt_test_release_attempts VALUES (0)`;
+    await ddl.query(`CREATE TRIGGER receipt_test_delivery_failure
+      BEFORE UPDATE ON receipts FOR EACH ROW
+      BEGIN
+        IF OLD.original_delivery_state = 'PENDING'
+          AND NEW.original_delivery_state = 'NOT_DELIVERED' THEN
+          UPDATE receipt_test_release_attempts SET attempts = attempts + 1;
+          IF (SELECT attempts FROM receipt_test_release_attempts) = 1 THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'test release failure';
+          END IF;
+        ELSEIF NEW.original_delivery_state = 'DELIVERED' THEN
+          SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'test finalization failure';
+        END IF;
+      END`);
+
+    await expectDeliveryFailure({
+      base,
+      cookie: cashierSession.cookie,
+      transactionId: settled.id,
+      body: { channel: "EMAIL", recipient: "retry@example.com" },
+    });
+    assert.deepEqual(
+      await db.$queryRaw`SELECT attempts FROM receipt_test_release_attempts`,
+      [{ attempts: 2 }],
+    );
+    assert.equal(await receiptState(), "NOT_DELIVERED");
+
+    const mailCount = deliveryCalls.deliveredSubjects.length;
+    const unrecorded = await deliverReceiptRequest(
+      base, cashierSession.cookie, settled.id,
+      { channel: "EMAIL", recipient: "retry@example.com" },
+    );
+    assert.equal(unrecorded.status, 500);
+    assert.match(deliveryCalls.deliveredSubjects[mailCount], /\(ORIGINAL\)/);
+    assert.equal(await receiptState(), "PENDING");
+    assert.equal(await receiptOriginalDeliveryAuditCount(issued.receiptId), 0);
+
+    const retry = await deliverReceiptRequest(
+      base, cashierSession.cookie, settled.id,
+      { channel: "EMAIL", recipient: "retry@example.com" },
+    );
+    assertApiError(retry, 409, "RECEIPT_DELIVERY_PENDING");
+    assert.equal(deliveryCalls.deliveredSubjects.length, mailCount + 1);
+  });
 });

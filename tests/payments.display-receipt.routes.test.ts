@@ -545,7 +545,7 @@ test("OpenAPI documents all customer display and receipt operations with securit
     {
       method: "post",
       path: `${receiptTemplate}/deliver`,
-      statuses: ["200", "400", "401", "403", "404", "500", "502"],
+      statuses: ["200", "400", "401", "403", "404", "409", "500", "502"],
     },
   ] as const;
 
@@ -562,6 +562,9 @@ test("OpenAPI documents all customer display and receipt operations with securit
       `${method.toUpperCase()} ${path}`,
     );
   }
+
+  const pendingDelivery = document.paths[`${receiptTemplate}/deliver`]?.post?.responses["409"];
+  assert.match(pendingDelivery?.description ?? "", /RECEIPT_DELIVERY_PENDING/);
 
   const publicOperationPath = "/api/v1/public/display/{token}";
   const publicOperation = document.paths[publicOperationPath]?.get;
@@ -809,6 +812,7 @@ test("readReceipt serves persisted snapshot and deliverReceipt preserves post-di
   };
 
   let deliveryState: "NOT_DELIVERED" | "PENDING" | "DELIVERED" = "NOT_DELIVERED";
+  let deliveryClaimId: string | null = null;
   let failAudit = false;
   const auditActions: string[] = [];
   installTransactionStub({
@@ -831,11 +835,21 @@ test("readReceipt serves persisted snapshot and deliverReceipt preserves post-di
         where,
         data,
       }: {
-        where: { originalDeliveryState: "NOT_DELIVERED" | "PENDING" | "DELIVERED" };
-        data: { originalDeliveryState: "NOT_DELIVERED" | "PENDING" | "DELIVERED" };
+        where: {
+          originalDeliveryState: "NOT_DELIVERED" | "PENDING" | "DELIVERED";
+          originalDeliveryClaimId?: string;
+        };
+        data: {
+          originalDeliveryState: "NOT_DELIVERED" | "PENDING" | "DELIVERED";
+          originalDeliveryClaimId: string | null;
+        };
       }) => {
         if (deliveryState !== where.originalDeliveryState) return { count: 0 };
+        if (where.originalDeliveryClaimId && where.originalDeliveryClaimId !== deliveryClaimId) {
+          return { count: 0 };
+        }
         deliveryState = data.originalDeliveryState;
+        deliveryClaimId = data.originalDeliveryClaimId;
         return { count: 1 };
       },
     },
@@ -880,10 +894,19 @@ test("readReceipt serves persisted snapshot and deliverReceipt preserves post-di
   assert.equal(deliveryState, "PENDING");
 
   failAudit = false;
+  await assert.rejects(
+    deliverReceipt(
+      "staff-token",
+      91,
+      { channel: "EMAIL", recipient: "a@example.com" },
+      { mailer: async () => assert.fail("pending original must not dispatch") },
+    ),
+    { status: 409, code: PAYMENT_ERROR_CODES.RECEIPT_DELIVERY_PENDING },
+  );
   const retry = await deliverReceipt(
     "staff-token",
     91,
-    { channel: "EMAIL", recipient: "a@example.com" },
+    { channel: "EMAIL", recipient: "a@example.com", copyKind: "COPY" },
     { mailer: async () => undefined },
   );
   assert.equal(retry.receipt.copyKind, "COPY");
