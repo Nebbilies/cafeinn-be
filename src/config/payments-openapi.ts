@@ -525,7 +525,8 @@ export const paymentPaths = {
         `Requires no staff session; the display token is the only credential. Responses set ` +
         `\`Cache-Control: private, no-store\` and reads are rate limited per address. The projection omits ` +
         `guest contact PII, staff identifiers, session IDs, tokens, and internal notes, and exposes QR data ` +
-        `only for BANK_TRANSFER sessions with an active unexpired pending intent. Mutating methods return ` +
+        `only while paymentStatus is AWAITING_TRANSFER, with an active unexpired intent. ` +
+        `During reconciliation, qr is null. Mutating methods return ` +
         `\`405 METHOD_NOT_ALLOWED\` with \`Allow: GET, HEAD\`.`,
       parameters: [displayTokenParameter],
       responses: {

@@ -118,10 +118,10 @@ function resolveActiveQrIntent(
 }
 
 function buildDisplayQr(
-  method: PaymentMethod,
+  paymentStatus: DisplayPaymentStatus,
   activeQrIntent: OrderDisplayQrIntentRow | null,
 ): DisplayQrDto | null {
-  if (method !== "BANK_TRANSFER" || activeQrIntent === null) return null;
+  if (paymentStatus !== "AWAITING_TRANSFER" || activeQrIntent === null) return null;
   return {
     transactionId: activeQrIntent.transactionId,
     amount: activeQrIntent.amount,
@@ -195,19 +195,20 @@ function buildProjection(
     now,
     qrValidAfter,
   );
+  const paymentStatus = resolvePaymentStatus({
+    orderStatus: order.status,
+    hasReconciliation,
+    method,
+    hasActiveQrIntent: activeQrIntent !== null,
+    collectedAmount,
+    remainingAmount,
+  });
   return {
     orderId: order.id,
     orderCode: formatOrderCode(order.id),
     serviceType: order.serviceType,
     method,
-    paymentStatus: resolvePaymentStatus({
-      orderStatus: order.status,
-      hasReconciliation,
-      method,
-      hasActiveQrIntent: activeQrIntent !== null,
-      collectedAmount,
-      remainingAmount,
-    }),
+    paymentStatus,
     currency: "VND",
     items,
     surcharges,
@@ -218,7 +219,7 @@ function buildProjection(
     totalAmount,
     collectedAmount,
     remainingAmount,
-    qr: buildDisplayQr(method, activeQrIntent),
+    qr: buildDisplayQr(paymentStatus, activeQrIntent),
     updatedAt: now.toISOString(),
   };
 }

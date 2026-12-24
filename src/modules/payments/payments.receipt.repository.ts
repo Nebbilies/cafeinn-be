@@ -1,4 +1,4 @@
-import type { Prisma } from "../../generated/prisma/client.ts";
+import { Prisma } from "../../generated/prisma/client.ts";
 import type { Transaction } from "../../database/transaction.ts";
 
 const receiptTransactionFields = {
@@ -135,6 +135,18 @@ export function createReceiptRow(
     data: { transactionId, snapshot },
     select: receiptFields,
   });
+}
+
+export async function setReceiptSnapshotIfMissing(
+  tx: Transaction,
+  receiptId: number,
+  snapshot: Prisma.InputJsonValue,
+): Promise<boolean> {
+  const result = await tx.receipt.updateMany({
+    where: { id: receiptId, snapshot: { equals: Prisma.DbNull } },
+    data: { snapshot },
+  });
+  return result.count === 1;
 }
 
 /**

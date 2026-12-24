@@ -629,6 +629,62 @@ test("customer display sessions and receipts persist against a disposable MariaD
   );
 
   await context.test(
+    "a transfer awaiting reconciliation hides its QR on both customer display projections",
+    async () => {
+      const bill = await seedBill(fixture, {
+        roomCode: "DR1",
+        itemQuantity: 2,
+        itemUnitPrice: 30_000,
+      });
+      const sessionResponse = await createDisplayRequest(
+        base,
+        cashierSession.cookie,
+        { orderId: bill.order.id, method: "BANK_TRANSFER" },
+      );
+      assert.equal(sessionResponse.status, 201);
+      const session = displaySessionOutput.parse(sessionResponse.body);
+      const created = await requestJson(
+        base,
+        "POST",
+        `/api/v1/orders/${bill.order.id}/payments/qr-intents`,
+        cashierSession.cookie,
+        { requestKey: "display-qr-reconciliation" },
+      );
+      assert.equal(created.status, 201);
+      const intent = qrIntentOutput.parse(created.body);
+      const waiting = await readGuestDisplayRequest(base, session.token);
+      assert.equal(waiting.status, 200);
+      assert.equal(displayProjectionDto.parse(waiting.body).qr?.amount, 60_000);
+
+      const webhook = await postSignedWebhook(base, {
+        id: 9_061_002,
+        referenceCode: "FT_DISPLAY_RECONCILIATION",
+        transferType: "in",
+        transferAmount: 59_000,
+        code: null,
+        content: intent.transferContent,
+      });
+      assert.equal(webhook.status, 200);
+      const guest = await readGuestDisplayRequest(base, session.token);
+      const staff = await patchDisplayRequest(
+        base,
+        cashierSession.cookie,
+        session.sessionId,
+        { method: "BANK_TRANSFER" },
+      );
+      assert.equal(guest.status, 200);
+      assert.equal(staff.status, 200);
+      for (const projection of [
+        displayProjectionDto.parse(guest.body),
+        displaySessionOutput.parse(staff.body).projection,
+      ]) {
+        assert.equal(projection.paymentStatus, "RECONCILIATION_REQUIRED");
+        assert.equal(projection.qr, null);
+      }
+    },
+  );
+
+  await context.test(
     "switching the method to cash clears the guest QR, keeps the prior QR hidden on return, and shows a new intent",
     async () => {
       assert.ok(sessionOne);

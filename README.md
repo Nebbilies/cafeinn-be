@@ -211,6 +211,13 @@ After applying migrations to an **empty development database**, set `DATABASE_UR
 
 Preview without a database connection: `npm run db:seed -- --dry-run`. Add `--reference-date 2026-11-12` for a reproducible Vietnam calendar date; otherwise the current Vietnam date is used. The original date stays unchanged on reruns.
 
+The seed stores snapshots for its demo receipts. On an existing database with
+earlier receipts, run `npm run db:backfill:receipt-snapshots` after applying the
+receipt snapshot migration and before enabling receipt reads, reprints, and
+delivery. The command fills missing snapshots from the current receipt data
+and reports any receipt IDs that need reconciliation. It can be rerun after
+reconciliation. Compare with issued documents when the original wording matters.
+
 ### Upgrade legacy demo profit reports
 
 Fresh seeds already include the revised BM28 examples. For a database seeded by the earlier version, point `DATABASE_URL` at your authorized demo database. Run the [profit report version preflight](#preflight-existing-profit-report-versions) before applying any pending BL-065 migrations. After the migrations, preview the replacement:

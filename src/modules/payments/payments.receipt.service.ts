@@ -25,6 +25,7 @@ import {
   findReceiptWithSources,
   markOriginalReceiptDelivered,
   releaseOriginalReceiptDeliveryClaim,
+  setReceiptSnapshotIfMissing,
   type PersistedReceiptRow,
   type ReceiptSourceAllocation,
   type ReceiptSourceRow,
@@ -276,6 +277,19 @@ function buildReceiptSnapshot(row: ReceiptSourceRow): ReceiptSnapshot {
       transactionAmount: row.amount,
     },
   };
+}
+
+/** Freeze the current receipt evidence, preserving any snapshot already stored. */
+export async function persistMissingReceiptSnapshot(
+  tx: Transaction,
+  transactionId: number,
+): Promise<boolean> {
+  const row = await findReceiptWithSources(tx, transactionId);
+  if (!row?.receipt) throw receiptNotFound();
+  if (row.receipt.snapshot !== null) return false;
+
+  const snapshot = receiptSnapshotSchema.parse(buildReceiptSnapshot(row));
+  return setReceiptSnapshotIfMissing(tx, row.receipt.id, snapshot);
 }
 
 function assembleReceiptDto(
