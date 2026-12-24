@@ -16,6 +16,7 @@ import {
   listOrderItemCollectionLockMeta,
   lockOrderItemRefundBalances,
   readOrderPaymentDueSummary,
+  readSettledPaidItems,
   type RefundBalanceBreakdown,
 } from "../payments/payments.public.ts";
 import {
@@ -271,17 +272,25 @@ async function persistItemCancellation(
   );
   const recalculated = await recalculateOrderTotal(tx, orderId);
   let orderSummary = recalculated;
+  let settledHere = false;
   if (recalculated.status === "OPEN") {
     const dueSummary = await readOrderPaymentDueSummary(tx, orderId);
     if (
       dueSummary !== null &&
       dueSummary.paidAmount > 0 &&
-      dueSummary.allSourcesSettled
+      dueSummary.allSourcesSettled &&
+      (await markOrderPaid(tx, orderId))
     ) {
-      await markOrderPaid(tx, orderId);
       orderSummary = { ...recalculated, status: "PAID" };
+      settledHere = true;
     }
   }
+  const settlementEvidence = settledHere
+    ? {
+        fullyPaidOrderIds: [orderId],
+        paidItems: await readSettledPaidItems(tx, orderId),
+      }
+    : {};
   const cancelledValue = input.quantity * item.unitPrice;
   const netItemCollected = itemBalances.reduce(
     (total, balance) => total + balance.refundableAmount,
@@ -327,6 +336,7 @@ async function persistItemCancellation(
       lineTotal: (item.quantity - newCancelledQuantity) * item.unitPrice,
       orderTotalAmount: recalculated.totalAmount,
       refundRequestIds: refundRequests.map((refund) => refund.id),
+      ...settlementEvidence,
     },
   });
   return presentItemCancellationResult(

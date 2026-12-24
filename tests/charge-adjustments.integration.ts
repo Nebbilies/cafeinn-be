@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createApp } from "../src/app.ts";
+import { collectionReportOutput } from "../src/modules/collection-refunds/collection-refunds.schema.ts";
 import { ApiError } from "../src/common/api-error.ts";
 import { disconnectDatabase, getPrisma } from "../src/database/prisma.ts";
 import {
@@ -272,11 +273,27 @@ test("request creation validates one positive reduction on one payable source an
 
 test("approving a surcharge waiver recalculates the order, settles a covered order, and preserves attendance", async (context) => {
   const { base: seeded, staff } = await seedAdjustmentContext();
+  const reportsRead = await db.permission.create({
+    data: { code: "reports.read" },
+  });
+  const adminRole = await db.role.findUniqueOrThrow({ where: { name: "ADMIN" } });
+  await db.rolePermission.create({
+    data: { roleId: adminRole.id, permissionId: reportsRead.id },
+  });
   const { order, surcharge } = await seedSurchargeOrder(seeded, 20_000);
-  await seedCollection(db, {
+  const partialCollection = await seedCollection(db, {
     shiftId: seeded.shift.id,
     amount: 50_000,
     allocations: [{ orderId: order.id, amount: 50_000 }],
+  });
+  await db.auditLog.create({
+    data: {
+      action: "PAYMENT_CONFIRMED",
+      entityType: "PaymentTransaction",
+      entityKey: { id: partialCollection.id },
+      employeeId: staff.cashier.id,
+      details: { fullyPaidOrderIds: [], paidItems: [] },
+    },
   });
   const server = await serve(createApp(), context);
   const cashier = await login(server, "refund-cashier", REFUND_STAFF_PASSWORD);
@@ -369,6 +386,28 @@ test("approving a surcharge waiver recalculates the order, settles a covered ord
   assert.equal(details.after.sourceAmount, 0);
   assert.equal(details.after.orderTotalAmount, 50_000);
   assert.equal(audits[0]?.employeeId, staff.manager.id);
+
+  // Collection-refund report recognizes the adjustment settlement and ranks the paid items.
+  const reportRes = await requestJson(
+    server,
+    "GET",
+    `/api/v1/collection-refund-reports?from=${encodeURIComponent(new Date(Date.now() - 2 * 3_600_000).toISOString())}&to=${encodeURIComponent(new Date(Date.now() + 2 * 3_600_000).toISOString())}&orderId=${order.id}`,
+    manager.cookie,
+  );
+  assert.equal(reportRes.status, 200);
+  const report = collectionReportOutput.parse(reportRes.body);
+  assert.equal(report.dataStatus, "COMPLETE");
+  assert.equal(report.summary.fullyCollectedOrderCount, 1);
+  assert.equal(report.summary.partiallyCollectedOrderCount, 0);
+  assert.equal(report.bestSellingItems.status, "COMPLETE");
+  assert.deepEqual(report.bestSellingItems.items, [
+    {
+      menuItemId: seeded.menuItem.id,
+      name: seeded.menuItem.name,
+      quantity: 2,
+      salesValue: "50000",
+    },
+  ]);
 
   const repeatedApprove = await decide(server, manager.cookie, request.id, "approve");
   assert.equal(repeatedApprove.status, 409);

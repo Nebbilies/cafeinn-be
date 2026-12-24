@@ -18,6 +18,7 @@ import {
 } from "../orders/orders.public.ts";
 import {
   readOrderPaymentDueSummary,
+  readSettledPaidItems,
   sumConfirmedSourceCollections,
 } from "../payments/payments.public.ts";
 import { lockRental, updateRentalAmount } from "../rentals/rentals.public.ts";
@@ -426,10 +427,17 @@ async function approveAdjustmentRequest(
     recalculated.status === "OPEN" &&
     recalculated.paidAmount > 0 &&
     paymentDue?.allSourcesSettled === true;
-  const orderStatus =
-    settledHere && (await markOrderPaid(tx, target.orderId))
-      ? ("PAID" as const)
-      : recalculated.status;
+  const transitionedToPaid =
+    settledHere && (await markOrderPaid(tx, target.orderId));
+  const orderStatus = transitionedToPaid
+    ? ("PAID" as const)
+    : recalculated.status;
+  const settlementEvidence = transitionedToPaid
+    ? {
+        fullyPaidOrderIds: [target.orderId],
+        paidItems: await readSettledPaidItems(tx, target.orderId),
+      }
+    : {};
   const row = await decideChargeAdjustment(tx, {
     requestId,
     status: "APPROVED",
@@ -462,6 +470,7 @@ async function approveAdjustmentRequest(
         orderTotalAmount: recalculated.totalAmount,
         orderDueAmount: recalculated.dueAmount,
       },
+      ...settlementEvidence,
     },
   });
   return presentChargeAdjustment(row, collectedAmount);

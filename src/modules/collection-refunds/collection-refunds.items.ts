@@ -33,7 +33,11 @@ export function itemContributions(events: readonly ItemEvent[]) {
   let missing = false;
   for (const event of events) {
     const details = payload(event.detailsJson);
-    if (event.action === 'PAYMENT_CONFIRMED') {
+    if (
+      event.action === 'PAYMENT_CONFIRMED' ||
+      event.action === 'ITEM_CANCELLED' ||
+      event.action === 'RECORD_UPDATED'
+    ) {
       const header = settlementHeader.safeParse(details);
       if (header.success && header.data.fullyPaidOrderIds.length === 0) continue;
       const sale = saleEvidence.safeParse(details);

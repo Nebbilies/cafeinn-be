@@ -152,6 +152,13 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
   const base = await seedOrdersBase(db);
   const staff = await seedOrderStaff(db);
   const refundStaff = await seedRefundStaff(db, { reuseOrderStaff: true });
+  const reportsPerm = await db.permission.create({
+    data: { code: "reports.read" },
+  });
+  const adminRole = await db.role.findUniqueOrThrow({ where: { name: "ADMIN" } });
+  await db.rolePermission.create({
+    data: { roleId: adminRole.id, permissionId: reportsPerm.id },
+  });
   const server = await serve(createApp(), context);
   const cashier = await login(server, "orders-cashier", ORDERS_STAFF_PASSWORD);
   const floor = await login(server, "orders-floor", ORDERS_STAFF_PASSWORD);
@@ -451,10 +458,19 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
       quantity: 1,
       unitPrice: 25_000,
     });
-    await seedCollection(db, {
+    const partialCollection = await seedCollection(db, {
       shiftId: base.shift.id,
       amount: 25_000,
       allocations: [{ orderId: order.id, amount: 25_000 }],
+    });
+    await db.auditLog.create({
+      data: {
+        action: "PAYMENT_CONFIRMED",
+        entityType: "PaymentTransaction",
+        entityKey: { id: partialCollection.id },
+        employeeId: base.employee.id,
+        details: { fullyPaidOrderIds: [], paidItems: [] },
+      },
     });
 
     const blocked = await requestJson(
@@ -493,6 +509,30 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
     assert.equal(released.status, 204);
     const storedTable = await db.diningTable.findUniqueOrThrow({ where: { id: table.id } });
     assert.equal(storedTable.occupancy, "VACANT");
+
+    // Collection-refund report classifies the order as fully collected and ranks the surviving sold item.
+    const fromIso = new Date(Date.now() - 2 * 3_600_000).toISOString();
+    const toIso = new Date(Date.now() + 2 * 3_600_000).toISOString();
+    const reportRes = await requestJson(
+      server,
+      "GET",
+      `/api/v1/collection-refund-reports?from=${encodeURIComponent(fromIso)}&to=${encodeURIComponent(toIso)}&orderId=${order.id}`,
+      approver.cookie,
+    );
+    assert.equal(reportRes.status, 200);
+    const report = collectionReportOutput.parse(reportRes.body);
+    assert.equal(report.dataStatus, "COMPLETE");
+    assert.equal(report.summary.fullyCollectedOrderCount, 1);
+    assert.equal(report.summary.partiallyCollectedOrderCount, 0);
+    assert.equal(report.bestSellingItems.status, "COMPLETE");
+    assert.deepEqual(report.bestSellingItems.items, [
+      {
+        menuItemId: base.menuItem.id,
+        name: base.menuItem.name,
+        quantity: 1,
+        salesValue: "25000",
+      },
+    ]);
   });
 
   await context.test("refuses whole-order cancellation when an unpaid surcharge or finalized room charge is attached", async () => {
@@ -1333,13 +1373,6 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
   });
 
   await context.test("executes cash refunds atomically, updates expectedCash, replays idempotently, and blocks unapproved or closed-shift execution", async () => {
-    const reportsPerm = await db.permission.create({
-      data: { code: "reports.read" },
-    });
-    const adminRole = await db.role.findUniqueOrThrow({ where: { name: "ADMIN" } });
-    await db.rolePermission.create({
-      data: { roleId: adminRole.id, permissionId: reportsPerm.id },
-    });
 
     const shiftBeforeRes = await requestJson(server, "GET", "/api/v1/shifts/current", requester.cookie);
     assert.equal(shiftBeforeRes.status, 200);

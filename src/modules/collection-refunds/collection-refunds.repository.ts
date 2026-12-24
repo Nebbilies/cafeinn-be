@@ -94,10 +94,28 @@ function movementScope(filters: CollectionFilters, shiftIds?: readonly number[])
       LEFT JOIN audit_logs e ON e.id = k.event_id AND k.event_count = 1
         AND JSON_UNQUOTE(JSON_EXTRACT(e.details, '$.transactionId')) = CAST(t.id AS CHAR)
       WHERE r.status = 'COMPLETED' AND (r.created_at < ${end} OR k.first_effective_at < ${end})
+    ), order_settlement_events AS (
+      SELECT CAST(JSON_UNQUOTE(JSON_EXTRACT(e.details, '$.orderId')) AS SIGNED) AS order_id,
+             e.created_at AS occurred_at,
+             e.created_at AS first_effective_at,
+             e.created_at AS recorded_at,
+             1 AS valid_source,
+             JSON_EXTRACT(e.details, '$.fullyPaidOrderIds') AS settled_orders
+      FROM audit_logs e
+      WHERE ((e.action = 'ITEM_CANCELLED' AND e.entity_type = 'ItemCancellationRequest')
+          OR (e.action = 'RECORD_UPDATED' AND e.entity_type = 'ChargeAdjustmentRequest'))
+        AND JSON_EXTRACT(e.details, '$.fullyPaidOrderIds') IS NOT NULL
+        AND e.created_at < ${end}
     ), settlement_evidence AS (
       SELECT order_id, occurred_at, first_effective_at, recorded_at, valid_source, settled_orders,
              COALESCE(JSON_SCHEMA_VALID(${Prisma.raw(settledOrderIdsSchemaLiteral)}, settled_orders), 0) AS valid_settled_orders
-      FROM collections WHERE order_id IS NOT NULL
+      FROM (
+        SELECT order_id, occurred_at, first_effective_at, recorded_at, valid_source, settled_orders
+        FROM collections WHERE order_id IS NOT NULL
+        UNION ALL
+        SELECT order_id, occurred_at, first_effective_at, recorded_at, valid_source, settled_orders
+        FROM order_settlement_events WHERE order_id IS NOT NULL
+      ) raw_settlement
     ), settlement AS (
       SELECT order_id,
         MIN(CASE WHEN valid_source = 1 AND valid_settled_orders = 1
@@ -147,21 +165,43 @@ export async function findMissingMovementShifts(tx: Transaction, filters: Collec
   return new Set(rows.map(({ shiftId }) => shiftId));
 }
 
-export function findItemMovementEvidence(tx: Transaction, filters: CollectionFilters) {
-  return tx.$queryRaw<{ action: string; orderId: number | null; detailsJson: string | null }[]>(Prisma.sql`
+export async function findItemMovementEvidence(tx: Transaction, filters: CollectionFilters) {
+  const rows = await tx.$queryRaw<{ action: string; orderId: number | bigint | null; detailsJson: string | null }[]>(Prisma.sql`
     ${movementScope(filters)}
-    SELECT e.action, r.order_id AS orderId, CAST(e.details AS CHAR) AS detailsJson
-    FROM event_keys k
-    JOIN audit_logs e ON e.id = k.event_id
-    LEFT JOIN refunds r ON e.action = 'REFUND_COMPLETED' AND r.movement_id = CAST(k.ref AS UNSIGNED)
-    WHERE k.event_count = 1 AND e.created_at >= ${new Date(filters.from)} AND e.created_at < ${new Date(filters.to)}
-      AND EXISTS (
-        SELECT 1 FROM scoped m WHERE m.valid_source = 1 AND m.occurred_at = e.created_at
-        AND ((e.action = 'PAYMENT_CONFIRMED' AND m.kind = 'COLLECTION' AND CAST(m.transaction_id AS CHAR) = k.ref)
-          OR (e.action = 'REFUND_COMPLETED' AND m.kind = 'REFUND'
-            AND CAST(m.source AS BINARY) = _binary'ORDER_ITEMS' AND CAST(m.movement_id AS CHAR) = k.ref))
-      )
+    SELECT action, orderId, detailsJson
+    FROM (
+      SELECT e.action, r.order_id AS orderId, CAST(e.details AS CHAR) AS detailsJson
+      FROM event_keys k
+      JOIN audit_logs e ON e.id = k.event_id
+      LEFT JOIN refunds r ON e.action = 'REFUND_COMPLETED' AND r.movement_id = CAST(k.ref AS UNSIGNED)
+      WHERE k.event_count = 1 AND e.created_at >= ${new Date(filters.from)} AND e.created_at < ${new Date(filters.to)}
+        AND EXISTS (
+          SELECT 1 FROM scoped m WHERE m.valid_source = 1 AND m.occurred_at = e.created_at
+          AND ((e.action = 'PAYMENT_CONFIRMED' AND m.kind = 'COLLECTION' AND CAST(m.transaction_id AS CHAR) = k.ref)
+            OR (e.action = 'REFUND_COMPLETED' AND m.kind = 'REFUND'
+              AND CAST(m.source AS BINARY) = _binary'ORDER_ITEMS' AND CAST(m.movement_id AS CHAR) = k.ref))
+        )
+      UNION ALL
+      SELECT e.action,
+             CAST(JSON_UNQUOTE(JSON_EXTRACT(e.details, '$.orderId')) AS SIGNED) AS orderId,
+             CAST(e.details AS CHAR) AS detailsJson
+      FROM audit_logs e
+      WHERE ((e.action = 'ITEM_CANCELLED' AND e.entity_type = 'ItemCancellationRequest')
+          OR (e.action = 'RECORD_UPDATED' AND e.entity_type = 'ChargeAdjustmentRequest'))
+        AND JSON_EXTRACT(e.details, '$.fullyPaidOrderIds') IS NOT NULL
+        AND e.created_at >= ${new Date(filters.from)} AND e.created_at < ${new Date(filters.to)}
+        AND EXISTS (
+          SELECT 1 FROM scoped m
+          WHERE m.valid_source = 1 AND m.kind = 'COLLECTION'
+            AND m.order_id = CAST(JSON_UNQUOTE(JSON_EXTRACT(e.details, '$.orderId')) AS SIGNED)
+        )
+    ) item_events
     LIMIT ${MAX_REPORT_ROWS + 1}`);
+  return rows.map((row) => ({
+    action: row.action,
+    orderId: row.orderId === null ? null : Number(row.orderId),
+    detailsJson: row.detailsJson,
+  }));
 }
 
 export async function findReportItems(tx: Transaction, itemIds: number[]) {

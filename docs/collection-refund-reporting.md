@@ -6,6 +6,8 @@ Write each audit event in the transaction that stores the confirmed business out
 | --- | --- | --- | --- |
 | A collection succeeds | `PAYMENT_CONFIRMED` | `PaymentTransaction` | `{ "id": 120 }` with the collection transaction ID |
 | A refund completes | `REFUND_COMPLETED` | `RefundRequest` | `{ "id": 42 }` with the refund request ID |
+| An item cancellation settles a partially paid order | `ITEM_CANCELLED` | `ItemCancellationRequest` | `{ "id": 18 }` with the cancellation request ID (carries `orderId`, `fullyPaidOrderIds`, and `paidItems`) |
+| A charge adjustment settles a partially paid order | `RECORD_UPDATED` | `ChargeAdjustmentRequest` | `{ "id": 9 }` with the adjustment request ID (carries `orderId`, `fullyPaidOrderIds`, and `paidItems`) |
 
 For each collection, record `fullyPaidOrderIds` as an array of numeric order IDs whose final outstanding balance was settled by this transaction. Use an empty array for a successful collection that closes no order. A transaction that settles orders records `paidItems` with the booked quantities remaining after cancellations at settlement. Use an empty `paidItems` array for an order with no eligible item sales. Store each line once. The report uses the frozen unit price on the referenced order item.
 

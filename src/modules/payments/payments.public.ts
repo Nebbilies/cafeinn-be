@@ -1,8 +1,10 @@
 import type { Transaction } from "../../database/transaction.ts";
 import type { PaymentMethod } from "../../generated/prisma/enums.ts";
+import type { PaidItemEvidence } from "./payments.audit.ts";
 import {
   findConfirmedCollectionRowById,
   findOrderPaymentSources,
+  findSettledItemsForOrders,
   listConfirmedCollectionRowsForOrder,
   sumConfirmedSourceCollectionTotals,
   type ConfirmedCollectionRow,
@@ -149,4 +151,19 @@ export async function readOrderPaymentDueSummary(
     paidAmount: summary.collectedAmount,
     allSourcesSettled,
   };
+}
+
+/**
+ * Surviving positive-quantity `OrderItem` lines of a settled order, matching
+ * the `paidItems` evidence format consumed by collection-refund reports.
+ */
+export async function readSettledPaidItems(
+  tx: Transaction,
+  orderId: number,
+): Promise<PaidItemEvidence[]> {
+  const rows = await findSettledItemsForOrders(tx, [orderId]);
+  return rows.flatMap((row) => {
+    const quantity = row.quantity - row.cancelledQuantity;
+    return quantity > 0 ? [{ orderItemId: row.id, quantity }] : [];
+  });
 }
