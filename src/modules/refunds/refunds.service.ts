@@ -1,8 +1,6 @@
-import { createHash } from "node:crypto";
 import { ApiError } from "../../common/api-error.ts";
 import { audit } from "../../common/audit/audit.ts";
 import { transaction, type Transaction } from "../../database/transaction.ts";
-import { Prisma } from "../../generated/prisma/client.ts";
 import { authorize } from "../auth/auth.service.ts";
 import {
   lockOrderRow,
@@ -10,49 +8,64 @@ import {
   recalculateOrderTotal,
   type RecalculatedOrder,
 } from "../orders/orders.public.ts";
-import { listConfirmedCollectionsForOrder } from "../payments/payments.public.ts";
+import {
+  listConfirmedCollectionsForOrder,
+  listOrderItemCollectionLockMeta,
+  lockOrderItemRefundBalances,
+  type RefundBalanceBreakdown,
+} from "../payments/payments.public.ts";
 import {
   CANCELLATIONS_MANAGE_PERMISSION,
   ITEM_CANCELLATION_ENTITY_TYPE,
+  MAX_CANCEL_LOCK_ATTEMPTS,
   ORDER_ENTITY_TYPE,
+  REFUND_REQUEST_ENTITY_TYPE,
 } from "./refunds.constants.ts";
 import {
   createItemCancellationRequest,
+  createRefundRequest,
   findItemCancellationByRequestKey,
   findOrderItem,
+  findRefundRequestsByKeyPrefix,
   lockOrderItemRow,
   markOrderCancelled,
   updateOrderItemCancelledQuantity,
   type OrderItemState,
   type StoredItemCancellation,
 } from "./refunds.repository.ts";
+import {
+  hashFingerprint,
+  isUniqueConflict,
+  presentCreatedRefundSummary,
+} from "./refunds.requests.service.ts";
 import type {
+  CreatedRefundSummaryDto,
   ItemCancellationInput,
   OrderCancelInput,
+  ReturnedItem,
 } from "./refunds.schema.ts";
+
+const COLLECTION_RETRY_SENTINEL = Symbol("refund-collection-changed");
+
+function autoRefundKeyPrefix(cancellationId: number): string {
+  return `item-cancel:${cancellationId}:`;
+}
+
+function autoRefundRequestKey(cancellationId: number, allocationId: number): string {
+  return `${autoRefundKeyPrefix(cancellationId)}${allocationId}`;
+}
 
 function itemCancellationFingerprint(
   orderId: number,
   orderItemId: number,
   input: ItemCancellationInput,
 ): string {
-  return createHash("sha256")
-    .update(
-      JSON.stringify({
-        orderId,
-        orderItemId,
-        quantity: input.quantity,
-        reason: input.reason,
-      }),
-    )
-    .digest("hex");
-}
-
-function isUniqueConflict(error: unknown): boolean {
-  return (
-    error instanceof Prisma.PrismaClientKnownRequestError &&
-    error.code === "P2002"
-  );
+  return hashFingerprint({
+    orderId,
+    orderItemId,
+    quantity: input.quantity,
+    reason: input.reason,
+  });
 }
 
 function presentItem(item: OrderItemState) {
@@ -86,12 +99,14 @@ function presentItemCancellationResult(
   cancellation: StoredItemCancellation,
   item: OrderItemState,
   order: RecalculatedOrder,
+  refundRequests: CreatedRefundSummaryDto[],
   replayed: boolean,
 ) {
   return {
     cancellation: presentCancellation(cancellation),
     item: presentItem(item),
     order,
+    refundRequests,
     replayed,
   };
 }
@@ -123,7 +138,97 @@ async function replayItemCancellation(
   const item = await findOrderItem(tx, input.orderId, input.orderItemId);
   if (item === null) throw new ApiError(404, "ORDER_ITEM_NOT_FOUND");
   const order = await readOrderAmountSummary(tx, input.orderId);
-  return presentItemCancellationResult(cancellation, item, order, true);
+  const autoRefunds = await findRefundRequestsByKeyPrefix(
+    tx,
+    autoRefundKeyPrefix(cancellation.id),
+  );
+  return presentItemCancellationResult(
+    cancellation,
+    item,
+    order,
+    autoRefunds.map(presentCreatedRefundSummary),
+    true,
+  );
+}
+
+/**
+ * Allocate attributable over-collection oldest-first across locked refundable
+ * `ORDER_ITEMS` allocations. The first request carries the cancelled item
+ * quantity; any split follow-up requests carry `[]` so sales reports never
+ * double-count returned units.
+ */
+async function createExcessRefundRequests(
+  tx: Transaction,
+  params: {
+    actorId: number;
+    cancellationId: number;
+    orderId: number;
+    orderItemId: number;
+    cancelledQuantity: number;
+    reason: string;
+    excess: number;
+    balances: readonly RefundBalanceBreakdown[];
+  },
+): Promise<CreatedRefundSummaryDto[]> {
+  if (params.excess <= 0) return [];
+  const created: CreatedRefundSummaryDto[] = [];
+  let remaining = params.excess;
+  for (const balance of params.balances) {
+    if (remaining <= 0) break;
+    if (!balance.isRefundableCollection || balance.refundableAmount <= 0) {
+      continue;
+    }
+    const chunk = Math.min(remaining, balance.refundableAmount);
+    const returnedItems: ReturnedItem[] =
+      created.length === 0
+        ? [{ orderItemId: params.orderItemId, quantity: params.cancelledQuantity }]
+        : [];
+    const requestFingerprint = hashFingerprint({
+      source: "ITEM_CANCELLATION",
+      cancellationId: params.cancellationId,
+      allocationId: balance.allocationId,
+      amount: chunk,
+      reason: params.reason,
+      returnedItems,
+    });
+    // Sequential writes share one interactive Prisma transaction connection.
+    const refund = await createRefundRequest(tx, { // NOSONAR
+      allocationId: balance.allocationId,
+      amount: chunk,
+      reason: params.reason,
+      requestedById: params.actorId,
+      requestKey: autoRefundRequestKey(
+        params.cancellationId,
+        balance.allocationId,
+      ),
+      requestFingerprint,
+      returnedItems,
+    });
+    await audit(tx, { // NOSONAR
+      action: "REFUND_REQUESTED",
+      entityType: REFUND_REQUEST_ENTITY_TYPE,
+      entityKey: { id: refund.id },
+      employeeId: params.actorId,
+      details: {
+        refundRequestId: refund.id,
+        allocationId: refund.allocationId,
+        transactionId: balance.transactionId,
+        sourceKind: balance.sourceKind,
+        amount: refund.amount,
+        reason: refund.reason,
+        requestedById: params.actorId,
+        returnedItems,
+        status: "PENDING_APPROVAL",
+        source: "ITEM_CANCELLATION",
+        cancellationId: params.cancellationId,
+        orderId: params.orderId,
+        orderItemId: params.orderItemId,
+      },
+    });
+    created.push(presentCreatedRefundSummary(refund));
+    remaining -= chunk;
+  }
+  return created;
 }
 
 async function persistItemCancellation(
@@ -133,6 +238,7 @@ async function persistItemCancellation(
   item: OrderItemState,
   input: ItemCancellationInput,
   fingerprint: string,
+  itemBalances: readonly RefundBalanceBreakdown[],
 ): Promise<ReturnType<typeof presentItemCancellationResult>> {
   const cancellation = await createItemCancellationRequest(tx, {
     orderItemId: item.id,
@@ -149,6 +255,25 @@ async function persistItemCancellation(
     newCancelledQuantity,
   );
   const recalculated = await recalculateOrderTotal(tx, orderId);
+  const cancelledValue = input.quantity * item.unitPrice;
+  const netItemCollected = itemBalances.reduce(
+    (total, balance) => total + balance.refundableAmount,
+    0,
+  );
+  const excess = Math.min(
+    cancelledValue,
+    Math.max(0, netItemCollected - recalculated.itemsAmount),
+  );
+  const refundRequests = await createExcessRefundRequests(tx, {
+    actorId,
+    cancellationId: cancellation.id,
+    orderId,
+    orderItemId: item.id,
+    cancelledQuantity: input.quantity,
+    reason: input.reason,
+    excess,
+    balances: itemBalances,
+  });
   await audit(tx, {
     action: "ITEM_CANCELLED",
     entityType: ITEM_CANCELLATION_ENTITY_TYPE,
@@ -173,28 +298,29 @@ async function persistItemCancellation(
       },
       lineTotal: (item.quantity - newCancelledQuantity) * item.unitPrice,
       orderTotalAmount: recalculated.totalAmount,
+      refundRequestIds: refundRequests.map((refund) => refund.id),
     },
   });
-  return presentItemCancellationResult(cancellation, updatedItem, recalculated, false);
+  return presentItemCancellationResult(
+    cancellation,
+    updatedItem,
+    recalculated,
+    refundRequests,
+    false,
+  );
 }
 
-/**
- * Cancel an unserved quantity of one order item. The order row is locked first
- * and the item row next, matching preparation and payment lock order. The
- * original line row is preserved, cancelledQuantity increases, the preparation
- * queue drops the cancelled quantity automatically, and the order total is
- * recomputed through the orders seam.
- */
-export function cancelOrderItem(
+async function runItemCancellationTransaction(
   token: string,
   orderId: number,
   orderItemId: number,
   input: ItemCancellationInput,
-) {
+): Promise<
+  | ReturnType<typeof presentItemCancellationResult>
+  | typeof COLLECTION_RETRY_SENTINEL
+> {
   return transaction(async (tx) => {
     const actor = await authorize(tx, token, CANCELLATIONS_MANAGE_PERMISSION);
-    const order = await lockOrderRow(tx, orderId);
-    if (order === null) throw new ApiError(404, "ORDER_NOT_FOUND");
     const fingerprint = itemCancellationFingerprint(orderId, orderItemId, input);
     if (input.requestKey !== undefined) {
       const existing = await findItemCancellationByRequestKey(tx, input.requestKey);
@@ -206,7 +332,13 @@ export function cancelOrderItem(
         });
       }
     }
-    if (order.status === "CANCELLED") {
+    const candidateMeta = await listOrderItemCollectionLockMeta(tx, orderId);
+    const locked = await lockOrderItemRefundBalances(tx, orderId, candidateMeta);
+    if (locked.status === "changed") return COLLECTION_RETRY_SENTINEL;
+    if (locked.status === "order_not_found") {
+      throw new ApiError(404, "ORDER_NOT_FOUND");
+    }
+    if (locked.order.status === "CANCELLED") {
       throw new ApiError(409, "ORDER_CANCELLED");
     }
     const item = await lockOrderItemRow(tx, orderId, orderItemId);
@@ -228,6 +360,7 @@ export function cancelOrderItem(
         item,
         input,
         fingerprint,
+        locked.balances,
       );
     } catch (error) {
       if (!isUniqueConflict(error) || input.requestKey === undefined) throw error;
@@ -246,6 +379,52 @@ export function cancelOrderItem(
       });
     }
   });
+}
+
+async function cancelOrderItemAttempt(
+  attempt: number,
+  token: string,
+  orderId: number,
+  orderItemId: number,
+  input: ItemCancellationInput,
+): Promise<ReturnType<typeof presentItemCancellationResult>> {
+  const result = await runItemCancellationTransaction(
+    token,
+    orderId,
+    orderItemId,
+    input,
+  );
+  if (result !== COLLECTION_RETRY_SENTINEL) return result;
+  if (attempt + 1 >= MAX_CANCEL_LOCK_ATTEMPTS) {
+    throw new ApiError(
+      409,
+      "REFUND_BALANCE_CHANGED",
+      "Order collections changed concurrently; retry the item cancellation.",
+    );
+  }
+  return cancelOrderItemAttempt(
+    attempt + 1,
+    token,
+    orderId,
+    orderItemId,
+    input,
+  );
+}
+
+/**
+ * Cancel an unserved quantity of one order item. Locks follow the global
+ * deadlock-free order (`transaction -> order -> allocation -> order_item`).
+ * When succeeded `ORDER_ITEMS` collections exceed the post-cancellation items
+ * amount, `PENDING_APPROVAL` refund requests are created oldest-first up to
+ * the cancelled line value without altering the original collection ledger.
+ */
+export function cancelOrderItem(
+  token: string,
+  orderId: number,
+  orderItemId: number,
+  input: ItemCancellationInput,
+) {
+  return cancelOrderItemAttempt(0, token, orderId, orderItemId, input);
 }
 
 /**

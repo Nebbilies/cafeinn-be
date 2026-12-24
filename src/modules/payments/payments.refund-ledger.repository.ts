@@ -223,13 +223,55 @@ export async function findRefundRequestAllocationId(
   return row?.allocationId ?? null;
 }
 
-/** Read one allocation, its parent transaction, and summed refund requests by status. */
-export async function findAllocationRefundTotals(
+/** Ordered lock identifiers for an order's succeeded `ORDER_ITEMS` collections. */
+export type OrderItemCollectionLockMeta = {
+  transactionIds: number[];
+  /** Allocation IDs ordered oldest-first (`t.created_at ASC, t.id ASC, a.id ASC`). */
+  allocationIds: number[];
+};
+
+/**
+ * List every `ORDER_ITEMS` allocation on one order backed by a `SUCCEEDED`
+ * `COLLECTION` transaction, ordered oldest-first.
+ */
+export async function findOrderItemCollectionLockMeta(
   tx: Transaction,
-  allocationId: number,
-): Promise<AllocationRefundTotalsRow | null> {
-  const row = await tx.paymentAllocation.findUnique({
-    where: { id: allocationId },
+  orderId: number,
+): Promise<OrderItemCollectionLockMeta> {
+  const rows = await tx.$queryRaw<
+    { allocationId: number | bigint; transactionId: number | bigint }[]
+  >`
+    SELECT a.id AS allocationId,
+           a.transaction_id AS transactionId
+    FROM payment_allocations a
+    JOIN payment_transactions t ON t.id = a.transaction_id
+    WHERE a.order_id = ${orderId}
+      AND t.kind = 'COLLECTION'
+      AND t.status = 'SUCCEEDED'
+    ORDER BY t.created_at ASC, t.id ASC, a.id ASC`;
+  const transactionIds: number[] = [];
+  const seenTx = new Set<number>();
+  const allocationIds: number[] = [];
+  for (const row of rows) {
+    const txId = Number(row.transactionId);
+    if (!seenTx.has(txId)) {
+      seenTx.add(txId);
+      transactionIds.push(txId);
+    }
+    allocationIds.push(Number(row.allocationId));
+  }
+  return { transactionIds, allocationIds };
+}
+
+/** Read multiple allocations, their parent transactions, and summed refund requests by status. */
+export async function findAllocationsRefundTotals(
+  tx: Transaction,
+  allocationIds: readonly number[],
+): Promise<AllocationRefundTotalsRow[]> {
+  const uniqueIds = [...new Set(allocationIds)];
+  if (uniqueIds.length === 0) return [];
+  const rows = await tx.paymentAllocation.findMany({
+    where: { id: { in: uniqueIds } },
     select: {
       id: true,
       transactionId: true,
@@ -244,13 +286,22 @@ export async function findAllocationRefundTotals(
       },
     },
   });
-  if (row === null) return null;
+  if (rows.length === 0) return [];
   const groups = await tx.refundRequest.groupBy({
-    by: ["status"],
-    where: { allocationId },
+    by: ["allocationId", "status"],
+    where: { allocationId: { in: rows.map((row) => row.id) } },
     _sum: { amount: true },
   });
-  return {
+  const totalsByAllocation = new Map<number, RefundStatusTotal[]>();
+  for (const group of groups) {
+    const list = totalsByAllocation.get(group.allocationId) ?? [];
+    list.push({
+      status: group.status,
+      amount: Number(group._sum.amount ?? 0),
+    });
+    totalsByAllocation.set(group.allocationId, list);
+  }
+  return rows.map((row) => ({
     id: row.id,
     transactionId: row.transactionId,
     amount: row.amount,
@@ -259,11 +310,17 @@ export async function findAllocationRefundTotals(
     roomRentalId: row.roomRentalId,
     originalOrderId: resolveOriginalOrderId(row),
     transaction: row.transaction,
-    refundTotals: groups.map((group) => ({
-      status: group.status,
-      amount: Number(group._sum.amount ?? 0),
-    })),
-  };
+    refundTotals: totalsByAllocation.get(row.id) ?? [],
+  }));
+}
+
+/** Read one allocation, its parent transaction, and summed refund requests by status. */
+export async function findAllocationRefundTotals(
+  tx: Transaction,
+  allocationId: number,
+): Promise<AllocationRefundTotalsRow | null> {
+  const [row] = await findAllocationsRefundTotals(tx, [allocationId]);
+  return row ?? null;
 }
 
 /** Read one refund transaction row by ID. */

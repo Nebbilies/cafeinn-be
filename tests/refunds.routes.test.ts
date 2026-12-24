@@ -3,8 +3,11 @@ import test from "node:test";
 import { createApp } from "../src/app.ts";
 import { disconnectDatabase, getPrisma } from "../src/database/prisma.ts";
 import {
+  createRefundRequestOutput,
   itemCancellationOutput,
   orderCancellationOutput,
+  refundRequestDto,
+  refundRequestListOutput,
 } from "../src/modules/refunds/refunds.schema.ts";
 import { fakeAuthTx, staff } from "./support/auth-fixture.ts";
 import {
@@ -13,6 +16,7 @@ import {
   expectForeignOriginRejected,
   expectInvalidBodies,
   expectInvalidIds,
+  expectInvalidQueries,
   expectStaffSessionRequired,
   fetchOpenApiDocument,
   INVALID_RESOURCE_IDS,
@@ -24,9 +28,13 @@ import {
 import { serve } from "./support/http-fixture.ts";
 
 const ordersPath = "/api/v1/orders";
+const refundsPath = "/api/v1/refunds";
 const itemCancellationPath = (orderId: string | number, itemId: string | number) =>
   `${ordersPath}/${orderId}/items/${itemId}/cancellations`;
 const orderCancelPath = (orderId: string | number) => `${ordersPath}/${orderId}/cancel`;
+const refundDetailPath = (id: string | number) => `${refundsPath}/${id}`;
+const refundApprovePath = (id: string | number) => `${refundsPath}/${id}/approve`;
+const refundRejectPath = (id: string | number) => `${refundsPath}/${id}/reject`;
 
 const validItemCancellationBody = {
   quantity: 1,
@@ -34,6 +42,14 @@ const validItemCancellationBody = {
   requestKey: "cancel-request-0001",
 };
 const validOrderCancelBody = { reason: "Guest left before service" };
+const validCreateRefundBody = {
+  allocationId: 12,
+  amount: 25_000,
+  reason: "Item unavailable after payment",
+  returnedItems: [{ orderItemId: 4, quantity: 1 }],
+  requestKey: "refund-request-0001",
+};
+const validDecisionBody = { approvalBasis: "Verified against POS order log" };
 
 const invalidItemCancellationBodies = [
   {},
@@ -64,6 +80,58 @@ const invalidOrderCancelBodies = [
   "not-an-object",
 ];
 
+const invalidCreateRefundBodies = [
+  {},
+  { ...validCreateRefundBody, allocationId: 0 },
+  { ...validCreateRefundBody, allocationId: -1 },
+  { ...validCreateRefundBody, allocationId: "12" },
+  { ...validCreateRefundBody, amount: 0 },
+  { ...validCreateRefundBody, amount: -500 },
+  { ...validCreateRefundBody, amount: 12.5 },
+  { ...validCreateRefundBody, amount: 4_294_967_296 },
+  { ...validCreateRefundBody, reason: "" },
+  { ...validCreateRefundBody, reason: "   " },
+  { ...validCreateRefundBody, reason: "a".repeat(256) },
+  { ...validCreateRefundBody, requestKey: " leading" },
+  { ...validCreateRefundBody, requestKey: "trailing " },
+  { ...validCreateRefundBody, requestKey: "a".repeat(129) },
+  { ...validCreateRefundBody, returnedItems: [{ orderItemId: 4, quantity: 0 }] },
+  {
+    ...validCreateRefundBody,
+    returnedItems: [
+      { orderItemId: 4, quantity: 1 },
+      { orderItemId: 4, quantity: 1 },
+    ],
+  },
+  { ...validCreateRefundBody, returnedItems: [{ orderItemId: 4, quantity: 1, extra: true }] },
+  { ...validCreateRefundBody, unexpected: true },
+  "not-an-object",
+];
+
+const invalidDecisionBodies = [
+  {},
+  { approvalBasis: "" },
+  { approvalBasis: "   " },
+  { approvalBasis: "a".repeat(256) },
+  { approvalBasis: 7 },
+  { approvalBasis: "Valid basis", unexpected: true },
+  "not-an-object",
+];
+
+const invalidRefundListQueries = [
+  "page=0",
+  "page=-1",
+  "page=abc",
+  "pageSize=0",
+  "pageSize=51",
+  "status=UNKNOWN",
+  "allocationId=0",
+  "allocationId=01",
+  "orderId=abc",
+  "sourceKind=TIPS",
+  "extra=1",
+];
+
 function assertOperationMentionsErrors(
   operation: { responses: Record<string, { description?: string }> },
   codes: readonly string[],
@@ -85,9 +153,9 @@ function assertStrictBodyProperties(
   assert.equal(schema?.additionalProperties, false);
 }
 
-function stubDeniedCancellationDb() {
+function stubStaffDb(permissions: readonly string[]) {
   const client = getPrisma("mysql://user:password@localhost:3306/unused");
-  const auth = fakeAuthTx(staff(["events.manage"]));
+  const auth = fakeAuthTx(staff([...permissions]));
   Object.defineProperty(client, "$transaction", {
     configurable: true,
     value: async (work: (transactionClient: typeof auth.tx) => Promise<unknown>) =>
@@ -96,19 +164,48 @@ function stubDeniedCancellationDb() {
   return auth;
 }
 
-test("cancellation endpoints require a staff session and reject foreign origins", async (context) => {
+async function expectForbidden(
+  base: string,
+  method: "GET" | "POST",
+  path: string,
+  permissions: readonly string[],
+  body?: unknown,
+) {
+  const auth = stubStaffDb(permissions);
+  const response = await fetch(base + path, {
+    method,
+    headers: {
+      cookie: TEST_STAFF_COOKIE,
+      ...(body === undefined ? {} : { "content-type": "application/json" }),
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  assert.equal(response.status, 403, `${method} ${path} with [${permissions.join(",")}]`);
+  assert.equal((await response.json()).error.code, "FORBIDDEN");
+  assert.deepEqual(auth.refreshes, []);
+}
+
+test("cancellation and refund endpoints require a staff session and reject foreign origins", async (context) => {
   const base = await serve(createApp(), context);
   await expectStaffSessionRequired(base, [
     ["POST", itemCancellationPath(7, 3), validItemCancellationBody],
     ["POST", orderCancelPath(7), validOrderCancelBody],
+    ["GET", refundsPath],
+    ["POST", refundsPath, validCreateRefundBody],
+    ["GET", refundDetailPath(7)],
+    ["POST", refundApprovePath(7), validDecisionBody],
+    ["POST", refundRejectPath(7), validDecisionBody],
   ]);
   await expectForeignOriginRejected(base, [
     ["POST", itemCancellationPath(7, 3)],
     ["POST", orderCancelPath(7)],
+    ["POST", refundsPath],
+    ["POST", refundApprovePath(7)],
+    ["POST", refundRejectPath(7)],
   ]);
 });
 
-test("cancellation endpoints validate identifiers, quantities, reasons, and request keys", async (context) => {
+test("cancellation and refund endpoints validate identifiers, queries, and bodies", async (context) => {
   const base = await serve(createApp(), context);
   await expectInvalidIds(
     base,
@@ -129,8 +226,17 @@ test("cancellation endpoints validate identifiers, quantities, reasons, and requ
         method: "POST",
         body: validOrderCancelBody,
       },
+      { path: (id) => refundDetailPath(id), method: "GET" },
+      { path: (id) => refundApprovePath(id), method: "POST", body: validDecisionBody },
+      { path: (id) => refundRejectPath(id), method: "POST", body: validDecisionBody },
     ],
     { cookie: TEST_STAFF_COOKIE },
+  );
+  await expectInvalidQueries(
+    base,
+    refundsPath,
+    invalidRefundListQueries,
+    TEST_STAFF_COOKIE,
   );
   await expectInvalidBodies(
     base,
@@ -146,38 +252,72 @@ test("cancellation endpoints validate identifiers, quantities, reasons, and requ
     invalidOrderCancelBodies,
     TEST_STAFF_COOKIE,
   );
+  await expectInvalidBodies(
+    base,
+    "POST",
+    refundsPath,
+    invalidCreateRefundBodies,
+    TEST_STAFF_COOKIE,
+  );
+  await expectInvalidBodies(
+    base,
+    "POST",
+    refundApprovePath(7),
+    invalidDecisionBodies,
+    TEST_STAFF_COOKIE,
+  );
+  await expectInvalidBodies(
+    base,
+    "POST",
+    refundRejectPath(7),
+    invalidDecisionBodies,
+    TEST_STAFF_COOKIE,
+  );
 });
 
-test("cancellation endpoints require sales.manage before touching storage", async (context) => {
+test("cancellation and refund endpoints enforce permissions server-side before touching storage", async (context) => {
   context.after(disconnectDatabase);
   const base = await serve(createApp(), context);
-  const headers = {
-    cookie: TEST_STAFF_COOKIE,
-    "content-type": "application/json",
-  };
-
-  const itemAuth = stubDeniedCancellationDb();
-  const deniedItem = await fetch(base + itemCancellationPath(7, 3), {
-    method: "POST",
-    headers,
-    body: JSON.stringify(validItemCancellationBody),
-  });
-  assert.equal(deniedItem.status, 403);
-  assert.equal((await deniedItem.json()).error.code, "FORBIDDEN");
-  assert.deepEqual(itemAuth.refreshes, []);
-
-  const orderAuth = stubDeniedCancellationDb();
-  const deniedOrder = await fetch(base + orderCancelPath(7), {
-    method: "POST",
-    headers,
-    body: JSON.stringify(validOrderCancelBody),
-  });
-  assert.equal(deniedOrder.status, 403);
-  assert.equal((await deniedOrder.json()).error.code, "FORBIDDEN");
-  assert.deepEqual(orderAuth.refreshes, []);
+  await expectForbidden(
+    base,
+    "POST",
+    itemCancellationPath(7, 3),
+    ["events.manage"],
+    validItemCancellationBody,
+  );
+  await expectForbidden(
+    base,
+    "POST",
+    orderCancelPath(7),
+    ["events.manage"],
+    validOrderCancelBody,
+  );
+  await expectForbidden(base, "GET", refundsPath, ["sales.manage"]);
+  await expectForbidden(base, "GET", refundDetailPath(7), ["events.manage"]);
+  await expectForbidden(
+    base,
+    "POST",
+    refundsPath,
+    ["sales.manage", "refunds.approve"],
+    validCreateRefundBody,
+  );
+  await expectForbidden(
+    base,
+    "POST",
+    refundApprovePath(7),
+    ["sales.manage", "refunds.request"],
+    validDecisionBody,
+  );
+  await expectForbidden(
+    base,
+    "POST",
+    refundRejectPath(7),
+    ["sales.manage", "refunds.request"],
+    validDecisionBody,
+  );
 });
 
-test("OpenAPI documents item and order cancellation endpoints and schemas", async (context) => {
+test("OpenAPI documents cancellation and refund endpoints, schemas, and error codes", async (context) => {
   const base = await serve(createApp(), context);
   const document = await fetchOpenApiDocument(base);
 
@@ -212,6 +352,7 @@ test("OpenAPI documents item and order cancellation endpoints and schemas", asyn
     "ORDER_CANCELLED",
     "ITEM_CANCEL_EXCEEDS_REMAINING",
     "ITEM_CANCELLATION_REQUEST_CONFLICT",
+    "REFUND_BALANCE_CHANGED",
   ]);
   for (const status of ["200", "201"]) {
     assertZodSchemaMatches(
@@ -250,5 +391,95 @@ test("OpenAPI documents item and order cancellation endpoints and schemas", asyn
     orderOperation.responses["200"].content?.["application/json"]?.schema,
     orderCancellationOutput,
   );
+
+  const listAndCreate = openApiStaffOnlyOperations(document, refundsPath, ["get", "post"]);
+  assert.ok(listAndCreate.get);
+  assert.match(listAndCreate.get.description ?? "", /refunds\.request/);
+  assert.match(listAndCreate.get.description ?? "", /refunds\.approve/);
+  assertOperationResponses(
+    listAndCreate.get,
+    ["200", "400", "401", "403", "500"],
+    `GET ${refundsPath}`,
+  );
+  assert.deepEqual(
+    sortedKeys(openApiParameters(listAndCreate.get)),
+    ["allocationId", "orderId", "page", "pageSize", "sourceKind", "status"],
+  );
+  assertZodSchemaMatches(
+    listAndCreate.get.responses["200"].content?.["application/json"]?.schema,
+    refundRequestListOutput,
+  );
+
+  assert.ok(listAndCreate.post);
+  assert.match(listAndCreate.post.description ?? "", /refunds\.request/);
+  assertOperationResponses(
+    listAndCreate.post,
+    ["200", "201", "400", "401", "403", "404", "409", "500"],
+    `POST ${refundsPath}`,
+  );
+  assertStrictBodyProperties(listAndCreate.post, [
+    "allocationId",
+    "amount",
+    "reason",
+    "requestKey",
+    "returnedItems",
+  ]);
+  assertOperationMentionsErrors(listAndCreate.post, [
+    "INVALID_INPUT",
+    "SESSION_REQUIRED",
+    "ORIGIN_REJECTED",
+    "FORBIDDEN",
+    "PAYMENT_ALLOCATION_NOT_FOUND",
+    "TRANSACTION_NOT_CONFIRMED",
+    "REFUND_EXCEEDS_BALANCE",
+    "REFUND_REQUEST_CONFLICT",
+  ]);
+  for (const status of ["200", "201"]) {
+    assertZodSchemaMatches(
+      listAndCreate.post.responses[status].content?.["application/json"]?.schema,
+      createRefundRequestOutput,
+    );
+  }
+
+  const detailOp = openApiStaffOnlyOperations(document, "/api/v1/refunds/{id}", ["get"]).get;
+  assert.ok(detailOp);
+  assertOperationResponses(
+    detailOp,
+    ["200", "400", "401", "403", "404", "500"],
+    "GET /api/v1/refunds/{id}",
+  );
+  assert.deepEqual(openApiParameters(detailOp), {
+    id: { type: "integer", minimum: 1, maximum: 2_147_483_647 },
+  });
+  assertZodSchemaMatches(
+    detailOp.responses["200"].content?.["application/json"]?.schema,
+    refundRequestDto,
+  );
+
+  for (const [template, errorCodes] of [
+    [
+      "/api/v1/refunds/{id}/approve",
+      ["INVALID_INPUT", "SESSION_REQUIRED", "ORIGIN_REJECTED", "FORBIDDEN", "REFUND_REQUEST_NOT_FOUND", "REFUND_DECISION_FINAL", "TRANSACTION_NOT_CONFIRMED"],
+    ],
+    [
+      "/api/v1/refunds/{id}/reject",
+      ["INVALID_INPUT", "SESSION_REQUIRED", "ORIGIN_REJECTED", "FORBIDDEN", "REFUND_REQUEST_NOT_FOUND", "REFUND_DECISION_FINAL"],
+    ],
+  ] as const) {
+    const decisionOp = openApiStaffOnlyOperations(document, template, ["post"]).post;
+    assert.ok(decisionOp);
+    assert.match(decisionOp.description ?? "", /refunds\.approve/);
+    assertOperationResponses(
+      decisionOp,
+      ["200", "400", "401", "403", "404", "409", "500"],
+      `POST ${template}`,
+    );
+    assertStrictBodyProperties(decisionOp, ["approvalBasis"]);
+    assertOperationMentionsErrors(decisionOp, errorCodes);
+    assertZodSchemaMatches(
+      decisionOp.responses["200"].content?.["application/json"]?.schema,
+      refundRequestDto,
+    );
+  }
   assert.equal((await fetch(`${base}/api-docs/`)).status, 200);
 });

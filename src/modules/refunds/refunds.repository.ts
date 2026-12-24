@@ -1,4 +1,8 @@
+import type { Prisma } from "../../generated/prisma/client.ts";
+import type { RefundStatus } from "../../generated/prisma/enums.ts";
+import { pageOffset } from "../../common/pagination.ts";
 import type { Transaction } from "../../database/transaction.ts";
+import type { RefundListQuery, ReturnedItem } from "./refunds.schema.ts";
 
 export type OrderItemState = {
   id: number;
@@ -177,5 +181,217 @@ export function markOrderCancelled(tx: Transaction, orderId: number) {
     where: { id: orderId },
     data: { status: "CANCELLED" },
     select: { id: true, updatedAt: true },
+  });
+}
+
+const refundRequestDetailSelect = {
+  id: true,
+  allocationId: true,
+  amount: true,
+  reason: true,
+  status: true,
+  requestedById: true,
+  requestKey: true,
+  requestFingerprint: true,
+  returnedItems: true,
+  reviewerId: true,
+  approvalBasis: true,
+  approvedAt: true,
+  refundTransactionId: true,
+  createdAt: true,
+  updatedAt: true,
+  requestedBy: { select: { id: true, fullName: true } },
+  reviewer: { select: { id: true, fullName: true } },
+  allocation: {
+    select: {
+      id: true,
+      amount: true,
+      orderId: true,
+      eventSurchargeId: true,
+      roomRentalId: true,
+      eventSurcharge: { select: { orderId: true } },
+      roomRental: { select: { roomChargeOrderId: true } },
+      transaction: {
+        select: {
+          id: true,
+          method: true,
+          kind: true,
+          status: true,
+          amount: true,
+          bankReference: true,
+          createdAt: true,
+        },
+      },
+    },
+  },
+} as const;
+
+export type RefundRequestDetailRow = Prisma.RefundRequestGetPayload<{
+  select: typeof refundRequestDetailSelect;
+}>;
+
+const createdRefundSummarySelect = {
+  id: true,
+  allocationId: true,
+  amount: true,
+  reason: true,
+  status: true,
+  requestedById: true,
+  returnedItems: true,
+  createdAt: true,
+} as const;
+
+export type CreatedRefundSummaryRow = Prisma.RefundRequestGetPayload<{
+  select: typeof createdRefundSummarySelect;
+}>;
+
+export function findOrderItemsByIds(
+  tx: Transaction,
+  orderId: number,
+  orderItemIds: readonly number[],
+) {
+  if (orderItemIds.length === 0) return Promise.resolve([]);
+  return tx.orderItem.findMany({
+    where: { orderId, id: { in: [...new Set(orderItemIds)] } },
+    select: { id: true, quantity: true },
+  });
+}
+
+export function findRefundRequestByRequestKey(
+  tx: Transaction,
+  requestKey: string,
+): Promise<RefundRequestDetailRow | null> {
+  return tx.refundRequest.findUnique({
+    where: { requestKey },
+    select: refundRequestDetailSelect,
+  });
+}
+
+export function findRefundRequestDetailById(
+  tx: Transaction,
+  id: number,
+): Promise<RefundRequestDetailRow | null> {
+  return tx.refundRequest.findUnique({
+    where: { id },
+    select: refundRequestDetailSelect,
+  });
+}
+
+export async function findRefundRequestAllocationId(
+  tx: Transaction,
+  id: number,
+): Promise<number | null> {
+  const row = await tx.refundRequest.findUnique({
+    where: { id },
+    select: { allocationId: true },
+  });
+  return row?.allocationId ?? null;
+}
+
+export function findRefundRequestsByKeyPrefix(
+  tx: Transaction,
+  prefix: string,
+): Promise<CreatedRefundSummaryRow[]> {
+  return tx.refundRequest.findMany({
+    where: { requestKey: { startsWith: prefix } },
+    orderBy: { id: "asc" },
+    select: createdRefundSummarySelect,
+  });
+}
+
+function buildRefundListWhere(
+  query: RefundListQuery,
+): Prisma.RefundRequestWhereInput {
+  const where: Prisma.RefundRequestWhereInput = {};
+  if (query.status !== undefined) where.status = query.status;
+  if (query.allocationId !== undefined) where.allocationId = query.allocationId;
+  const allocationFilters: Prisma.PaymentAllocationWhereInput[] = [];
+  if (query.sourceKind === "ORDER_ITEMS") {
+    allocationFilters.push({ orderId: { not: null } });
+  } else if (query.sourceKind === "EVENT_SURCHARGE") {
+    allocationFilters.push({ eventSurchargeId: { not: null } });
+  } else if (query.sourceKind === "ROOM_RENTAL") {
+    allocationFilters.push({ roomRentalId: { not: null } });
+  }
+  if (query.orderId !== undefined) {
+    allocationFilters.push({
+      OR: [
+        { orderId: query.orderId },
+        { eventSurcharge: { orderId: query.orderId } },
+        { roomRental: { roomChargeOrderId: query.orderId } },
+      ],
+    });
+  }
+  if (allocationFilters.length > 0) {
+    where.allocation =
+      allocationFilters.length === 1
+        ? allocationFilters[0]
+        : { AND: allocationFilters };
+  }
+  return where;
+}
+
+export async function findRefundRequestsPage(
+  tx: Transaction,
+  query: RefundListQuery,
+): Promise<{ rows: RefundRequestDetailRow[]; count: number }> {
+  const where = buildRefundListWhere(query);
+  const count = await tx.refundRequest.count({ where });
+  const rows = await tx.refundRequest.findMany({
+    where,
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    skip: pageOffset(query),
+    take: query.pageSize,
+    select: refundRequestDetailSelect,
+  });
+  return { rows, count };
+}
+
+export function createRefundRequest(
+  tx: Transaction,
+  data: {
+    allocationId: number;
+    amount: number;
+    reason: string;
+    requestedById: number;
+    requestKey?: string;
+    requestFingerprint: string;
+    returnedItems: ReturnedItem[] | null;
+  },
+): Promise<RefundRequestDetailRow> {
+  return tx.refundRequest.create({
+    data: {
+      allocationId: data.allocationId,
+      amount: data.amount,
+      reason: data.reason,
+      status: "PENDING_APPROVAL",
+      requestedById: data.requestedById,
+      requestKey: data.requestKey ?? null,
+      requestFingerprint: data.requestFingerprint,
+      ...(data.returnedItems === null ? {} : { returnedItems: data.returnedItems }),
+    },
+    select: refundRequestDetailSelect,
+  });
+}
+
+export function recordRefundDecision(
+  tx: Transaction,
+  id: number,
+  data: {
+    status: Extract<RefundStatus, "APPROVED" | "REJECTED">;
+    reviewerId: number;
+    approvalBasis: string;
+    approvedAt: Date;
+  },
+): Promise<RefundRequestDetailRow> {
+  return tx.refundRequest.update({
+    where: { id },
+    data: {
+      status: data.status,
+      reviewerId: data.reviewerId,
+      approvalBasis: data.approvalBasis,
+      approvedAt: data.approvedAt,
+    },
+    select: refundRequestDetailSelect,
   });
 }

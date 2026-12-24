@@ -1,17 +1,34 @@
+import { z } from "zod";
 import { MAX_SIGNED_INT } from "../common/constants/database-limits.constants.ts";
-import { CANCELLATIONS_MANAGE_PERMISSION } from "../modules/refunds/refunds.constants.ts";
+import { paginationParameters } from "../common/pagination.ts";
 import {
+  CANCELLATIONS_MANAGE_PERMISSION,
+  REFUNDS_APPROVE_PERMISSION,
+  REFUNDS_REQUEST_PERMISSION,
+  REFUND_SOURCE_KINDS,
+  REFUND_STATUSES,
+} from "../modules/refunds/refunds.constants.ts";
+import {
+  createRefundRequestInput,
+  createRefundRequestOutput,
   itemCancellationInput,
   itemCancellationOutput,
   orderCancelInput,
   orderCancellationOutput,
+  refundDecisionInput,
+  refundRequestDto,
+  refundRequestListOutput,
 } from "../modules/refunds/refunds.schema.ts";
-import { errorResponses, jsonContent } from "./openapi-helpers.ts";
+import {
+  errorResponses,
+  jsonContent,
+  queryParameters,
+} from "./openapi-helpers.ts";
 
 const tags = ["Refunds"];
 const security = [{ staffCookie: [] }];
 
-function pathId(name: "orderId" | "itemId", description: string) {
+function pathId(name: "orderId" | "itemId" | "id", description: string) {
   return {
     in: "path",
     name,
@@ -21,9 +38,54 @@ function pathId(name: "orderId" | "itemId", description: string) {
   };
 }
 
+const positiveQueryId = z.int().positive().max(MAX_SIGNED_INT);
+
 const itemCancellationPath =
   "/api/v1/orders/{orderId}/items/{itemId}/cancellations";
 const orderCancelPath = "/api/v1/orders/{orderId}/cancel";
+const refundsPath = "/api/v1/refunds";
+const refundDetailPath = "/api/v1/refunds/{id}";
+const refundApprovePath = "/api/v1/refunds/{id}/approve";
+const refundRejectPath = "/api/v1/refunds/{id}/reject";
+
+const readPermissionsLabel = `${REFUNDS_REQUEST_PERMISSION} or ${REFUNDS_APPROVE_PERMISSION}`;
+
+function refundDecisionOperation(input: {
+  summary: string;
+  description: string;
+  successDescription: string;
+  conflictDescription: string;
+}) {
+  return {
+    post: {
+      tags,
+      security,
+      summary: input.summary,
+      description: input.description,
+      parameters: [
+        pathId("id", "Positive 32-bit identifier of the refund request."),
+      ],
+      requestBody: {
+        required: true,
+        content: jsonContent(refundDecisionInput, "input"),
+      },
+      responses: {
+        "200": {
+          description: input.successDescription,
+          content: jsonContent(refundRequestDto),
+        },
+        ...errorResponses([400, 401, 403, 404, 409, 500], {
+          400: "INVALID_INPUT. The path identifier must be a positive 32-bit integer and the body requires a non-empty trimmed approvalBasis up to 255 characters.",
+          401: "SESSION_REQUIRED. Missing or expired staff session.",
+          403: `ORIGIN_REJECTED on a foreign origin, or FORBIDDEN without ${REFUNDS_APPROVE_PERMISSION}.`,
+          404: "REFUND_REQUEST_NOT_FOUND or PAYMENT_ALLOCATION_NOT_FOUND.",
+          409: input.conflictDescription,
+          500: "INTERNAL_ERROR. Details are withheld.",
+        }),
+      },
+    },
+  };
+}
 
 export const refundPaths = {
   [itemCancellationPath]: {
@@ -33,15 +95,17 @@ export const refundPaths = {
       summary: "Cancel an unserved quantity of an order item",
       description:
         `Cancels a positive quantity of an unserved line on an order that is not CANCELLED. ` +
-        `The order row is locked FOR UPDATE first and the item row next. The requested quantity must not exceed ` +
-        `\`quantity - preparedQuantity - cancelledQuantity\`; over-cancel and any attempt to cancel prepared portions ` +
-        `answer 409 ITEM_CANCEL_EXCEEDS_REMAINING. The original OrderItem row is preserved: cancelledQuantity increases, ` +
-        `the remaining quantity leaves the preparation queue automatically, and the order total is recomputed through ` +
-        `the orders seam. Attached event surcharge and room rental charges are never altered. The cancellation records ` +
-        `the acting employee, quantity, trimmed reason, optional requestKey, and timestamp, and writes an ITEM_CANCELLED ` +
-        `audit entry. Repeating the same requestKey with the same order, item, quantity, and reason returns the original ` +
-        `cancellation with 200 replayed true without double-decrementing; reusing the key for another payload answers ` +
-        `409 ITEM_CANCELLATION_REQUEST_CONFLICT. Requires ${CANCELLATIONS_MANAGE_PERMISSION}.`,
+        `Locks follow the global deadlock-free order (transaction -> order -> allocation -> order_item) with bounded retries. ` +
+        `The requested quantity must not exceed \`quantity - preparedQuantity - cancelledQuantity\`; over-cancel and any ` +
+        `attempt to cancel prepared portions answer 409 ITEM_CANCEL_EXCEEDS_REMAINING. The original OrderItem row is preserved: ` +
+        `cancelledQuantity increases, the remaining quantity leaves the preparation queue automatically, and the order total is ` +
+        `recomputed through the orders seam. Attached event surcharge and room rental charges are never altered. When the order ` +
+        `has succeeded ORDER_ITEMS collections and net item collected money exceeds the post-cancellation items amount, ` +
+        `PENDING_APPROVAL refund requests are created oldest-first up to the cancelled line value with returnedItems and ` +
+        `requestedById, auditing REFUND_REQUESTED without altering or deleting the original collection ledger. When remaining ` +
+        `uncancelled items still cover collected money, no refund request is created. Repeating the same requestKey with the ` +
+        `same order, item, quantity, and reason returns the original cancellation and its auto-created refundRequests with 200 ` +
+        `replayed true; reusing the key for another payload answers 409 ITEM_CANCELLATION_REQUEST_CONFLICT. Requires ${CANCELLATIONS_MANAGE_PERMISSION}.`,
       parameters: [
         pathId("orderId", "Positive 32-bit identifier of the order."),
         pathId("itemId", "Positive 32-bit identifier of the order item."),
@@ -53,12 +117,12 @@ export const refundPaths = {
       responses: {
         "201": {
           description:
-            "The item quantity was cancelled and the order reports the recomputed totals.",
+            "The item quantity was cancelled, the order reports recomputed totals, and refundRequests lists any auto-created PENDING_APPROVAL refund requests.",
           content: jsonContent(itemCancellationOutput),
         },
         "200": {
           description:
-            "An identical requestKey and payload replayed the committed item cancellation without double-decrementing.",
+            "An identical requestKey and payload replayed the committed item cancellation without double-decrementing or duplicating refund requests.",
           content: jsonContent(itemCancellationOutput),
         },
         ...errorResponses([400, 401, 403, 404, 409, 500], {
@@ -66,7 +130,7 @@ export const refundPaths = {
           401: "SESSION_REQUIRED. Missing or expired staff session.",
           403: `ORIGIN_REJECTED on a foreign origin, or FORBIDDEN without ${CANCELLATIONS_MANAGE_PERMISSION}.`,
           404: "ORDER_NOT_FOUND or ORDER_ITEM_NOT_FOUND.",
-          409: "ORDER_CANCELLED when the order is cancelled, ITEM_CANCEL_EXCEEDS_REMAINING when the quantity exceeds the remaining unserved quantity (prepared portions cannot be cancelled here), or ITEM_CANCELLATION_REQUEST_CONFLICT when requestKey is reused with a different payload.",
+          409: "ORDER_CANCELLED when the order is cancelled, ITEM_CANCEL_EXCEEDS_REMAINING when the quantity exceeds the remaining unserved quantity (prepared portions cannot be cancelled here), ITEM_CANCELLATION_REQUEST_CONFLICT when requestKey is reused with a different payload, or REFUND_BALANCE_CHANGED when concurrent collections repeatedly changed during lock acquisition.",
           500: "INTERNAL_ERROR. Details are withheld.",
         }),
       },
@@ -106,4 +170,130 @@ export const refundPaths = {
       },
     },
   },
+  [refundsPath]: {
+    get: {
+      tags,
+      security,
+      summary: "List refund requests with approver evidence",
+      description:
+        `Returns one page of refund requests ordered newest first with a unique ID tie-breaker. Count, page rows, and ` +
+        `allocation refund balance breakdowns are read from a single RepeatableRead snapshot. Each item exposes target ` +
+        `source metadata, original collection transaction and method, completed refund amount, reserved amount, remaining ` +
+        `refundable balance, requester, reason, status, reviewer, approval basis, and decision timestamp. Requires ${readPermissionsLabel}.`,
+      parameters: queryParameters(
+        {
+          page: paginationParameters.page,
+          pageSize: paginationParameters.pageSize,
+          status: z.enum(REFUND_STATUSES),
+          allocationId: positiveQueryId,
+          orderId: positiveQueryId,
+          sourceKind: z.enum(REFUND_SOURCE_KINDS),
+        },
+        {
+          page: "One-based page number.",
+          pageSize: "Number of refund requests per page (1 to 50).",
+          status: "Filter by refund request status.",
+          allocationId: "Filter by target payment allocation ID.",
+          orderId: "Filter by owning order ID across item, surcharge, and room-rental allocations.",
+          sourceKind: "Filter by allocation source kind.",
+        },
+      ),
+      responses: {
+        "200": {
+          description: "Paginated refund requests and their evidence snapshots.",
+          content: jsonContent(refundRequestListOutput),
+        },
+        ...errorResponses([400, 401, 403, 500], {
+          400: "INVALID_INPUT. Query parameters must be valid positive integers, allowed enum values, and contain no unknown keys.",
+          401: "SESSION_REQUIRED. Missing or expired staff session.",
+          403: `FORBIDDEN without ${readPermissionsLabel}.`,
+          500: "INTERNAL_ERROR. Details are withheld.",
+        }),
+      },
+    },
+    post: {
+      tags,
+      security,
+      summary: "Create a refund request and reserve its balance",
+      description:
+        `Locks the target payment allocation and its owners in the shared deadlock-free order via the payments refund ` +
+        `ledger seam, verifies the parent transaction is a SUCCEEDED COLLECTION, validates any returnedItems belong to the ` +
+        `ORDER_ITEMS allocation's order within ordered quantity, refuses amounts exceeding the allocation's refundable ` +
+        `balance with 409 REFUND_EXCEEDS_BALANCE, atomically inserts a PENDING_APPROVAL request, and audits REFUND_REQUESTED. ` +
+        `Repeating the same requestKey with the same payload replays the original request with 200 replayed true; reusing ` +
+        `the key with a different payload answers 409 REFUND_REQUEST_CONFLICT. Requires ${REFUNDS_REQUEST_PERMISSION}.`,
+      requestBody: {
+        required: true,
+        content: jsonContent(createRefundRequestInput, "input"),
+      },
+      responses: {
+        "201": {
+          description: "The refund request was created in PENDING_APPROVAL and reserved its amount.",
+          content: jsonContent(createRefundRequestOutput),
+        },
+        "200": {
+          description: "An identical requestKey and payload replayed the committed refund request without double-reserving.",
+          content: jsonContent(createRefundRequestOutput),
+        },
+        ...errorResponses([400, 401, 403, 404, 409, 500], {
+          400: "INVALID_INPUT. allocationId must be a positive 32-bit integer, amount must be a positive 32-bit unsigned integer, reason must be non-empty trimmed text up to 255 characters, returnedItems must be unique valid ORDER_ITEMS entries within ordered quantity, and requestKey must be 1 to 128 trimmed characters.",
+          401: "SESSION_REQUIRED. Missing or expired staff session.",
+          403: `ORIGIN_REJECTED on a foreign origin, or FORBIDDEN without ${REFUNDS_REQUEST_PERMISSION}.`,
+          404: "PAYMENT_ALLOCATION_NOT_FOUND. No payment allocation matches allocationId.",
+          409: "TRANSACTION_NOT_CONFIRMED when the allocation is not backed by a SUCCEEDED COLLECTION, REFUND_EXCEEDS_BALANCE when amount exceeds the allocation's refundable balance, or REFUND_REQUEST_CONFLICT when requestKey is reused with a different payload.",
+          500: "INTERNAL_ERROR. Details are withheld.",
+        }),
+      },
+    },
+  },
+  [refundDetailPath]: {
+    get: {
+      tags,
+      security,
+      summary: "Get one refund request with approver evidence",
+      description:
+        `Reads one refund request and its allocation refund balance breakdown inside a RepeatableRead snapshot. ` +
+        `Exposes target source metadata, original collection transaction and method, completed refund amount, reserved amount, ` +
+        `remaining refundable balance, requester, reason, status, reviewer, approval basis, and decision timestamp. ` +
+        `Requires ${readPermissionsLabel}.`,
+      parameters: [
+        pathId("id", "Positive 32-bit identifier of the refund request."),
+      ],
+      responses: {
+        "200": {
+          description: "The refund request evidence snapshot.",
+          content: jsonContent(refundRequestDto),
+        },
+        ...errorResponses([400, 401, 403, 404, 500], {
+          400: "INVALID_INPUT. The path identifier must be a positive 32-bit integer.",
+          401: "SESSION_REQUIRED. Missing or expired staff session.",
+          403: `FORBIDDEN without ${readPermissionsLabel}.`,
+          404: "REFUND_REQUEST_NOT_FOUND or PAYMENT_ALLOCATION_NOT_FOUND.",
+          500: "INTERNAL_ERROR. Details are withheld.",
+        }),
+      },
+    },
+  },
+  [refundApprovePath]: refundDecisionOperation({
+    summary: "Approve a pending refund request",
+    description:
+      `Locks the allocation and refund request in the shared order, verifies the request is PENDING_APPROVAL and backed by a ` +
+      `SUCCEEDED COLLECTION, records reviewerId, trimmed approvalBasis, and approvedAt, transitions to APPROVED, and audits ` +
+      `REFUND_APPROVED. Decisions are final and immutable; repeated or conflicting transitions answer 409 REFUND_DECISION_FINAL. ` +
+      `Requires ${REFUNDS_APPROVE_PERMISSION}.`,
+    successDescription: "The refund request transitioned to APPROVED.",
+    conflictDescription:
+      "REFUND_DECISION_FINAL when the request is not PENDING_APPROVAL, or TRANSACTION_NOT_CONFIRMED when the underlying allocation is not a SUCCEEDED COLLECTION.",
+  }),
+  [refundRejectPath]: refundDecisionOperation({
+    summary: "Reject a pending or failed refund request",
+    description:
+      `Locks the allocation and refund request in the shared order, verifies the request is PENDING_APPROVAL or FAILED, ` +
+      `records reviewerId, trimmed approvalBasis, and approvedAt, transitions to REJECTED (immediately freeing the reserved ` +
+      `amount), and audits REFUND_REJECTED. Decisions are final and immutable; rejecting APPROVED, REJECTED, or COMPLETED ` +
+      `requests answers 409 REFUND_DECISION_FINAL. Requires ${REFUNDS_APPROVE_PERMISSION}.`,
+    successDescription: "The refund request transitioned to REJECTED and released its reservation.",
+    conflictDescription:
+      "REFUND_DECISION_FINAL when the request is already APPROVED, REJECTED, or COMPLETED.",
+  }),
 } as const;

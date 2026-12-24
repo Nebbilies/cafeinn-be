@@ -11,17 +11,26 @@ export {
   createRefundTransactionForRequest,
   finalizePendingBankRefundTransaction,
   getAllocationRefundBalance,
+  getAllocationRefundBalances,
+  listOrderItemCollectionLockMeta,
   lockAllocationForRefund,
+  lockOrderItemRefundBalances,
   type CreateRefundTransactionInput,
   type CreateRefundTransactionResult,
   type FinalizePendingBankRefundInput,
   type FinalizePendingBankRefundResult,
   type LockAllocationForRefundInput,
   type LockedAllocationForRefund,
+  type LockedOrderItemRefundBalances,
+  type OrderItemCollectionLockMeta,
   type PaymentAllocationSourceKind,
   type RefundBalanceBreakdown,
   type RefundTransactionRow,
 } from "./payments.refund-ledger.ts";
+export {
+  lockRefundRequestRow,
+  type LockedRefundRequest,
+} from "./payments.refund-ledger.repository.ts";
 
 export type ConfirmedCollectionAllocation = {
   id: number;

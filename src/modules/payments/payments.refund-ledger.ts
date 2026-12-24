@@ -1,6 +1,7 @@
 import { ApiError } from "../../common/api-error.ts";
 import type { Transaction } from "../../database/transaction.ts";
 import type {
+  OrderStatus,
   PaymentMethod,
   RefundStatus,
   TransactionKind,
@@ -17,10 +18,13 @@ import {
   finalizeBankRefundTransactionRow,
   findAllocationLockMeta,
   findAllocationRefundTotals,
+  findAllocationsRefundTotals,
+  findOrderItemCollectionLockMeta,
   findRefundRequestAllocationId,
   findRefundTransactionById,
   lockRefundRequestRow,
   type AllocationRefundTotalsRow,
+  type OrderItemCollectionLockMeta,
   type RefundTransactionRow,
 } from "./payments.refund-ledger.repository.ts";
 import { findTransactionIdByBankReference } from "./payments.repository.ts";
@@ -189,6 +193,79 @@ export async function getAllocationRefundBalance(
 ): Promise<RefundBalanceBreakdown | null> {
   const row = await findAllocationRefundTotals(tx, allocationId);
   return row === null ? null : buildRefundBalance(row);
+}
+
+/**
+ * Batch-compute refundable balances for multiple allocations without acquiring
+ * row locks. Intended for paginated list views; avoids per-row queries.
+ */
+export async function getAllocationRefundBalances(
+  tx: Transaction,
+  allocationIds: readonly number[],
+): Promise<Map<number, RefundBalanceBreakdown>> {
+  const rows = await findAllocationsRefundTotals(tx, allocationIds);
+  return new Map(rows.map((row) => [row.id, buildRefundBalance(row)] as const));
+}
+
+export type LockedOrderItemRefundBalances =
+  | { status: "order_not_found" }
+  | { status: "changed" }
+  | {
+      status: "locked";
+      order: { id: number; status: OrderStatus };
+      /** Balances ordered oldest-first (`t.created_at ASC, t.id ASC, a.id ASC`). */
+      balances: RefundBalanceBreakdown[];
+    };
+
+/**
+ * Pre-read the `ORDER_ITEMS` collection transaction and allocation IDs for an
+ * order so callers can acquire locks in the global deadlock-free order
+ * (`transaction -> order -> allocation`).
+ */
+export function listOrderItemCollectionLockMeta(
+  tx: Transaction,
+  orderId: number,
+): Promise<OrderItemCollectionLockMeta> {
+  return findOrderItemCollectionLockMeta(tx, orderId);
+}
+
+/**
+ * Acquire locks for an order and its candidate `ORDER_ITEMS` allocations in the
+ * shared deadlock-free order (`transaction -> order -> allocation`), then
+ * verify no new succeeded `ORDER_ITEMS` collection appeared concurrently.
+ * Returns balances ordered oldest-first when the locked set is complete.
+ */
+export async function lockOrderItemRefundBalances(
+  tx: Transaction,
+  orderId: number,
+  candidateMeta: OrderItemCollectionLockMeta,
+): Promise<LockedOrderItemRefundBalances> {
+  const locks = await acquirePaymentLocks(tx, {
+    requireShift: false,
+    transactionIds: candidateMeta.transactionIds,
+    orderIds: [orderId],
+    allocationIds: candidateMeta.allocationIds,
+  });
+  const order = locks.orders[0];
+  if (order === undefined) return { status: "order_not_found" };
+  const currentMeta = await findOrderItemCollectionLockMeta(tx, orderId);
+  const lockedTxSet = new Set(candidateMeta.transactionIds);
+  const lockedAllocationSet = new Set(candidateMeta.allocationIds);
+  const hasNewTx = currentMeta.transactionIds.some((id) => !lockedTxSet.has(id));
+  const hasNewAllocation = currentMeta.allocationIds.some(
+    (id) => !lockedAllocationSet.has(id),
+  );
+  if (hasNewTx || hasNewAllocation) return { status: "changed" };
+  const balanceMap = await getAllocationRefundBalances(
+    tx,
+    currentMeta.allocationIds,
+  );
+  const balances: RefundBalanceBreakdown[] = [];
+  for (const allocationId of currentMeta.allocationIds) {
+    const balance = balanceMap.get(allocationId);
+    if (balance !== undefined) balances.push(balance);
+  }
+  return { status: "locked", order, balances };
 }
 
 /**
@@ -424,4 +501,4 @@ export async function finalizePendingBankRefundTransaction(
   }
 }
 
-export type { RefundTransactionRow };
+export type { OrderItemCollectionLockMeta, RefundTransactionRow };
