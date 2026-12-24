@@ -1,0 +1,165 @@
+import type { Prisma } from "../../generated/prisma/client.ts";
+import type { Transaction } from "../../database/transaction.ts";
+import { RECEIPT_ENTITY_TYPE } from "./payments.constants.ts";
+
+const receiptTransactionFields = {
+  id: true,
+  kind: true,
+  method: true,
+  status: true,
+  amount: true,
+  cashTendered: true,
+  transferContent: true,
+  bankReference: true,
+  targetOrderId: true,
+  createdAt: true,
+} as const;
+
+const receiptFields = {
+  id: true,
+  transactionId: true,
+  createdAt: true,
+} as const;
+
+const receiptItemFields = {
+  orderBy: { id: "asc" as const },
+  select: {
+    id: true,
+    quantity: true,
+    cancelledQuantity: true,
+    unitPrice: true,
+    menuItem: { select: { name: true } },
+  },
+} as const;
+
+const receiptSourceFields = {
+  ...receiptTransactionFields,
+  receipt: { select: receiptFields },
+  paymentAllocations: {
+    orderBy: { id: "asc" as const },
+    select: {
+      id: true,
+      amount: true,
+      orderId: true,
+      eventSurchargeId: true,
+      roomRentalId: true,
+      order: {
+        select: {
+          id: true,
+          orderItems: receiptItemFields,
+        },
+      },
+      eventSurcharge: {
+        select: {
+          id: true,
+          checkInId: true,
+          orderId: true,
+          unitPrice: true,
+          amount: true,
+        },
+      },
+      roomRental: {
+        select: {
+          id: true,
+          roomId: true,
+          roomChargeOrderId: true,
+          checkedInAt: true,
+          checkedOutAt: true,
+          amount: true,
+          room: { select: { code: true, name: true } },
+        },
+      },
+    },
+  },
+} as const;
+
+export type ReceiptTransactionRow = Prisma.PaymentTransactionGetPayload<{
+  select: typeof receiptTransactionFields;
+}>;
+
+export type ReceiptRow = Prisma.ReceiptGetPayload<{
+  select: typeof receiptFields;
+}>;
+
+/**
+ * One payment transaction with its issued receipt (when present) and every
+ * allocation joined to the order items, event surcharges, and room charges
+ * needed to render the document.
+ */
+export type ReceiptSourceRow = Prisma.PaymentTransactionGetPayload<{
+  select: typeof receiptSourceFields;
+}>;
+
+export type ReceiptSourceAllocation =
+  ReceiptSourceRow["paymentAllocations"][number];
+
+export type ReceiptSourceOrderItem = NonNullable<
+  NonNullable<ReceiptSourceAllocation["order"]>["orderItems"][number]
+>;
+
+/** Read one payment transaction as stored, without refunds or derived totals. */
+export function findPaymentTransactionForReceipt(
+  tx: Transaction,
+  transactionId: number,
+): Promise<ReceiptTransactionRow | null> {
+  return tx.paymentTransaction.findUnique({
+    where: { id: transactionId },
+    select: receiptTransactionFields,
+  });
+}
+
+/** Check whether a receipt already exists for one payment transaction. */
+export function findReceiptIdByTransactionId(
+  tx: Transaction,
+  transactionId: number,
+): Promise<{ id: number } | null> {
+  return tx.receipt.findUnique({
+    where: { transactionId },
+    select: { id: true },
+  });
+}
+
+/**
+ * Insert one receipt for a payment transaction. The unique transaction
+ * constraint makes concurrent issuance attempts fail with `P2002` instead of
+ * creating a duplicate receipt.
+ */
+export function createReceiptRow(
+  tx: Transaction,
+  transactionId: number,
+): Promise<ReceiptRow> {
+  return tx.receipt.create({
+    data: { transactionId },
+    select: receiptFields,
+  });
+}
+
+/**
+ * Read one payment transaction together with its receipt and allocation
+ * sources for rendering. Refunds are deliberately excluded so a later refund
+ * never rewrites an issued receipt.
+ */
+export function findReceiptWithSources(
+  tx: Transaction,
+  transactionId: number,
+): Promise<ReceiptSourceRow | null> {
+  return tx.paymentTransaction.findUnique({
+    where: { id: transactionId },
+    select: receiptSourceFields,
+  });
+}
+
+/** Check whether the original receipt document has already been delivered. */
+export function findOriginalReceiptDeliveryAudit(
+  tx: Transaction,
+  receiptId: number,
+): Promise<{ id: bigint } | null> {
+  return tx.auditLog.findFirst({
+    where: {
+      action: "RECORD_UPDATED",
+      entityType: RECEIPT_ENTITY_TYPE,
+      entityKey: { path: "$.id", equals: receiptId },
+    },
+    select: { id: true },
+  });
+}

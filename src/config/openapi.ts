@@ -70,7 +70,7 @@ export const openApiDocument = {
     {
       name: "Payments",
       description:
-        "Order payable sources, collections, payment intents, and reconciliation.",
+        "Order payable sources, collections, payment intents, reconciliation, customer display sessions, and receipt issuance.",
     },
   ],
   components: {

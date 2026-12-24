@@ -59,7 +59,10 @@ import {
   paymentOrderRoutes,
   paymentRoutes,
   paymentWebhookRoutes,
+  publicDisplayRoutes,
 } from "./modules/payments/payments.routes.ts";
+import type { DisplaySessionServiceDeps } from "./modules/payments/payments.display.types.ts";
+import type { ReceiptServiceDeps } from "./modules/payments/payments.receipt.types.ts";
 import { rentalRoutes } from "./modules/rentals/rentals.routes.ts";
 import { shiftRoutes } from "./modules/shifts/shifts.routes.ts";
 import {
@@ -142,6 +145,8 @@ export function createApp({
   roomAvailabilityRateLimits = defaultRoomAvailabilityRateLimits,
   roomBookingHorizonDays = DEFAULT_ROOM_BOOKING_HORIZON_DAYS,
   paymentConfig,
+  displayDeps,
+  receiptDeps,
 }: {
   corsOrigin?: string;
   trustedProxyIp?: string;
@@ -150,6 +155,8 @@ export function createApp({
   roomAvailabilityRateLimits?: RoomAvailabilityRateLimits;
   roomBookingHorizonDays?: number;
   paymentConfig?: Partial<PaymentConfig>;
+  displayDeps?: DisplaySessionServiceDeps;
+  receiptDeps?: ReceiptServiceDeps;
 } = {}) {
   const resolvedPaymentConfig = resolvePaymentConfig(paymentConfig);
   const { roomRoutes, publicRoomRoutes } = createRoomRoutes({
@@ -236,6 +243,7 @@ export function createApp({
     "/api/v1/webhooks/payments",
     paymentWebhookRoutes(resolvedPaymentConfig),
   );
+  app.use("/api/v1/public/display", publicDisplayRoutes(displayDeps));
   app.use(
     [
       "/api/v1/auth",
@@ -311,7 +319,10 @@ export function createApp({
   app.use("/api/v1/preparation-queue", preparationRoutes);
   app.use("/api/v1/orders", paymentOrderRoutes(resolvedPaymentConfig));
   app.use("/api/v1/orders", orderRoutes);
-  app.use("/api/v1/payments", paymentRoutes());
+  app.use(
+    "/api/v1/payments",
+    paymentRoutes({ display: displayDeps, receipt: receiptDeps }),
+  );
   app.use("/api/v1/shifts", shiftRoutes);
   app.use((_request, response) => {
     response

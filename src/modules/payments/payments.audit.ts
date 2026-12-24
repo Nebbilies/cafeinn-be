@@ -1,5 +1,10 @@
 import { MAX_UNSIGNED_SMALLINT } from "../../common/constants/database-limits.constants.ts";
-import { PAYMENT_TRANSACTION_ENTITY_TYPE } from "./payments.constants.ts";
+import type { PaymentMethod } from "../../generated/prisma/enums.ts";
+import {
+  DISPLAY_SESSION_ENTITY_TYPE,
+  PAYMENT_TRANSACTION_ENTITY_TYPE,
+  RECEIPT_ENTITY_TYPE,
+} from "./payments.constants.ts";
 
 export type PaidItemEvidence = {
   orderItemId: number;
@@ -35,6 +40,32 @@ export type PaymentMismatchAuditInput = {
   transactionId: number;
   reasonCode: PaymentMismatchReason;
   amount: number;
+};
+
+export type ReceiptAuditDetails = {
+  transactionId: number;
+  amount: number;
+};
+
+export type ReceiptAuditInput = {
+  receiptId: number;
+  transactionId: number;
+  employeeId: number;
+  amount: number;
+};
+
+export type DisplaySessionCreatedAuditDetails = {
+  orderId: number;
+  method: PaymentMethod;
+  expiresAt: string;
+};
+
+export type DisplaySessionCreatedAuditInput = {
+  sessionId: string;
+  orderId: number;
+  method: PaymentMethod;
+  employeeId: number;
+  expiresAt: Date;
 };
 
 function assertPositiveInt(value: number, label: string): void {
@@ -105,5 +136,79 @@ export function buildPaymentMismatchAudit(input: PaymentMismatchAuditInput) {
       transactionId: input.transactionId,
       amount: input.amount,
     },
+  };
+}
+
+function buildReceiptAudit<
+  Action extends "RECEIPT_ISSUED" | "RECEIPT_REPRINTED" | "RECORD_UPDATED",
+>(action: Action, input: ReceiptAuditInput) {
+  assertPositiveInt(input.receiptId, "receiptId");
+  assertPositiveInt(input.transactionId, "transactionId");
+  assertPositiveInt(input.employeeId, "employeeId");
+  assertPositiveInt(input.amount, "amount");
+  return {
+    action,
+    entityType: RECEIPT_ENTITY_TYPE,
+    entityKey: { id: input.receiptId },
+    employeeId: input.employeeId,
+    details: {
+      transactionId: input.transactionId,
+      amount: input.amount,
+    } satisfies ReceiptAuditDetails,
+  };
+}
+
+/**
+ * Build the `RECEIPT_ISSUED` audit entry linked to the issued receipt record
+ * (`entityType: "Receipt"`, `entityKey: { id }`,
+ * `details: { transactionId, amount }`).
+ */
+export function buildReceiptIssuedAudit(input: ReceiptAuditInput) {
+  return buildReceiptAudit("RECEIPT_ISSUED", input);
+}
+
+/**
+ * Build the `RECEIPT_REPRINTED` audit entry recorded every time an existing
+ * receipt copy is requested (`entityType: "Receipt"`, `entityKey: { id }`,
+ * `details: { transactionId, amount }`).
+ */
+export function buildReceiptReprintedAudit(input: ReceiptAuditInput) {
+  return buildReceiptAudit("RECEIPT_REPRINTED", input);
+}
+
+/**
+ * Build the `RECORD_UPDATED` audit entry recorded after an original receipt is
+ * successfully delivered. Subsequent deliveries detect this row and render an
+ * audited copy instead.
+ */
+export function buildReceiptDeliveredAudit(input: ReceiptAuditInput) {
+  return buildReceiptAudit("RECORD_UPDATED", input);
+}
+
+/**
+ * Build the `RECORD_CREATED` audit entry for a newly opened customer display
+ * session. Omits the raw display token from both `entityKey` and `details`.
+ */
+export function buildDisplaySessionCreatedAudit(
+  input: DisplaySessionCreatedAuditInput,
+) {
+  if (input.sessionId.trim().length === 0) {
+    throw new Error("sessionId must be a non-empty string.");
+  }
+  assertPositiveInt(input.orderId, "orderId");
+  assertPositiveInt(input.employeeId, "employeeId");
+  if (!Number.isFinite(input.expiresAt.getTime())) {
+    throw new Error("expiresAt must be a valid Date.");
+  }
+  return {
+    action: "RECORD_CREATED" as const,
+    entityType: DISPLAY_SESSION_ENTITY_TYPE,
+    entityKey: { id: input.sessionId },
+    employeeId: input.employeeId,
+    details: {
+      orderId: input.orderId,
+      method: input.method,
+      expiresAt: input.expiresAt.toISOString(),
+    } satisfies DisplaySessionCreatedAuditDetails,
   };
 }
