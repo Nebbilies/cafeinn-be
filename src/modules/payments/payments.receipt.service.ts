@@ -491,10 +491,8 @@ async function dispatchDelivery(
   try {
     await action();
   } catch (err) {
-    (deliveryLogger ??= createLogger(resolveLogLevel())).warn(
-      { err },
-      "Receipt delivery side effect failed.",
-    );
+    deliveryLogger ??= createLogger(resolveLogLevel());
+    deliveryLogger.warn({ err }, "Receipt delivery side effect failed.");
     throw new ApiError(
       502,
       PAYMENT_ERROR_CODES.RECEIPT_DELIVERY_FAILED,

@@ -198,7 +198,7 @@ export function buildDisplaySessionCreatedAudit(
   assertPositiveInt(input.orderId, "orderId");
   assertPositiveInt(input.employeeId, "employeeId");
   if (!Number.isFinite(input.expiresAt.getTime())) {
-    throw new Error("expiresAt must be a valid Date.");
+    throw new TypeError("expiresAt must be a valid Date.");
   }
   return {
     action: "RECORD_CREATED" as const,
