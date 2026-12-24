@@ -274,6 +274,12 @@ export async function createDisplaySession(
     const snapshot = await loadDisplaySnapshot(tx, input.orderId, now);
     const sessionId = resolved.generateSessionId();
     const sessionToken = resolved.generateToken();
+    if (resolved.store.findById(sessionId) !== null) {
+      throw new Error(`Display session ${sessionId} already exists.`);
+    }
+    if (resolved.store.findByToken(sessionToken) !== null) {
+      throw new Error("Display session token collides with an existing session.");
+    }
     const expiresAt = expiresAfter(now, resolved.ttlSeconds);
     const record: DisplaySessionRecord = {
       sessionId,
@@ -320,33 +326,37 @@ export async function createDisplaySession(
  * Change a display session's order, method, or both while active and recompute
  * the guest projection from the new order snapshot.
  */
-export function updateDisplaySession(
+export async function updateDisplaySession(
   token: string,
   sessionId: string,
   input: UpdateDisplaySessionInput,
   deps?: DisplaySessionServiceDeps,
 ): Promise<DisplaySessionOutputDto> {
   const resolved = resolveDisplayDeps(deps);
-  return transaction(async (tx) => {
+  const { now, nextOrderId, snapshot } = await transaction(async (tx) => {
     await authorize(tx, token, PAYMENTS_MANAGE_PERMISSION);
     const now = resolved.now();
     const session = assertSessionUsable(resolved.store.findById(sessionId), now);
     const nextOrderId = input.orderId ?? session.orderId;
-    const nextMethod = input.method ?? session.method;
     const snapshot = await loadDisplaySnapshot(tx, nextOrderId, now);
-    const updated = resolved.store.update(sessionId, {
-      orderId: input.orderId,
-      method: input.method,
-      updatedAt: now,
-    });
-    if (updated === null) {
-      throw new ApiError(404, PAYMENT_ERROR_CODES.DISPLAY_SESSION_NOT_FOUND);
-    }
-    return presentSessionOutput(
-      updated,
-      buildProjection(snapshot, nextMethod, now, updated.qrValidAfter),
-    );
+    return { now, nextOrderId, snapshot };
   }, "RepeatableRead");
+  const current = assertSessionUsable(resolved.store.findById(sessionId), now);
+  if ((input.orderId ?? current.orderId) !== nextOrderId) {
+    return updateDisplaySession(token, sessionId, input, deps);
+  }
+  const updated = resolved.store.update(sessionId, {
+    orderId: input.orderId,
+    method: input.method,
+    updatedAt: now,
+  });
+  if (updated === null) {
+    throw new ApiError(404, PAYMENT_ERROR_CODES.DISPLAY_SESSION_NOT_FOUND);
+  }
+  return presentSessionOutput(
+    updated,
+    buildProjection(snapshot, updated.method, now, updated.qrValidAfter),
+  );
 }
 
 /**
@@ -354,55 +364,57 @@ export function updateDisplaySession(
  * The previous token stops resolving at once; closed and expired sessions are
  * rejected with their dedicated lifecycle errors.
  */
-export function rotateDisplaySessionToken(
+export async function rotateDisplaySessionToken(
   token: string,
   sessionId: string,
   deps?: DisplaySessionServiceDeps,
 ): Promise<DisplaySessionOutputDto> {
   const resolved = resolveDisplayDeps(deps);
-  return transaction(async (tx) => {
+  const { now, snapshot } = await transaction(async (tx) => {
     await authorize(tx, token, PAYMENTS_MANAGE_PERMISSION);
     const now = resolved.now();
     const session = assertSessionUsable(resolved.store.findById(sessionId), now);
     const snapshot = await loadDisplaySnapshot(tx, session.orderId, now);
-    const nextToken = resolved.generateToken();
-    const nextExpiresAt = expiresAfter(now, resolved.ttlSeconds);
-    const updated = resolved.store.rotateToken(
-      sessionId,
-      nextToken,
-      nextExpiresAt,
-      now,
-    );
-    if (updated === null) {
-      throw new ApiError(404, PAYMENT_ERROR_CODES.DISPLAY_SESSION_NOT_FOUND);
-    }
-    return presentSessionOutput(
-      updated,
-      buildProjection(snapshot, updated.method, now, updated.qrValidAfter),
-    );
+    return { now, snapshot };
   }, "RepeatableRead");
+  assertSessionUsable(resolved.store.findById(sessionId), now);
+  const nextToken = resolved.generateToken();
+  const nextExpiresAt = expiresAfter(now, resolved.ttlSeconds);
+  const updated = resolved.store.rotateToken(
+    sessionId,
+    nextToken,
+    nextExpiresAt,
+    now,
+  );
+  if (updated === null) {
+    throw new ApiError(404, PAYMENT_ERROR_CODES.DISPLAY_SESSION_NOT_FOUND);
+  }
+  return presentSessionOutput(
+    updated,
+    buildProjection(snapshot, updated.method, now, updated.qrValidAfter),
+  );
 }
 
 /**
  * Close an active display session and retain its closed record so paired guest
  * screens receive `410 DISPLAY_SESSION_CLOSED` instead of an unknown token.
  */
-export function closeDisplaySession(
+export async function closeDisplaySession(
   token: string,
   sessionId: string,
   deps?: DisplaySessionServiceDeps,
 ): Promise<DisplaySessionStateDto> {
   const resolved = resolveDisplayDeps(deps);
-  return transaction(async (tx) => {
+  await transaction(async (tx) => {
     await authorize(tx, token, PAYMENTS_MANAGE_PERMISSION);
-    const now = resolved.now();
-    assertSessionUsable(resolved.store.findById(sessionId), now);
-    const closed = resolved.store.close(sessionId, now);
-    if (closed === null) {
-      throw new ApiError(404, PAYMENT_ERROR_CODES.DISPLAY_SESSION_NOT_FOUND);
-    }
-    return presentSessionState(closed);
   });
+  const now = resolved.now();
+  assertSessionUsable(resolved.store.findById(sessionId), now);
+  const closed = resolved.store.close(sessionId, now);
+  if (closed === null) {
+    throw new ApiError(404, PAYMENT_ERROR_CODES.DISPLAY_SESSION_NOT_FOUND);
+  }
+  return presentSessionState(closed);
 }
 
 /**

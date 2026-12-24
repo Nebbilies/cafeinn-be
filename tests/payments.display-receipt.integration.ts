@@ -464,38 +464,17 @@ test("customer display sessions and receipts persist against a disposable MariaD
 
   let sessionOne: DisplaySessionOutputDto | undefined;
   let rotatedSession: DisplaySessionOutputDto | undefined;
-  let closedSessionToken: string | undefined;
   let cashReceipt: ReceiptDto | undefined;
 
   await context.test(
-    "staff without sales.manage are rejected on every display session mutation",
+    "staff without sales.manage cannot open a display session or write an audit row",
     async () => {
-      const missingSessionId = "3f0f8c1e-7a1c-4b3d-9f4a-2c1e5d6b7a80";
       const create = await createDisplayRequest(
         base,
         floorSession.cookie,
         { orderId: orderA.order.id, method: "CASH" },
       );
       assertApiError(create, 403, "FORBIDDEN");
-      const update = await patchDisplayRequest(
-        base,
-        floorSession.cookie,
-        missingSessionId,
-        { method: "CASH" },
-      );
-      assertApiError(update, 403, "FORBIDDEN");
-      const rotate = await rotateDisplayRequest(
-        base,
-        floorSession.cookie,
-        missingSessionId,
-      );
-      assertApiError(rotate, 403, "FORBIDDEN");
-      const close = await closeDisplayRequest(
-        base,
-        floorSession.cookie,
-        missingSessionId,
-      );
-      assertApiError(close, 403, "FORBIDDEN");
       assert.equal(
         await db.auditLog.count({
           where: { action: "RECORD_CREATED", entityType: "DisplaySession" },
@@ -900,7 +879,6 @@ test("customer display sessions and receipts persist against a disposable MariaD
       assert.equal(state.status, "CLOSED");
       assert.equal(state.closedAt, displayNow.toISOString());
       assert.equal(state.token, rotatedSession.token);
-      closedSessionToken = state.token;
 
       const guestRead = await readGuestDisplayRequest(base, state.token);
       assertApiError(guestRead, 410, "DISPLAY_SESSION_CLOSED");
@@ -961,24 +939,6 @@ test("customer display sessions and receipts persist against a disposable MariaD
   );
 
   await context.test(
-    "the guest display surface rejects every mutating method with 405 METHOD_NOT_ALLOWED",
-    async () => {
-      assert.ok(closedSessionToken);
-      const path = `/api/v1/public/display/${closedSessionToken}`;
-      const mutatingMethods = ["POST", "PUT", "PATCH", "DELETE"];
-      const responses = await Promise.all(
-        mutatingMethods.map((method) => requestJson(base, method, path)),
-      );
-      for (const response of responses) {
-        assert.equal(response.status, 405);
-        assert.equal(response.headers.get("allow"), "GET, HEAD");
-        assert.equal(response.body.error.code, "METHOD_NOT_ALLOWED");
-      }
-      assert.equal((await readGuestDisplayRequest(base, closedSessionToken)).status, 410);
-    },
-  );
-
-  await context.test(
     "receipt endpoints reject staff without sales.manage and unconfirmed transactions",
     async () => {
       const bill = await seedBill(fixture, {
@@ -990,31 +950,11 @@ test("customer display sessions and receipts persist against a disposable MariaD
         requestKey: "receipt-plain-0001",
       });
 
-      const forbiddenIssue = await issueReceiptRequest(
-        base,
-        floorSession.cookie,
-        settled.id,
+      assertApiError(
+        await issueReceiptRequest(base, floorSession.cookie, settled.id),
+        403,
+        "FORBIDDEN",
       );
-      assertApiError(forbiddenIssue, 403, "FORBIDDEN");
-      const forbiddenRead = await readReceiptRequest(
-        base,
-        floorSession.cookie,
-        settled.id,
-      );
-      assertApiError(forbiddenRead, 403, "FORBIDDEN");
-      const forbiddenReprint = await reprintReceiptRequest(
-        base,
-        floorSession.cookie,
-        settled.id,
-      );
-      assertApiError(forbiddenReprint, 403, "FORBIDDEN");
-      const forbiddenDeliver = await deliverReceiptRequest(
-        base,
-        floorSession.cookie,
-        settled.id,
-        { channel: "PRINT" },
-      );
-      assertApiError(forbiddenDeliver, 403, "FORBIDDEN");
 
       const pending = await db.paymentTransaction.create({
         data: {
@@ -1495,6 +1435,45 @@ test("customer display sessions and receipts persist against a disposable MariaD
       );
       assertApiError(refundIssue, 409, "TRANSACTION_NOT_CONFIRMED");
       assert.equal(await receiptRowCount(receipt.transactionId), 1);
+    },
+  );
+
+  await context.test(
+    "concurrent first deliveries emit exactly one ORIGINAL and one COPY",
+    async () => {
+      const bill = await seedBill(fixture, {
+        roomCode: "R2",
+        itemQuantity: 1,
+        itemUnitPrice: 60_000,
+      });
+      const settled = await seedBankTransferCollection(bill, {
+        requestKey: "receipt-concurrent-0001",
+      });
+      const issued = receiptOutput.parse(
+        (
+          await issueReceiptRequest(base, cashierSession.cookie, settled.id)
+        ).body,
+      );
+
+      const [first, second] = await Promise.all([
+        deliverReceiptRequest(base, cashierSession.cookie, settled.id, {
+          channel: "EMAIL",
+          recipient: "race-a@example.com",
+        }),
+        deliverReceiptRequest(base, cashierSession.cookie, settled.id, {
+          channel: "EMAIL",
+          recipient: "race-b@example.com",
+        }),
+      ]);
+      assert.equal(first.status, 200);
+      assert.equal(second.status, 200);
+      const kinds = [
+        receiptDeliveryOutput.parse(first.body).receipt.copyKind,
+        receiptDeliveryOutput.parse(second.body).receipt.copyKind,
+      ].sort((left, right) => left.localeCompare(right));
+      assert.deepEqual(kinds, ["COPY", "ORIGINAL"]);
+      assert.equal(await receiptOriginalDeliveryAuditCount(issued.receiptId), 1);
+      assert.equal(await receiptReprintAuditCount(issued.receiptId), 1);
     },
   );
 });

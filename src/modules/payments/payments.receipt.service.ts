@@ -524,15 +524,36 @@ function sendReceiptToPrinter(
   return dispatchDelivery(() => printer(receipt));
 }
 
+const receiptDeliveryLocks = new Map<number, Promise<void>>();
+
 /**
- * Deliver an existing receipt over email or to the print dispatcher. The
- * document is loaded and rendered inside a `RepeatableRead` snapshot, then the
- * side effect runs outside the transaction so a failed send never removes or
- * mutates the persisted receipt and remains retryable. The first successful
- * delivery records the original delivery audit; later or explicit copy
- * deliveries render a COPY and write a `RECEIPT_REPRINTED` audit row.
+ * Serialize deliveries for one payment transaction so concurrent first
+ * deliveries cannot both observe no prior original delivery and emit two
+ * `ORIGINAL` documents.
  */
-export async function deliverReceipt(
+async function withReceiptDeliveryLock<T>(
+  transactionId: number,
+  work: () => Promise<T>,
+): Promise<T> {
+  const previous = receiptDeliveryLocks.get(transactionId) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.then(() => current);
+  receiptDeliveryLocks.set(transactionId, tail);
+  await previous;
+  try {
+    return await work();
+  } finally {
+    release();
+    if (receiptDeliveryLocks.get(transactionId) === tail) {
+      receiptDeliveryLocks.delete(transactionId);
+    }
+  }
+}
+
+async function runReceiptDelivery(
   token: string,
   transactionId: number,
   input: ReceiptDeliveryInput,
@@ -591,4 +612,23 @@ export async function deliverReceipt(
     retryable: false,
     receipt,
   };
+}
+
+/**
+ * Deliver an existing receipt over email or to the print dispatcher. Calls for
+ * the same transaction are serialized so concurrent first deliveries cannot
+ * emit two `ORIGINAL` documents. The document is loaded inside a
+ * `RepeatableRead` snapshot, then the side effect runs outside the transaction
+ * so a failed send never removes or mutates the persisted receipt and remains
+ * retryable.
+ */
+export function deliverReceipt(
+  token: string,
+  transactionId: number,
+  input: ReceiptDeliveryInput,
+  deps?: ReceiptServiceDeps,
+): Promise<ReceiptDeliveryResultDto> {
+  return withReceiptDeliveryLock(transactionId, () =>
+    runReceiptDelivery(token, transactionId, input, deps),
+  );
 }

@@ -474,21 +474,23 @@ const receiptDeliveryCopyKind = {
   copyKind: receiptCopyKind.optional(),
 } as const;
 
-const printReceiptDeliveryInput = z.strictObject({
-  channel: z.literal("PRINT"),
-  ...receiptDeliveryCopyKind,
-});
+export function buildReceiptDeliveryInput<TEmail extends z.ZodType>(
+  emailSchema: TEmail,
+) {
+  return z.discriminatedUnion("channel", [
+    z.strictObject({
+      channel: z.literal("PRINT"),
+      ...receiptDeliveryCopyKind,
+    }),
+    z.strictObject({
+      channel: z.literal("EMAIL"),
+      recipient: emailSchema,
+      ...receiptDeliveryCopyKind,
+    }),
+  ]);
+}
 
-const emailReceiptDeliveryInput = z.strictObject({
-  channel: z.literal("EMAIL"),
-  recipient: receiptEmail,
-  ...receiptDeliveryCopyKind,
-});
-
-export const receiptDeliveryInput = z.discriminatedUnion("channel", [
-  printReceiptDeliveryInput,
-  emailReceiptDeliveryInput,
-]);
+export const receiptDeliveryInput = buildReceiptDeliveryInput(receiptEmail);
 
 export const receiptDeliveryOutput = z.strictObject({
   receiptId: id,

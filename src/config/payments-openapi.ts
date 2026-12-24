@@ -1,4 +1,3 @@
-import { z } from "zod";
 import { MAX_SIGNED_INT } from "../common/constants/database-limits.constants.ts";
 import { paginationParameters } from "../common/pagination.ts";
 import {
@@ -9,6 +8,7 @@ import {
 import { sePayWebhookRequestSchema } from "../modules/payments/payment-webhook.ts";
 import {
   bankTransferReturnOutput,
+  buildReceiptDeliveryInput,
   cashCollectionInput,
   cashCollectionOutput,
   createDisplaySessionInput,
@@ -19,7 +19,6 @@ import {
   paymentWebhookOutput,
   qrIntentInput,
   qrIntentOutput,
-  receiptCopyKind,
   receiptDeliveryOutput,
   receiptEmailValue,
   receiptOutput,
@@ -119,18 +118,8 @@ const MANAGED_FORBIDDEN_DESCRIPTION =
   `ORIGIN_REJECTED on a foreign origin, or FORBIDDEN without ${PAYMENTS_MANAGE_PERMISSION}.`;
 const INTERNAL_ERROR_DESCRIPTION = "INTERNAL_ERROR. Details are withheld.";
 
-/** OpenAPI-safe delivery input mirroring the shared schema without the email transform. */
-const receiptDeliveryInputOpenApi = z.discriminatedUnion("channel", [
-  z.strictObject({
-    channel: z.literal("PRINT"),
-    copyKind: receiptCopyKind.optional(),
-  }),
-  z.strictObject({
-    channel: z.literal("EMAIL"),
-    recipient: receiptEmailValue,
-    copyKind: receiptCopyKind.optional(),
-  }),
-]);
+/** OpenAPI-safe delivery input built from the shared schema without the email transform. */
+const receiptDeliveryInputOpenApi = buildReceiptDeliveryInput(receiptEmailValue);
 
 export const paymentPaths = {
   [paymentSourcesPath]: {

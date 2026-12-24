@@ -7,6 +7,11 @@ import {
   PAYMENT_ERROR_CODES,
 } from "../src/modules/payments/payments.constants.ts";
 import {
+  closeDisplaySession,
+  rotateDisplaySessionToken,
+  updateDisplaySession,
+} from "../src/modules/payments/payments.display.service.ts";
+import {
   createInMemoryDisplaySessionStore,
   generateDisplaySessionId,
   generateDisplaySessionToken,
@@ -580,4 +585,85 @@ test("OpenAPI documents all customer display and receipt operations with securit
   assert.match(allowHeader.description ?? "", /Allowed HTTP methods/);
   assert.equal(allowHeader.schema?.type, "string");
   assert.equal(allowHeader.schema?.example, "GET, HEAD");
+});
+
+function installDeferredOrderSnapshotStub(baseAuth: object) {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let started!: () => void;
+  const waitForStart = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  installTransactionStub({
+    ...baseAuth,
+    order: {
+      findUnique: async () => {
+        started();
+        await gate;
+        return {
+          id: 7,
+          status: "OPEN",
+          serviceType: "DINE_IN",
+          createdAt: FIXED_NOW,
+          updatedAt: FIXED_NOW,
+          orderItems: [],
+          eventSurcharges: [],
+          roomRentals: [],
+        };
+      },
+    },
+    paymentAllocation: { aggregate: async () => ({ _sum: { amount: 0 } }) },
+    paymentTransaction: { findFirst: async () => null },
+  });
+  return { waitForStart, release };
+}
+
+test("concurrent close blocks in-flight display update and token rotation", async (context) => {
+  context.after(disconnectDatabase);
+  const store = createInMemoryDisplaySessionStore();
+  const baseAuth = fakeAuthTx(staff(["sales.manage"])).tx;
+  const deps = { store, now: () => FIXED_NOW };
+
+  const updateGate = installDeferredOrderSnapshotStub(baseAuth);
+  const first = store.create(displaySessionRecord());
+  const updatePromise = updateDisplaySession(
+    "staff-token",
+    first.sessionId,
+    { method: "BANK_TRANSFER" },
+    deps,
+  );
+  await updateGate.waitForStart;
+  await closeDisplaySession("staff-token", first.sessionId, deps);
+  updateGate.release();
+  await assert.rejects(updatePromise, {
+    status: 410,
+    code: PAYMENT_ERROR_CODES.DISPLAY_SESSION_CLOSED,
+  });
+  assert.equal(store.findById(first.sessionId)?.status, "CLOSED");
+  assert.equal(store.findById(first.sessionId)?.method, "CASH");
+
+  const rotateGate = installDeferredOrderSnapshotStub(baseAuth);
+  const second = store.create(
+    displaySessionRecord({
+      sessionId: generateDisplaySessionId(),
+      token: generateDisplaySessionToken(),
+    }),
+  );
+  const originalToken = second.token;
+  const rotatePromise = rotateDisplaySessionToken(
+    "staff-token",
+    second.sessionId,
+    deps,
+  );
+  await rotateGate.waitForStart;
+  await closeDisplaySession("staff-token", second.sessionId, deps);
+  rotateGate.release();
+  await assert.rejects(rotatePromise, {
+    status: 410,
+    code: PAYMENT_ERROR_CODES.DISPLAY_SESSION_CLOSED,
+  });
+  assert.equal(store.findById(second.sessionId)?.status, "CLOSED");
+  assert.equal(store.findById(second.sessionId)?.token, originalToken);
 });
