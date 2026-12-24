@@ -592,23 +592,46 @@ test("approval refuses when a collection commits after the request locked the or
 });
 
 test("two concurrent requests cannot reserve more than the uncollected due", async (context) => {
-  const { base: seeded } = await seedAdjustmentContext();
-  const { surcharge } = await seedSurchargeOrder(seeded, 30_000);
+  const { base: seeded, staff } = await seedAdjustmentContext();
+  const { order, surcharge } = await seedSurchargeOrder(seeded, 30_000);
+  const salesRole = await db.role.findUniqueOrThrow({
+    where: { name: "SALES_STAFF" },
+  });
+  const secondRequesterUsername = "refund-cashier-2";
+  await db.employee.create({
+    data: {
+      fullName: "Second Refund Cashier",
+      email: "refund-cashier-2@cafeinn.test",
+      username: secondRequesterUsername,
+      passwordHash: staff.cashier.passwordHash,
+      status: "ACTIVE",
+      employeeRoles: { create: [{ roleId: salesRole.id }] },
+    },
+  });
   const server = await serve(createApp(), context);
   const firstCashier = await login(server, "refund-cashier", REFUND_STAFF_PASSWORD);
-  const secondCashier = await login(server, "refund-cashier", REFUND_STAFF_PASSWORD);
+  const secondCashier = await login(server, secondRequesterUsername, REFUND_STAFF_PASSWORD);
 
   const firstLocked = createGate();
+  const secondAtOrderLock = createGate();
   const releaseFirst = createGate();
-  const probe = armRowLockAfter("event_surcharges", surcharge.id, async () => {
+  const surchargeProbe = armRowLockAfter("event_surcharges", surcharge.id, async () => {
     firstLocked.open();
     await releaseFirst.promise;
   });
+  const orderProbe = createRowLockProbe("orders", order.id, {
+    timing: "before",
+    onHit: (hit) => {
+      if (hit === 2) secondAtOrderLock.open();
+    },
+  });
+  const combinedArm = (tx: Parameters<typeof surchargeProbe.arm>[0]) =>
+    orderProbe.arm(surchargeProbe.arm(tx));
 
   let firstWorker: Promise<unknown> | undefined;
   let secondWorker: Promise<unknown> | undefined;
   try {
-    await withArmedTransactions(probe.arm, async () => {
+    await withArmedTransactions(combinedArm, async () => {
       firstWorker = requestChargeAdjustment(firstCashier.token, {
         eventSurchargeId: surcharge.id,
         reductionAmount: 20_000,
@@ -622,6 +645,7 @@ test("two concurrent requests cannot reserve more than the uncollected due", asy
         reason: "Concurrent waiver B",
         requestKey: "concurrent-adjust-b",
       });
+      await waitForLockPoint(secondAtOrderLock.promise, secondWorker, "request B");
       releaseFirst.open();
       await firstWorker;
       await assert.rejects(
@@ -636,7 +660,8 @@ test("two concurrent requests cannot reserve more than the uncollected due", asy
     await Promise.allSettled([firstWorker, secondWorker]);
   }
 
-  assert.ok(probe.hits.count >= 2);
+  assert.ok(orderProbe.hits.count >= 2);
+  assert.ok(surchargeProbe.hits.count >= 2);
   const rows = await db.chargeAdjustmentRequest.findMany({
     where: { eventSurchargeId: surcharge.id },
   });

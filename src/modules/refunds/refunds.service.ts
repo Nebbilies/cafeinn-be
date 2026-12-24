@@ -39,7 +39,10 @@ import {
   type OrderItemState,
   type StoredItemCancellation,
 } from "./refunds.repository.ts";
-import { presentCreatedRefundSummary } from "./refunds.requests.service.ts";
+import {
+  presentCreatedRefundSummary,
+  sumClaimedReturnedQuantities,
+} from "./refunds.requests.service.ts";
 import type {
   CreatedRefundSummaryDto,
   ItemCancellationInput,
@@ -166,6 +169,7 @@ async function createExcessRefundRequests(
     cancellationId: number;
     orderId: number;
     orderItemId: number;
+    itemQuantity: number;
     cancelledQuantity: number;
     reason: string;
     excess: number;
@@ -173,6 +177,15 @@ async function createExcessRefundRequests(
   },
 ): Promise<CreatedRefundSummaryDto[]> {
   if (params.excess <= 0) return [];
+  const claimed = await sumClaimedReturnedQuantities(tx, params.orderId);
+  const availableToReturn = Math.max(
+    0,
+    params.itemQuantity - (claimed.get(params.orderItemId) ?? 0),
+  );
+  const returnableQuantity = Math.min(
+    params.cancelledQuantity,
+    availableToReturn,
+  );
   const created: CreatedRefundSummaryDto[] = [];
   let remaining = params.excess;
   for (const balance of params.balances) {
@@ -182,8 +195,8 @@ async function createExcessRefundRequests(
     }
     const chunk = Math.min(remaining, balance.refundableAmount);
     const returnedItems: ReturnedItem[] =
-      created.length === 0
-        ? [{ orderItemId: params.orderItemId, quantity: params.cancelledQuantity }]
+      created.length === 0 && returnableQuantity > 0
+        ? [{ orderItemId: params.orderItemId, quantity: returnableQuantity }]
         : [];
     const requestFingerprint = hashFingerprint({
       source: "ITEM_CANCELLATION",
@@ -283,6 +296,7 @@ async function persistItemCancellation(
     cancellationId: cancellation.id,
     orderId,
     orderItemId: item.id,
+    itemQuantity: item.quantity,
     cancelledQuantity: input.quantity,
     reason: input.reason,
     excess,

@@ -25,6 +25,7 @@ import {
 } from "./refunds.constants.ts";
 import {
   createRefundRequest,
+  findActiveOrderRefundReturnedItems,
   findOrderItemsByIds,
   findRefundRequestByRequestKey,
   findRefundRequestDetailById,
@@ -137,6 +138,30 @@ export function presentRefundRequest(
   };
 }
 
+/**
+ * Sum returned item quantities already claimed by completed or active
+ * (`PENDING_APPROVAL`, `APPROVED`, `FAILED`) refund requests across every
+ * `ORDER_ITEMS` allocation of one order. Callers hold the order lock.
+ */
+export async function sumClaimedReturnedQuantities(
+  tx: Transaction,
+  orderId: number,
+): Promise<Map<number, number>> {
+  const rawPayloads = await findActiveOrderRefundReturnedItems(tx, orderId);
+  const claimed = new Map<number, number>();
+  for (const raw of rawPayloads) {
+    const items = parseStoredReturnedItems(raw);
+    if (items === null) continue;
+    for (const item of items) {
+      claimed.set(
+        item.orderItemId,
+        (claimed.get(item.orderItemId) ?? 0) + item.quantity,
+      );
+    }
+  }
+  return claimed;
+}
+
 async function validateReturnedItemsForAllocation(
   tx: Transaction,
   balance: RefundBalanceBreakdown,
@@ -155,16 +180,27 @@ async function validateReturnedItemsForAllocation(
     balance.originalOrderId,
     returnedItems.map((item) => item.orderItemId),
   );
+  const claimedQuantities = await sumClaimedReturnedQuantities(
+    tx,
+    balance.originalOrderId,
+  );
   const maxQuantities = new Map(
     orderItems.map((item) => [item.id, item.quantity] as const),
   );
   for (const returnedItem of returnedItems) {
     const maxQuantity = maxQuantities.get(returnedItem.orderItemId);
-    if (maxQuantity === undefined || returnedItem.quantity > maxQuantity) {
+    const availableQuantity =
+      maxQuantity === undefined
+        ? undefined
+        : maxQuantity - (claimedQuantities.get(returnedItem.orderItemId) ?? 0);
+    if (
+      availableQuantity === undefined ||
+      returnedItem.quantity > availableQuantity
+    ) {
       throw new ApiError(
         400,
         "INVALID_INPUT",
-        "Each returned item must belong to the allocation's order and must not exceed its ordered quantity.",
+        "Each returned item must belong to the allocation's order and must not exceed its remaining unreturned quantity.",
       );
     }
   }

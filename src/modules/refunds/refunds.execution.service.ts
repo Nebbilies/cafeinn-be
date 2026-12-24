@@ -204,6 +204,65 @@ function finalizeOutcomeParams(
  *   and sets the request `FAILED` while keeping the reservation intact until an
  *   approver explicitly rejects it via `POST /api/v1/refunds/:id/reject`.
  */
+async function replayReconciledRefundRequest(
+  tx: Transaction,
+  id: number,
+  lockedStatus: string,
+  refundTx: RefundTransactionRow,
+  outcome: ReconcileRefundInput["outcome"],
+): Promise<RefundExecutionOutput> {
+  if (outcome === "FAILED" && lockedStatus === "REJECTED") {
+    throw new ApiError(
+      409,
+      "REFUND_DECISION_FINAL",
+      "Refund request was already rejected after failure.",
+    );
+  }
+  const expectedStatus = outcome === "SUCCEEDED" ? "COMPLETED" : "FAILED";
+  if (lockedStatus !== expectedStatus) {
+    throw new ApiError(
+      409,
+      "PAYMENT_NOT_RECONCILABLE",
+      "Refund request state does not match its payment transaction.",
+    );
+  }
+  const existingDetail = await findRefundRequestDetailById(tx, id);
+  if (existingDetail === null) {
+    throw new ApiError(404, "REFUND_REQUEST_NOT_FOUND");
+  }
+  return buildExecutionOutput(tx, existingDetail, refundTx, true);
+}
+
+async function auditRefundReconciliationOutcome(
+  tx: Transaction,
+  actorId: number,
+  detail: RefundRequestDetailRow,
+  refundTx: RefundTransactionRow,
+  input: ReconcileRefundInput,
+): Promise<void> {
+  if (input.outcome === "SUCCEEDED") {
+    await writeRefundCompletedAudit(tx, {
+      request: detail,
+      refundTransaction: refundTx,
+      actorEmployeeId: actorId,
+    });
+    return;
+  }
+  await audit(tx, {
+    action: "RECORD_UPDATED",
+    entityType: REFUND_REQUEST_ENTITY_TYPE,
+    entityKey: { id: detail.id },
+    employeeId: actorId,
+    details: {
+      refundRequestId: detail.id,
+      transactionId: refundTx.id,
+      reason: input.reason,
+      before: { status: "APPROVED" },
+      after: { status: "FAILED" },
+    },
+  });
+}
+
 export function reconcileRefundRequest(
   token: string,
   id: number,
@@ -239,26 +298,13 @@ export function reconcileRefundRequest(
       );
     }
     if (!finalized) {
-      if (input.outcome === "FAILED" && lockedRequest.status === "REJECTED") {
-        throw new ApiError(
-          409,
-          "REFUND_DECISION_FINAL",
-          "Refund request was already rejected after failure.",
-        );
-      }
-      const expectedStatus = input.outcome === "SUCCEEDED" ? "COMPLETED" : "FAILED";
-      if (lockedRequest.status !== expectedStatus) {
-        throw new ApiError(
-          409,
-          "PAYMENT_NOT_RECONCILABLE",
-          "Refund request state does not match its payment transaction.",
-        );
-      }
-      const existingDetail = await findRefundRequestDetailById(tx, id);
-      if (existingDetail === null) {
-        throw new ApiError(404, "REFUND_REQUEST_NOT_FOUND");
-      }
-      return buildExecutionOutput(tx, existingDetail, refundTx, true);
+      return replayReconciledRefundRequest(
+        tx,
+        id,
+        lockedRequest.status,
+        refundTx,
+        input.outcome,
+      );
     }
     if (lockedRequest.status !== "APPROVED") {
       throw new ApiError(
@@ -269,27 +315,7 @@ export function reconcileRefundRequest(
     }
     const targetStatus = input.outcome === "SUCCEEDED" ? "COMPLETED" : "FAILED";
     const detail = await markRefundRequestStatus(tx, id, targetStatus);
-    if (input.outcome === "SUCCEEDED") {
-      await writeRefundCompletedAudit(tx, {
-        request: detail,
-        refundTransaction: refundTx,
-        actorEmployeeId: actor.id,
-      });
-    } else {
-      await audit(tx, {
-        action: "RECORD_UPDATED",
-        entityType: REFUND_REQUEST_ENTITY_TYPE,
-        entityKey: { id },
-        employeeId: actor.id,
-        details: {
-          refundRequestId: id,
-          transactionId: refundTx.id,
-          reason: input.reason,
-          before: { status: "APPROVED" },
-          after: { status: "FAILED" },
-        },
-      });
-    }
+    await auditRefundReconciliationOutcome(tx, actor.id, detail, refundTx, input);
     return buildExecutionOutput(tx, detail, refundTx, false);
   });
 }

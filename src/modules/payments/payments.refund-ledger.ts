@@ -314,6 +314,65 @@ function assertMatchingExecutionReplayKey(
   }
 }
 
+async function replayLinkedRefundTransaction(
+  tx: Transaction,
+  refundTransactionId: number,
+  input: CreateRefundTransactionInput,
+): Promise<CreateRefundTransactionResult> {
+  const existing = await findRefundTransactionById(tx, refundTransactionId);
+  if (existing?.kind !== "REFUND") {
+    throw new ApiError(
+      409,
+      "PAYMENT_NOT_RECONCILABLE",
+      "Refund request is linked to an invalid payment transaction.",
+    );
+  }
+  assertMatchingExecutionReplayKey(existing, input);
+  return { transaction: existing, created: false };
+}
+
+function assertRefundRequestExecutable(
+  locked: LockedAllocationForRefund,
+  request: { status: string; amount: number },
+  input: CreateRefundTransactionInput,
+): number {
+  if (locked.shift === null) {
+    throw new ApiError(409, "SHIFT_NOT_OPEN");
+  }
+  const openShiftId = locked.shift.id;
+  if (
+    input.receivedInShiftId !== undefined &&
+    input.receivedInShiftId !== openShiftId
+  ) {
+    throw new ApiError(409, "SHIFT_NOT_OPEN");
+  }
+  if (request.status !== "APPROVED") {
+    throw new ApiError(409, "REFUND_NOT_APPROVED");
+  }
+  if (request.amount <= 0) {
+    throw new ApiError(400, "INVALID_INPUT", "Refund amount must be positive.");
+  }
+  const { balance } = locked;
+  if (!balance.isRefundableCollection) {
+    throw new ApiError(
+      409,
+      "TRANSACTION_NOT_CONFIRMED",
+      "Refunds require a succeeded collection transaction.",
+    );
+  }
+  if (
+    balance.completedRefundAmount + balance.reservedRefundAmount >
+    balance.allocationAmount
+  ) {
+    throw new ApiError(
+      409,
+      "REFUND_EXCEEDS_BALANCE",
+      "Refund amount exceeds the allocation's refundable balance.",
+    );
+  }
+  return openShiftId;
+}
+
 /**
  * Create at most one `REFUND` `PaymentTransaction` (`cashTendered = null`) linked
  * uniquely to a `RefundRequest`, always using the original collection's method:
@@ -351,54 +410,10 @@ export async function createRefundTransactionForRequest(
     throw new ApiError(404, "REFUND_REQUEST_NOT_FOUND");
   }
   if (request.refundTransactionId !== null) {
-    const existing = await findRefundTransactionById(
-      tx,
-      request.refundTransactionId,
-    );
-    if (existing?.kind !== "REFUND") {
-      throw new ApiError(
-        409,
-        "PAYMENT_NOT_RECONCILABLE",
-        "Refund request is linked to an invalid payment transaction.",
-      );
-    }
-    assertMatchingExecutionReplayKey(existing, input);
-    return { transaction: existing, created: false };
+    return replayLinkedRefundTransaction(tx, request.refundTransactionId, input);
   }
-  if (locked.shift === null) {
-    throw new ApiError(409, "SHIFT_NOT_OPEN");
-  }
-  const openShiftId = locked.shift.id;
-  if (
-    input.receivedInShiftId !== undefined &&
-    input.receivedInShiftId !== openShiftId
-  ) {
-    throw new ApiError(409, "SHIFT_NOT_OPEN");
-  }
-  if (request.status !== "APPROVED") {
-    throw new ApiError(409, "REFUND_NOT_APPROVED");
-  }
-  if (request.amount <= 0) {
-    throw new ApiError(400, "INVALID_INPUT", "Refund amount must be positive.");
-  }
+  const openShiftId = assertRefundRequestExecutable(locked, request, input);
   const { balance } = locked;
-  if (!balance.isRefundableCollection) {
-    throw new ApiError(
-      409,
-      "TRANSACTION_NOT_CONFIRMED",
-      "Refunds require a succeeded collection transaction.",
-    );
-  }
-  if (
-    balance.completedRefundAmount + balance.reservedRefundAmount >
-    balance.allocationAmount
-  ) {
-    throw new ApiError(
-      409,
-      "REFUND_EXCEEDS_BALANCE",
-      "Refund amount exceeds the allocation's refundable balance.",
-    );
-  }
   const status: TransactionStatus =
     balance.paymentMethod === "CASH" ? "SUCCEEDED" : "PENDING";
   try {
@@ -424,6 +439,49 @@ export async function createRefundTransactionForRequest(
     }
     throw error;
   }
+}
+
+async function replayFinalizedBankRefund(
+  tx: Transaction,
+  payment: { id: number; bankReference: string | null },
+  normalizedRef: string | undefined,
+): Promise<FinalizePendingBankRefundResult> {
+  if (
+    normalizedRef !== undefined &&
+    payment.bankReference !== normalizedRef
+  ) {
+    throw new ApiError(
+      409,
+      "PAYMENT_NOT_RECONCILABLE",
+      "Refund transaction is already finalized with a different bank reference.",
+    );
+  }
+  const existing = await findRefundTransactionById(tx, payment.id);
+  if (existing === null) {
+    throw new ApiError(404, "PAYMENT_TRANSACTION_NOT_FOUND");
+  }
+  return { transaction: existing, finalized: false };
+}
+
+function resolveSucceededRefundShiftId(
+  input: Extract<FinalizePendingBankRefundInput, { outcome: "SUCCEEDED" }>,
+  paymentShiftId: number | null,
+  openShiftId: number | null,
+  normalizedRef: string | undefined,
+): number {
+  if (normalizedRef === undefined) {
+    throw new ApiError(
+      400,
+      "INVALID_INPUT",
+      "Bank reference is required to complete a bank-transfer refund.",
+    );
+  }
+  const shiftId =
+    input.receivedInShiftId ?? paymentShiftId ?? openShiftId ?? null;
+  if (shiftId === null) {
+    throw new ApiError(409, "SHIFT_NOT_OPEN");
+  }
+  return shiftId;
 }
 
 /**
@@ -456,21 +514,7 @@ export async function finalizePendingBankRefundTransaction(
       ? undefined
       : normalizeBankReference(input.bankReference);
   if (payment.status === input.outcome) {
-    if (
-      normalizedRef !== undefined &&
-      payment.bankReference !== normalizedRef
-    ) {
-      throw new ApiError(
-        409,
-        "PAYMENT_NOT_RECONCILABLE",
-        "Refund transaction is already finalized with a different bank reference.",
-      );
-    }
-    const existing = await findRefundTransactionById(tx, payment.id);
-    if (existing === null) {
-      throw new ApiError(404, "PAYMENT_TRANSACTION_NOT_FOUND");
-    }
-    return { transaction: existing, finalized: false };
+    return replayFinalizedBankRefund(tx, payment, normalizedRef);
   }
   if (payment.status !== "PENDING") {
     throw new ApiError(
@@ -479,25 +523,15 @@ export async function finalizePendingBankRefundTransaction(
       "Only pending bank-transfer refund transactions can be finalized.",
     );
   }
-  let receivedInShiftId: number | undefined;
-  if (input.outcome === "SUCCEEDED") {
-    if (normalizedRef === undefined) {
-      throw new ApiError(
-        400,
-        "INVALID_INPUT",
-        "Bank reference is required to complete a bank-transfer refund.",
-      );
-    }
-    const shiftId =
-      input.receivedInShiftId ??
-      payment.receivedInShiftId ??
-      locks.shift?.id ??
-      null;
-    if (shiftId === null) {
-      throw new ApiError(409, "SHIFT_NOT_OPEN");
-    }
-    receivedInShiftId = shiftId;
-  }
+  const receivedInShiftId =
+    input.outcome === "SUCCEEDED"
+      ? resolveSucceededRefundShiftId(
+          input,
+          payment.receivedInShiftId,
+          locks.shift?.id ?? null,
+          normalizedRef,
+        )
+      : undefined;
   if (normalizedRef !== undefined) {
     await assertBankReferenceAvailable(tx, normalizedRef, payment.id);
   }

@@ -1521,7 +1521,7 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
     const allocId = bankCollection.paymentAllocations[0]!.id;
 
     // 1. Create and approve first bank-transfer refund (will succeed after handover).
-    const todayVietnam = new Date(Date.now() + 7 * 3600_000).toISOString().slice(0, 10);
+    const todayVietnam = new Date(Date.now() + 7 * 3_600_000).toISOString().slice(0, 10);
     const range = vietnamDateRange(todayVietnam, todayVietnam);
     const baselineDeductions = await collectRevenueDeductions(
       db,
@@ -1680,8 +1680,8 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
     assert.equal(matchedDeduction.amount, 50_000);
 
     // Verify collection-refunds report includes our completed refund cleanly with COMPLETE status.
-    const fromIso = new Date(Date.now() - 2 * 3600_000).toISOString();
-    const toIso = new Date(Date.parse(nowIso) + 2 * 3600_000).toISOString();
+    const fromIso = new Date(Date.now() - 2 * 3_600_000).toISOString();
+    const toIso = new Date(Date.parse(nowIso) + 2 * 3_600_000).toISOString();
     const reportRes = await requestJson(
       server,
       "GET",
@@ -1924,5 +1924,67 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
       ],
     );
     assert.equal(refundA.id, refundB.id);
+  });
+
+  await context.test("cumulative returnedItems quantities cannot exceed ordered quantity across partial refund requests", async () => {
+    const { order, line } = await seedOrderLine(db, {
+      shiftId: base.shift.id,
+      menuItemId: base.menuItem.id,
+      quantity: 1,
+      unitPrice: 30_000,
+    });
+    const collection = await seedCollection(db, {
+      shiftId: base.shift.id,
+      amount: 30_000,
+      allocations: [{ orderId: order.id, amount: 30_000 }],
+    });
+    const allocationId = collection.paymentAllocations[0]!.id;
+
+    // First 15,000 VND request claims the single ordered unit.
+    const first = await requestJson(server, "POST", refundsPath, requester.cookie, {
+      allocationId,
+      amount: 15_000,
+      reason: "Partial refund claiming returned item",
+      returnedItems: [{ orderItemId: line.id, quantity: 1 }],
+    });
+    assert.equal(first.status, 201);
+    const firstDto = createRefundRequestOutput.parse(first.body);
+
+    // Second 15,000 VND request trying to claim the same unit again is refused.
+    const overReturn = await requestJson(server, "POST", refundsPath, requester.cookie, {
+      allocationId,
+      amount: 15_000,
+      reason: "Second partial refund attempting duplicate unit return",
+      returnedItems: [{ orderItemId: line.id, quantity: 1 }],
+    });
+    assert.equal(overReturn.status, 400);
+    assert.equal(overReturn.body.error.code, "INVALID_INPUT");
+
+    // Monetary-only refund with no returned units still succeeds.
+    const monetaryOnly = await requestJson(server, "POST", refundsPath, requester.cookie, {
+      allocationId,
+      amount: 15_000,
+      reason: "Goodwill price adjustment without unit return",
+      returnedItems: [],
+    });
+    assert.equal(monetaryOnly.status, 201);
+
+    // Rejecting the first request releases both its monetary hold and its returned-unit claim.
+    const rejectFirst = await requestJson(
+      server,
+      "POST",
+      refundRejectPath(firstDto.id),
+      approver.cookie,
+      { approvalBasis: "Re-entering with corrected amount" },
+    );
+    assert.equal(rejectFirst.status, 200);
+
+    const reclaimed = await requestJson(server, "POST", refundsPath, requester.cookie, {
+      allocationId,
+      amount: 15_000,
+      reason: "Re-submitted partial refund claiming returned item",
+      returnedItems: [{ orderItemId: line.id, quantity: 1 }],
+    });
+    assert.equal(reclaimed.status, 201);
   });
 });

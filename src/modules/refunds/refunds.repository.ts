@@ -283,6 +283,24 @@ export function findOrderItemsByIds(
   });
 }
 
+/**
+ * Read `returnedItems` payloads from every non-rejected refund request across
+ * all `ORDER_ITEMS` allocations of one order. Callers hold the order lock.
+ */
+export async function findActiveOrderRefundReturnedItems(
+  tx: Transaction,
+  orderId: number,
+): Promise<unknown[]> {
+  const rows = await tx.refundRequest.findMany({
+    where: {
+      status: { in: ["PENDING_APPROVAL", "APPROVED", "FAILED", "COMPLETED"] },
+      allocation: { orderId },
+    },
+    select: { returnedItems: true },
+  });
+  return rows.map((row) => row.returnedItems);
+}
+
 export function findRefundRequestByRequestKey(
   tx: Transaction,
   requestKey: string,
