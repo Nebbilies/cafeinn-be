@@ -814,57 +814,19 @@ test("readReceipt serves persisted snapshot and deliverReceipt preserves post-di
   installTransactionStub({
     ...baseAuth,
     paymentTransaction: {
-      findUnique: async () => ({
-        id: 91,
-        kind: "COLLECTION",
-        method: "CASH",
-        status: "SUCCEEDED",
-        amount: 45_000,
-        cashTendered: 50_000,
-        transferContent: null,
-        bankReference: null,
-        targetOrderId: 7,
-        createdAt: FIXED_NOW,
-        receipt: {
-          id: 11,
-          transactionId: 91,
-          snapshot,
-          originalDeliveryState: deliveryState,
-          createdAt: FIXED_NOW,
-        },
-        paymentAllocations: [
-          {
-            id: 1,
-            amount: 45_000,
-            orderId: 7,
-            eventSurchargeId: null,
-            roomRentalId: null,
-            order: {
-              id: 7,
-              orderItems: [
-                {
-                  id: 1,
-                  quantity: 1,
-                  cancelledQuantity: 0,
-                  unitPrice: 45_000,
-                  menuItem: { name: "Renamed Espresso" },
-                },
-                {
-                  id: 2,
-                  quantity: 1,
-                  cancelledQuantity: 0,
-                  unitPrice: 30_000,
-                  menuItem: { name: "Later Appended Cake" },
-                },
-              ],
-            },
-            eventSurcharge: null,
-            roomRental: null,
-          },
-        ],
-      }),
+      findUnique: async () => {
+        throw new Error("Should not reload live order items when receipt snapshot exists.");
+      },
     },
     receipt: {
+      findUnique: async () => ({
+        id: 11,
+        transactionId: 91,
+        snapshot,
+        originalDeliveryState: deliveryState,
+        createdAt: FIXED_NOW,
+        transaction: { amount: 45_000 },
+      }),
       updateMany: async ({
         where,
         data,

@@ -21,9 +21,11 @@ import {
 import {
   claimOriginalReceiptDelivery,
   createReceiptRow,
+  findPersistedReceipt,
   findReceiptWithSources,
   markOriginalReceiptDelivered,
   releaseOriginalReceiptDeliveryClaim,
+  type PersistedReceiptRow,
   type ReceiptSourceAllocation,
   type ReceiptSourceRow,
 } from "./payments.receipt.repository.ts";
@@ -425,14 +427,33 @@ async function createReceiptOrConflict(
   }
 }
 
+async function renderPersistedReceipt(
+  tx: Transaction,
+  persisted: PersistedReceiptRow,
+  copyKind: ReceiptCopyKind,
+): Promise<ReceiptDto> {
+  if (persisted.snapshot !== null) {
+    return assembleReceiptDto(
+      persisted.id,
+      persisted.transactionId,
+      persisted.createdAt,
+      receiptSnapshotSchema.parse(persisted.snapshot),
+      copyKind,
+    );
+  }
+  const row = await findReceiptWithSources(tx, persisted.transactionId);
+  if (!row?.receipt) throw receiptNotFound();
+  return renderReceipt(row, copyKind);
+}
+
 async function loadRenderedReceipt(
   tx: Transaction,
   transactionId: number,
   copyKind: ReceiptCopyKind,
 ): Promise<ReceiptDto> {
-  const row = await findReceiptWithSources(tx, transactionId);
-  if (!row?.receipt) throw receiptNotFound();
-  return renderReceipt(row, copyKind);
+  const persisted = await findPersistedReceipt(tx, transactionId);
+  if (persisted === null) throw receiptNotFound();
+  return renderPersistedReceipt(tx, persisted, copyKind);
 }
 
 /**
@@ -510,18 +531,18 @@ export function reprintReceipt(
 ): Promise<ReceiptDto> {
   return transaction(async (tx) => {
     const actor = await authorize(tx, token, PAYMENTS_MANAGE_PERMISSION);
-    const row = await findReceiptWithSources(tx, transactionId);
-    if (!row?.receipt) throw receiptNotFound();
+    const persisted = await findPersistedReceipt(tx, transactionId);
+    if (persisted === null) throw receiptNotFound();
     await audit(
       tx,
       buildReceiptReprintedAudit({
-        receiptId: row.receipt.id,
+        receiptId: persisted.id,
         transactionId,
         employeeId: actor.id,
-        amount: row.amount,
+        amount: persisted.transaction.amount,
       }),
     );
-    return renderReceipt(row, "COPY");
+    return renderPersistedReceipt(tx, persisted, "COPY");
   }, "RepeatableRead");
 }
 
@@ -590,18 +611,18 @@ export async function deliverReceipt(
 ): Promise<ReceiptDeliveryResultDto> {
   const delivery = await transaction(async (tx) => {
     const actor = await authorize(tx, token, PAYMENTS_MANAGE_PERMISSION);
-    const row = await findReceiptWithSources(tx, transactionId);
-    if (!row?.receipt) throw receiptNotFound();
+    const persisted = await findPersistedReceipt(tx, transactionId);
+    if (persisted === null) throw receiptNotFound();
     const claimedOriginal =
       input.copyKind !== "COPY" &&
-      (await claimOriginalReceiptDelivery(tx, row.receipt.id));
+      (await claimOriginalReceiptDelivery(tx, persisted.id));
     const copyKind: ReceiptCopyKind = claimedOriginal ? "ORIGINAL" : "COPY";
     return {
       actorId: actor.id,
-      receiptId: row.receipt.id,
-      amount: row.amount,
+      receiptId: persisted.id,
+      amount: persisted.transaction.amount,
       claimedOriginal,
-      receipt: renderReceipt(row, copyKind),
+      receipt: await renderPersistedReceipt(tx, persisted, copyKind),
     };
   }, "RepeatableRead");
   const { receipt, actorId, receiptId, amount, claimedOriginal } = delivery;
@@ -610,9 +631,17 @@ export async function deliverReceipt(
     dispatched = await dispatchChannel(input, receipt, deps);
   } catch (error) {
     if (claimedOriginal) {
-      await transaction((tx) =>
-        releaseOriginalReceiptDeliveryClaim(tx, receiptId),
-      );
+      try {
+        await transaction((tx) =>
+          releaseOriginalReceiptDeliveryClaim(tx, receiptId),
+        );
+      } catch (releaseErr) {
+        deliveryLogger ??= createLogger(resolveLogLevel());
+        deliveryLogger.warn(
+          { err: releaseErr, receiptId },
+          "Failed to release original receipt delivery claim after dispatch failure.",
+        );
+      }
     }
     throw error;
   }

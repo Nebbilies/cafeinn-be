@@ -98,25 +98,26 @@ export type ReceiptSourceOrderItem = NonNullable<
   NonNullable<ReceiptSourceAllocation["order"]>["orderItems"][number]
 >;
 
-/** Read one payment transaction as stored, without refunds or derived totals. */
-export function findPaymentTransactionForReceipt(
-  tx: Transaction,
-  transactionId: number,
-): Promise<ReceiptTransactionRow | null> {
-  return tx.paymentTransaction.findUnique({
-    where: { id: transactionId },
-    select: receiptTransactionFields,
-  });
-}
+const persistedReceiptFields = {
+  ...receiptFields,
+  transaction: { select: { amount: true } },
+} as const;
 
-/** Check whether a receipt already exists for one payment transaction. */
-export function findReceiptIdByTransactionId(
+export type PersistedReceiptRow = Prisma.ReceiptGetPayload<{
+  select: typeof persistedReceiptFields;
+}>;
+
+/**
+ * Read an issued receipt and its persisted snapshot without joining live order
+ * items, menu item names, or refunds.
+ */
+export function findPersistedReceipt(
   tx: Transaction,
   transactionId: number,
-): Promise<{ id: number } | null> {
+): Promise<PersistedReceiptRow | null> {
   return tx.receipt.findUnique({
     where: { transactionId },
-    select: { id: true },
+    select: persistedReceiptFields,
   });
 }
 
@@ -138,8 +139,8 @@ export function createReceiptRow(
 
 /**
  * Read one payment transaction together with its receipt and allocation
- * sources for rendering. Refunds are deliberately excluded so a later refund
- * never rewrites an issued receipt.
+ * sources for issuance-time snapshotting (and legacy null-snapshot fallback).
+ * Refunds are deliberately excluded so a later refund never rewrites a receipt.
  */
 export function findReceiptWithSources(
   tx: Transaction,
