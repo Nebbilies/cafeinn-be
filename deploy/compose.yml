@@ -1,0 +1,56 @@
+services:
+  api:
+    image: ${CAFEINN_IMAGE:?Set CAFEINN_IMAGE to ghcr.io/nebbilies/cafeinn-be:sha-<commit>}
+    networks:
+      - cafeinn
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    ports:
+      # Bind explicitly to OpenVPN (vpn-cafeinn) and Tailnet (tailscale0) host IPs; never 0.0.0.0.
+      # Requires net.ipv4.ip_nonlocal_bind=1 on the host for reboot resilience and DOCKER-USER
+      # isolation on CAFEINN_SUBNET (see host firewall config).
+      - "${VPN_BIND_IP:?Set VPN_BIND_IP to the OpenVPN gateway IP (e.g. 10.155.0.65)}:${API_PORT:-4000}:${PORT:-4000}"
+      - "${TAILSCALE_BIND_IP:?Set TAILSCALE_BIND_IP to the host Tailscale IP}:${API_PORT:-4000}:${PORT:-4000}"
+      - "${VPN_BIND_IP}:${SSH_PORT:-2222}:22"
+      - "${TAILSCALE_BIND_IP}:${SSH_PORT:-2222}:22"
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      PORT: "${PORT:-4000}"
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DATABASE_URL: ${DATABASE_URL}
+      CORS_ORIGIN: ${CORS_ORIGIN}
+      PUBLIC_APP_ORIGIN: ${PUBLIC_APP_ORIGIN}
+      EVENT_BOOKING_ORIGIN: ${EVENT_BOOKING_ORIGIN}
+      SMTP_HOST: ${SMTP_HOST:-127.0.0.1}
+      # Non-loopback SMTP hosts require STARTTLS (no SMTP auth credentials are read by mail.service.ts).
+      SMTP_PORT: "${SMTP_PORT:-587}"
+      SMTP_FROM: ${SMTP_FROM:-cafeinn@phanm.int.eu.org}
+      RECOVERY_SECRET: ${RECOVERY_SECRET}
+      EVENT_INVITATION_SECRET: ${EVENT_INVITATION_SECRET}
+      EVENT_BOOKING_SECRET: ${EVENT_BOOKING_SECRET}
+      ROOM_BOOKING_SECRET: ${ROOM_BOOKING_SECRET}
+      CLOUDINARY_URL: ${CLOUDINARY_URL}
+      ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT_PER_MINUTE: "${ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT_PER_MINUTE:-60}"
+      ROOM_AVAILABILITY_STAFF_RATE_LIMIT_PER_MINUTE: "${ROOM_AVAILABILITY_STAFF_RATE_LIMIT_PER_MINUTE:-720}"
+      ROOM_BOOKING_HORIZON_DAYS: "${ROOM_BOOKING_HORIZON_DAYS:-7}"
+      PAYMENT_QR_TTL_SECONDS: "${PAYMENT_QR_TTL_SECONDS:-900}"
+      PAYMENT_WEBHOOK_MAX_DRIFT_SECONDS: "${PAYMENT_WEBHOOK_MAX_DRIFT_SECONDS:-300}"
+      # Optional fields below fail Zod startup validation if passed as empty string ("").
+      # Uncomment only when configured with non-empty valid values:
+      # TRUSTED_PROXY_IP: ${TRUSTED_PROXY_IP}
+      # VIETQR_BANK_BIN: ${VIETQR_BANK_BIN}
+      # VIETQR_ACCOUNT_NUMBER: ${VIETQR_ACCOUNT_NUMBER}
+      # VIETQR_ACCOUNT_NAME: ${VIETQR_ACCOUNT_NAME}
+      # PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET}
+    # entrypoint.sh starts sshd on port 22 (published only on VPN_BIND_IP and TAILSCALE_BIND_IP
+    # at SSH_PORT, protected by host DOCKER-USER isolation and Docker userns-remap), then drops
+    # privileges to node via setpriv.
+    restart: unless-stopped
+
+networks:
+  cafeinn:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: "${CAFEINN_SUBNET:-172.24.0.0/24}"
