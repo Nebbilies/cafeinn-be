@@ -231,7 +231,8 @@ export const refundPaths = {
       description:
         `Locks the target payment allocation and its owners in the shared deadlock-free order via the payments refund ` +
         `ledger seam, verifies the parent transaction is a SUCCEEDED COLLECTION, validates any returnedItems belong to the ` +
-        `ORDER_ITEMS allocation's order within ordered quantity, refuses amounts exceeding the allocation's refundable ` +
+        `ORDER_ITEMS allocation's order and fit its sold quantity minus active and completed returns. For older orders ` +
+        `without a settlement snapshot, uses the uncancelled quantity. Refuses amounts exceeding the allocation's refundable ` +
         `balance with 409 REFUND_EXCEEDS_BALANCE, atomically inserts a PENDING_APPROVAL request, and audits REFUND_REQUESTED. ` +
         `Repeating the same requestKey with the same payload replays the original request with 200 replayed true; reusing ` +
         `the key with a different payload answers 409 REFUND_REQUEST_CONFLICT. Requires ${REFUNDS_REQUEST_PERMISSION}.`,
@@ -249,7 +250,7 @@ export const refundPaths = {
           content: jsonContent(createRefundRequestOutput),
         },
         ...errorResponses([400, 401, 403, 404, 409, 500], {
-          400: "INVALID_INPUT. allocationId must be a positive 32-bit integer, amount must be a positive 32-bit unsigned integer, reason must be non-empty trimmed text up to 255 characters, returnedItems must be unique valid ORDER_ITEMS entries within ordered quantity, and requestKey must be 1 to 128 trimmed characters without the reserved item-cancel: prefix.",
+          400: "INVALID_INPUT. allocationId must be a positive 32-bit integer, amount must be a positive 32-bit unsigned integer, reason must be non-empty trimmed text up to 255 characters, returnedItems must be unique valid ORDER_ITEMS entries within remaining returnable quantity, and requestKey must be 1 to 128 trimmed characters without the reserved item-cancel: prefix.",
           401: "SESSION_REQUIRED. Missing or expired staff session.",
           403: `ORIGIN_REJECTED on a foreign origin, or FORBIDDEN without ${REFUNDS_REQUEST_PERMISSION}.`,
           404: "PAYMENT_ALLOCATION_NOT_FOUND. No payment allocation matches allocationId.",

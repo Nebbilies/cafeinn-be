@@ -43,7 +43,7 @@ import {
 } from "./refunds.repository.ts";
 import {
   presentCreatedRefundSummary,
-  sumClaimedReturnedQuantities,
+  readRemainingReturnQuantities,
 } from "./refunds.requests.service.ts";
 import type {
   CreatedRefundSummaryDto,
@@ -169,8 +169,7 @@ async function createExcessRefundRequests(
     actorId: number;
     cancellationId: number;
     orderId: number;
-    orderItemId: number;
-    itemQuantity: number;
+    item: OrderItemState;
     maxReturnedQuantity: number;
     reason: string;
     excess: number;
@@ -178,13 +177,10 @@ async function createExcessRefundRequests(
   },
 ): Promise<CreatedRefundSummaryDto[]> {
   if (params.excess <= 0) return [];
-  const alreadyReturned = params.maxReturnedQuantity > 0
-    ? (await sumClaimedReturnedQuantities(tx, params.orderId)).get(params.orderItemId) ?? 0
+  const remainingReturnQuantity = params.maxReturnedQuantity > 0
+    ? (await readRemainingReturnQuantities(tx, params.orderId, [params.item])).get(params.item.id) ?? 0
     : 0;
-  const returnableQuantity = Math.min(
-    params.maxReturnedQuantity,
-    Math.max(0, params.itemQuantity - alreadyReturned),
-  );
+  const returnableQuantity = Math.min(params.maxReturnedQuantity, remainingReturnQuantity);
   const created: CreatedRefundSummaryDto[] = [];
   let remaining = params.excess;
   for (const balance of params.balances) {
@@ -195,7 +191,7 @@ async function createExcessRefundRequests(
     const chunk = Math.min(remaining, balance.refundableAmount);
     const returnedItems: ReturnedItem[] =
       created.length === 0 && returnableQuantity > 0
-        ? [{ orderItemId: params.orderItemId, quantity: returnableQuantity }]
+        ? [{ orderItemId: params.item.id, quantity: returnableQuantity }]
         : [];
     const requestFingerprint = hashFingerprint({
       source: "ITEM_CANCELLATION",
@@ -236,7 +232,7 @@ async function createExcessRefundRequests(
         source: "ITEM_CANCELLATION",
         cancellationId: params.cancellationId,
         orderId: params.orderId,
-        orderItemId: params.orderItemId,
+        orderItemId: params.item.id,
       },
     });
     created.push(presentCreatedRefundSummary(refund));
@@ -302,8 +298,7 @@ async function persistItemCancellation(
     actorId,
     cancellationId: cancellation.id,
     orderId,
-    orderItemId: item.id,
-    itemQuantity: item.quantity,
+    item,
     // Settlement records the units remaining after pre-settlement cancellations.
     maxReturnedQuantity: priorStatus === "PAID" ? input.quantity : 0,
     reason: input.reason,

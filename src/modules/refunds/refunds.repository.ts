@@ -279,7 +279,23 @@ export function findOrderItemsByIds(
   if (orderItemIds.length === 0) return Promise.resolve([]);
   return tx.orderItem.findMany({
     where: { orderId, id: { in: [...new Set(orderItemIds)] } },
-    select: { id: true, quantity: true },
+    select: { id: true, quantity: true, cancelledQuantity: true },
+  });
+}
+
+/** Read the immutable sale quantities from the order's original settlement. */
+export function findOrderSettlement(tx: Transaction, orderId: number) {
+  return tx.auditLog.findFirst({
+    where: {
+      OR: [
+        { action: "PAYMENT_CONFIRMED", entityType: "PaymentTransaction" },
+        { action: "ITEM_CANCELLED", entityType: "ItemCancellationRequest" },
+        { action: "RECORD_UPDATED", entityType: "ChargeAdjustmentRequest" },
+      ],
+      details: { path: "$.fullyPaidOrderIds", array_contains: orderId },
+    },
+    orderBy: { id: "asc" },
+    select: { details: true },
   });
 }
 

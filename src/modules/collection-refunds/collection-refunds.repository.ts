@@ -166,6 +166,9 @@ export async function findMissingMovementShifts(tx: Transaction, filters: Collec
 }
 
 export async function findItemMovementEvidence(tx: Transaction, filters: CollectionFilters) {
+  const settlementOrderScope = filters.orderId
+    ? Prisma.sql`AND c.order_id = ${Number(filters.orderId)}`
+    : Prisma.empty;
   const rows = await tx.$queryRaw<{ action: string; orderId: number | bigint | null; detailsJson: string | null }[]>(Prisma.sql`
     ${movementScope(filters)}
     SELECT action, orderId, detailsJson
@@ -191,9 +194,10 @@ export async function findItemMovementEvidence(tx: Transaction, filters: Collect
         AND JSON_EXTRACT(e.details, '$.fullyPaidOrderIds') IS NOT NULL
         AND e.created_at >= ${new Date(filters.from)} AND e.created_at < ${new Date(filters.to)}
         AND EXISTS (
-          SELECT 1 FROM scoped m
-          WHERE m.valid_source = 1 AND m.kind = 'COLLECTION'
-            AND m.order_id = CAST(JSON_UNQUOTE(JSON_EXTRACT(e.details, '$.orderId')) AS SIGNED)
+          SELECT 1 FROM collections c
+          WHERE c.valid_source = 1 AND c.occurred_at <= e.created_at
+            AND c.order_id = CAST(JSON_UNQUOTE(JSON_EXTRACT(e.details, '$.orderId')) AS SIGNED)
+            ${settlementOrderScope}
         )
     ) item_events
     LIMIT ${MAX_REPORT_ROWS + 1}`);

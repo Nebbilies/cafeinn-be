@@ -27,11 +27,13 @@ import {
   createRefundRequest,
   findActiveOrderRefundReturnedItems,
   findOrderItemsByIds,
+  findOrderSettlement,
   findRefundRequestByRequestKey,
   findRefundRequestDetailById,
   findRefundRequestsPage,
   recordRefundDecision,
   type CreatedRefundSummaryRow,
+  type OrderItemState,
   type RefundRequestDetailRow,
 } from "./refunds.repository.ts";
 import {
@@ -47,6 +49,7 @@ import {
 } from "./refunds.schema.ts";
 
 const storedReturnedItemsSchema = z.array(returnedItemDto);
+const settlementItemsSchema = z.object({ paidItems: storedReturnedItemsSchema });
 
 function normalizeReturnedItems(
   items: readonly ReturnedItem[] | undefined,
@@ -143,7 +146,7 @@ export function presentRefundRequest(
  * (`PENDING_APPROVAL`, `APPROVED`, `FAILED`) refund requests across every
  * `ORDER_ITEMS` allocation of one order. Callers hold the order lock.
  */
-export async function sumClaimedReturnedQuantities(
+async function sumClaimedReturnedQuantities(
   tx: Transaction,
   orderId: number,
 ): Promise<Map<number, number>> {
@@ -160,6 +163,26 @@ export async function sumClaimedReturnedQuantities(
     }
   }
   return claimed;
+}
+
+/** Use settled sale evidence and account for claims while the order is locked. */
+export async function readRemainingReturnQuantities(
+  tx: Transaction,
+  orderId: number,
+  items: readonly Pick<OrderItemState, "id" | "quantity" | "cancelledQuantity">[],
+): Promise<Map<number, number>> {
+  const settlement = await findOrderSettlement(tx, orderId);
+  const evidence = settlementItemsSchema.safeParse(settlement?.details);
+  const sold = evidence.success
+    ? new Map(evidence.data.paidItems.map((item) => [item.orderItemId, item.quantity]))
+    : null;
+  const claimed = await sumClaimedReturnedQuantities(tx, orderId);
+
+  return new Map(items.map((item) => {
+    // Older orders may have no settled snapshot. Use their uncancelled units as a conservative cap.
+    const limit = sold === null ? item.quantity - item.cancelledQuantity : (sold.get(item.id) ?? 0);
+    return [item.id, Math.max(0, limit - (claimed.get(item.id) ?? 0))];
+  }));
 }
 
 async function validateReturnedItemsForAllocation(
@@ -180,27 +203,17 @@ async function validateReturnedItemsForAllocation(
     balance.originalOrderId,
     returnedItems.map((item) => item.orderItemId),
   );
-  const claimedQuantities = await sumClaimedReturnedQuantities(
+  const remainingQuantities = await readRemainingReturnQuantities(
     tx,
     balance.originalOrderId,
-  );
-  const maxQuantities = new Map(
-    orderItems.map((item) => [item.id, item.quantity] as const),
+    orderItems,
   );
   for (const returnedItem of returnedItems) {
-    const maxQuantity = maxQuantities.get(returnedItem.orderItemId);
-    const availableQuantity =
-      maxQuantity === undefined
-        ? undefined
-        : maxQuantity - (claimedQuantities.get(returnedItem.orderItemId) ?? 0);
-    if (
-      availableQuantity === undefined ||
-      returnedItem.quantity > availableQuantity
-    ) {
+    if (returnedItem.quantity > (remainingQuantities.get(returnedItem.orderItemId) ?? 0)) {
       throw new ApiError(
         400,
         "INVALID_INPUT",
-        "Each returned item must belong to the allocation's order and must not exceed its remaining unreturned quantity.",
+        "Each returned item must belong to the allocation's order and fit its remaining returnable quantity.",
       );
     }
   }

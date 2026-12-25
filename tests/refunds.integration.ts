@@ -463,12 +463,18 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
       amount: 25_000,
       allocations: [{ orderId: order.id, amount: 25_000 }],
     });
+    const collectedAt = addHours(new Date(), -26);
+    await db.paymentTransaction.update({
+      where: { id: partialCollection.id },
+      data: { createdAt: collectedAt },
+    });
     await db.auditLog.create({
       data: {
         action: "PAYMENT_CONFIRMED",
         entityType: "PaymentTransaction",
         entityKey: { id: partialCollection.id },
         employeeId: base.employee.id,
+        createdAt: collectedAt,
         details: { fullyPaidOrderIds: [], paidItems: [] },
       },
     });
@@ -511,7 +517,7 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
     assert.equal(storedTable.occupancy, "VACANT");
 
     // Collection-refund report classifies the order as fully collected and ranks the surviving sold item.
-    const fromIso = new Date(Date.now() - 2 * 3_600_000).toISOString();
+    const fromIso = addHours(collectedAt, -1).toISOString();
     const toIso = new Date(Date.now() + 2 * 3_600_000).toISOString();
     const reportRes = await requestJson(
       server,
@@ -533,6 +539,19 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
         salesValue: "25000",
       },
     ]);
+
+    const settlementOnlyQuery = new URLSearchParams({
+      from: addHours(new Date(), -1).toISOString(),
+      to: toIso,
+      orderId: String(order.id),
+    });
+    const settlementOnly = await requestJson(
+      server, "GET", `/api/v1/collection-refund-reports?${settlementOnlyQuery}`, approver.cookie,
+    );
+    assert.equal(settlementOnly.status, 200);
+    const laterReport = collectionReportOutput.parse(settlementOnly.body);
+    assert.equal(laterReport.summary.collected, "0");
+    assert.deepEqual(laterReport.bestSellingItems, report.bestSellingItems);
   });
 
   await context.test("refunds an overpayment from pre-settlement cancellation without deducting a sale", async () => {
@@ -2048,21 +2067,60 @@ test("item and order cancellation contracts on isolated MariaDB", async (context
     assert.equal(refundA.id, refundB.id);
   });
 
-  await context.test("cumulative returnedItems quantities cannot exceed ordered quantity across partial refund requests", async () => {
+  await context.test("cumulative returned quantities cannot exceed the settled sale after cancellation", async () => {
     const { order, line } = await seedOrderLine(db, {
       shiftId: base.shift.id,
       menuItemId: base.menuItem.id,
-      quantity: 1,
+      quantity: 2,
       unitPrice: 30_000,
     });
-    const collection = await seedCollection(db, {
-      shiftId: base.shift.id,
-      amount: 30_000,
-      allocations: [{ orderId: order.id, amount: 30_000 }],
-    });
-    const allocationId = collection.paymentAllocations[0]!.id;
+    const collected = await requestJson(
+      server, "POST", `/api/v1/orders/${order.id}/payments/cash`, requester.cookie,
+      {
+        amount: 50_000,
+        cashTendered: 50_000,
+        allocations: [{ orderId: order.id, amount: 50_000 }],
+        requestKey: "collect-before-settled-return",
+      },
+    );
+    assert.equal(collected.status, 201);
+    const cancelled = await requestJson(
+      server, "POST", itemCancellationPath(order.id, line.id), requester.cookie,
+      { quantity: 1, reason: "Cancel one unit before settlement" },
+    );
+    assert.equal(cancelled.status, 201);
+    const result = itemCancellationOutput.parse(cancelled.body);
+    assert.equal(result.order.status, "PAID");
+    const [excessRefund] = result.refundRequests;
+    assert.ok(excessRefund);
+    assert.equal(excessRefund.amount, 20_000);
+    const { allocationId } = excessRefund;
 
-    // First 15,000 VND request claims the single ordered unit.
+    const overSoldQuantity = await requestJson(server, "POST", refundsPath, requester.cookie, {
+      allocationId,
+      amount: 15_000,
+      reason: "Attempt to return the cancelled unit too",
+      returnedItems: [{ orderItemId: line.id, quantity: 2 }],
+    });
+    assert.equal(overSoldQuantity.status, 400);
+    assert.equal(overSoldQuantity.body.error.code, "INVALID_INPUT");
+
+    const laterCancellation = await requestJson(
+      server, "POST", itemCancellationPath(order.id, line.id), requester.cookie,
+      { quantity: 1, reason: "Cancel the sold unit after settlement" },
+    );
+    assert.equal(laterCancellation.status, 201);
+    const laterResult = itemCancellationOutput.parse(laterCancellation.body);
+    const [laterRefund] = laterResult.refundRequests;
+    assert.ok(laterRefund);
+    assert.deepEqual(laterRefund.returnedItems, [{ orderItemId: line.id, quantity: 1 }]);
+    const rejected = await requestJson(
+      server, "POST", refundRejectPath(laterRefund.id), approver.cookie,
+      { approvalBasis: "Release the claim before entering the manual refund" },
+    );
+    assert.equal(rejected.status, 200);
+
+    // First 15,000 VND request claims the single sold unit.
     const first = await requestJson(server, "POST", refundsPath, requester.cookie, {
       allocationId,
       amount: 15_000,
