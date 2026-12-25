@@ -149,6 +149,13 @@ export const paymentPaths = {
           description: "Optional QR transaction to track. A returned QR or one outside this order returns a null QR.",
           schema: { type: "integer", minimum: 1, maximum: MAX_SIGNED_INT },
         },
+        {
+          in: "query",
+          name: "includeReceiptEvidence",
+          required: false,
+          description: "Requires transactionId. Include confirmedRentalIds for a successful QR on this order.",
+          schema: { type: "string", enum: ["true"] },
+        },
       ],
       responses: {
         "200": {
