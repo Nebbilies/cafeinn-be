@@ -126,6 +126,7 @@ function stubPaymentReadDb(
     roomRentalId: number | null;
     refundRequests: { amount: number }[];
   }[] = [],
+  findPayment: (where: { id?: number; targetOrderId?: number }) => unknown = () => null,
 ) {
   const client = getPrisma("mysql://user:password@localhost:3306/unused");
   const auth = fakeAuthTx(staff(permissions)).tx;
@@ -138,7 +139,7 @@ function stubPaymentReadDb(
       findMany: async () => allocations,
     },
     paymentTransaction: {
-      findFirst: async () => null,
+      findFirst: async ({ where }: { where: { id?: number; targetOrderId?: number } }) => findPayment(where),
       findMany: async () => [],
     },
   };
@@ -157,7 +158,11 @@ test("payment sources endpoint requires a staff session and rejects malformed or
     [{ path: paymentSourcesPath }],
     { cookie: TEST_STAFF_COOKIE },
   );
-  for (const query of ["transactionId=0", "transactionId=1&transactionId=2", "unknown=1"]) {
+  for (const query of [
+    "transactionId=0", "transactionId=1&transactionId=2", "unknown=1",
+    "includeReceiptEvidence=true", "transactionId=1&includeReceiptEvidence=false",
+    "transactionId=1&includeReceiptEvidence=true&includeReceiptEvidence=true",
+  ]) {
     const response = await fetch(`${base}${paymentSourcesPath(1)}?${query}`, {
       headers: { cookie: TEST_STAFF_COOKIE },
     });
@@ -212,6 +217,58 @@ test("payment sources endpoint enforces sales.manage, returns 404 when missing, 
   assert.equal(body.dueAmount, 40_000);
   assert.equal(body.sources.items.dueAmount, 20_000);
   assert.equal(body.sources.eventSurcharges[0].dueAmount, 20_000);
+});
+
+test("opt-in receipt evidence reports only the tracked QR's confirmed rental allocations", async (context) => {
+  context.after(disconnectDatabase);
+  const base = await serve(createApp(), context);
+  const headers = { cookie: TEST_STAFF_COOKIE };
+  const now = new Date();
+  const rental = { id: 31, roomId: 2, checkedInAt: now, checkedOutAt: now, amount: 20_000 };
+  const qr = {
+    receivedInShiftId: 1, kind: "COLLECTION", method: "BANK_TRANSFER",
+    amount: 20_000, status: "SUCCEEDED", requestKey: "receipt-evidence-fixture",
+    requestFingerprint: "fixture", transferContent: "CAFEINN43",
+    expiresAt: new Date(+now + 60_000), qrPayload: "fixture", createdAt: now,
+  };
+  const rentalAllocation = { amount: 20_000, orderId: null, eventSurchargeId: null, roomRentalId: rental.id };
+  const itemsAllocation = { amount: 20_000, orderId: 7, eventSurchargeId: null, roomRentalId: null };
+  const transactions = new Map([
+    [43, { ...qr, id: 43, targetOrderId: 7, paymentAllocations: [rentalAllocation] }],
+    [44, { ...qr, id: 44, targetOrderId: 7, paymentAllocations: [itemsAllocation] }],
+    [45, { ...qr, id: 45, targetOrderId: 7, status: "PENDING", paymentAllocations: [] }],
+    [46, { ...qr, id: 46, targetOrderId: 8, paymentAllocations: [] }],
+  ]);
+  const collectionReads: number[] = [];
+  stubPaymentReadDb(
+    ["sales.manage"],
+    { id: 7, serviceType: "STUDY_ROOM", status: "OPEN", orderItems: [], eventSurcharges: [], roomRentals: [rental] },
+    [{ ...rentalAllocation, refundRequests: [] }],
+    ({ id, targetOrderId }) => {
+      if (id === undefined) return null;
+      const payment = transactions.get(id);
+      if (targetOrderId !== undefined) return payment?.targetOrderId === targetOrderId ? payment : null;
+      collectionReads.push(id);
+      return payment?.status === "SUCCEEDED" ? payment : null;
+    },
+  );
+  const read = async (id: number, include = true) => {
+    const query = include ? "&includeReceiptEvidence=true" : "";
+    const response = await fetch(`${base}${paymentSourcesPath(7)}?transactionId=${id}${query}`, { headers });
+    assert.equal(response.status, 200);
+    return paymentSourcesWithActivityOutput.parse(await response.json()).qrIntent;
+  };
+
+  const legacy = await read(43, false);
+  assert.equal(legacy?.status, "SUCCEEDED");
+  assert.equal(Object.hasOwn(legacy, "confirmedRentalIds"), false);
+  assert.deepEqual((await read(43))?.confirmedRentalIds, [rental.id]);
+  assert.deepEqual((await read(44))?.confirmedRentalIds, []);
+  const pending = await read(45);
+  assert.equal(pending?.status, "PENDING");
+  assert.equal(Object.hasOwn(pending, "confirmedRentalIds"), false);
+  assert.equal(await read(46), null);
+  assert.deepEqual(collectionReads, [43, 44]);
 });
 
 test("OpenAPI documents the payment sources endpoint and its response schema", async (context) => {

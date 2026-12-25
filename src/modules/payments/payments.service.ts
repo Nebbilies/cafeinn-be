@@ -15,6 +15,7 @@ import {
   createCashCollectionRow,
   createQrIntentRow,
   findCashCollectionByRequestKey,
+  findConfirmedCollectionRowById,
   findOrderPaymentSources,
   findOrderQrIntent,
   findOrderReconciliationId,
@@ -30,6 +31,7 @@ import {
   type CashCollectionDto,
   type CashCollectionInput,
   type PaymentSourcesDto,
+  type PaymentSourcesQuery,
   type QrIntentDto,
   type QrIntentInput,
 } from "./payments.schema.ts";
@@ -70,7 +72,7 @@ export type QrPaymentIntentResult = {
 export function readOrderPaymentSources(
   token: string,
   orderId: number,
-  transactionId?: number,
+  { transactionId, includeReceiptEvidence }: PaymentSourcesQuery,
 ) {
   return transaction(async (tx) => {
     await authorize(tx, token, PAYMENTS_MANAGE_PERMISSION);
@@ -84,10 +86,20 @@ export function readOrderPaymentSources(
     const qrIntent = intent?.status === "PENDING" && Date.parse(intent.expiresAt) <= +now
       ? { ...intent, status: "EXPIRED" as const }
       : intent;
+    const collection = includeReceiptEvidence && qrIntent?.status === "SUCCEEDED"
+      ? await findConfirmedCollectionRowById(tx, qrIntent.transactionId)
+      : null;
     const cases = await listOrderReconciliationTransactions(tx, orderId);
     return {
       ...summarizePaymentSources(record),
-      qrIntent,
+      qrIntent: qrIntent && collection
+        ? {
+          ...qrIntent,
+          confirmedRentalIds: [...new Set(collection.paymentAllocations.flatMap(
+            ({ roomRentalId, amount }) => roomRentalId !== null && amount > 0 ? [roomRentalId] : [],
+          ))],
+        }
+        : qrIntent,
       reconciliationTransactions: cases.map(({ id, method, amount }) => ({
         transactionId: id,
         method,

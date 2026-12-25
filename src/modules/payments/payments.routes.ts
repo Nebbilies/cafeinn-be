@@ -72,10 +72,8 @@ export function paymentOrderRoutes(paymentConfig: PaymentConfig) {
   router.get("/:orderId/payment-sources", async (req, res) => {
     const token = requireToken(req);
     const orderId = paymentOrderId.parse(req.params.orderId);
-    const { transactionId } = paymentSourcesQuery.parse(req.query);
-    res.json(
-      await readOrderPaymentSources(token, orderId, transactionId),
-    );
+    const query = paymentSourcesQuery.parse(req.query);
+    res.json(await readOrderPaymentSources(token, orderId, query));
   });
 
   router.post("/:orderId/payments/cash", async (req, res) => {

@@ -44,7 +44,13 @@ export const paymentTransactionId = positiveIntId.transform(Number);
 
 export const paymentSourcesQuery = z.strictObject({
   transactionId: paymentTransactionId.optional(),
-});
+  includeReceiptEvidence: z.literal("true").optional(),
+}).refine(
+  ({ transactionId, includeReceiptEvidence }) =>
+    includeReceiptEvidence === undefined || transactionId !== undefined,
+  { path: ["includeReceiptEvidence"], message: "Receipt evidence requires a QR transaction ID." },
+);
+export type PaymentSourcesQuery = z.infer<typeof paymentSourcesQuery>;
 
 export type PaymentAllocationSource = {
   orderId?: number;
@@ -197,6 +203,9 @@ export const qrIntentOutput = z.strictObject({
 export const paymentSourcesWithActivityOutput = paymentSourcesOutput.extend({
   qrIntent: qrIntentOutput.extend({
     status: z.enum(["PENDING", "SUCCEEDED", "RECONCILIATION_REQUIRED", "EXPIRED"]),
+    confirmedRentalIds: z.array(id).optional().describe(
+      "Present only for a successful QR when receipt evidence was requested. Lists rentals with a positive allocation from this transaction.",
+    ),
   }).nullable(),
   reconciliationTransactions: z.array(z.strictObject({
     transactionId: id,
