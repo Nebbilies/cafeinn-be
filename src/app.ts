@@ -4,6 +4,7 @@ import { employees } from "./modules/employees/employees.routes.ts";
 import { artistsRoutes } from "./modules/artists/artists.routes.ts";
 import { auditLogRoutes } from "./modules/audit-logs/audit-logs.routes.ts";
 import { collectionRefundRoutes } from "./modules/collection-refunds/collection-refunds.routes.ts";
+import { chargeAdjustmentRoutes } from "./modules/charge-adjustments/charge-adjustments.routes.ts";
 import { operationalMetricsRoutes } from "./modules/operational-metrics/operational-metrics.routes.ts";
 import { ApiError } from "./common/api-error.ts";
 import cors from "cors";
@@ -55,6 +56,10 @@ import {
 import { ROOM_BOOKING_BODY_LIMIT_BYTES } from "./modules/bookings/bookings.online.constants.ts";
 import { preparationRoutes } from "./modules/preparation-queue/preparation-queue.routes.ts";
 import { orderRoutes } from "./modules/orders/orders.routes.ts";
+import {
+  orderCancellationRoutes,
+  refundRoutes,
+} from "./modules/refunds/refunds.routes.ts";
 import {
   paymentOrderRoutes,
   paymentRoutes,
@@ -251,6 +256,7 @@ export function createApp({
       "/api/v1/artists",
       "/api/v1/audit-logs",
       "/api/v1/collection-refund-reports",
+      "/api/v1/charge-adjustments",
       "/api/v1/reports",
       "/api/v1/programs",
       "/api/v1/recurring-batches",
@@ -266,6 +272,7 @@ export function createApp({
       "/api/v1/preparation-queue",
       "/api/v1/orders",
       "/api/v1/payments",
+      "/api/v1/refunds",
       "/api/v1/shifts",
     ],
     trustedWrites(new Set([staffOrigin])),
@@ -291,6 +298,7 @@ export function createApp({
   app.use("/api/v1/artists", artistsRoutes);
   app.use("/api/v1/audit-logs", auditLogRoutes);
   app.use("/api/v1/collection-refund-reports", collectionRefundRoutes);
+  app.use("/api/v1/charge-adjustments", chargeAdjustmentRoutes);
   app.use("/api/v1/reports", operationalMetricsRoutes);
   app.use(
     "/api/v1/programs/:programId/invitations",
@@ -318,11 +326,13 @@ export function createApp({
   app.use("/api/v1/room-rentals", rentalRoutes);
   app.use("/api/v1/preparation-queue", preparationRoutes);
   app.use("/api/v1/orders", paymentOrderRoutes(resolvedPaymentConfig));
+  app.use("/api/v1/orders", orderCancellationRoutes);
   app.use("/api/v1/orders", orderRoutes);
   app.use(
     "/api/v1/payments",
     paymentRoutes({ display: displayDeps, receipt: receiptDeps }),
   );
+  app.use("/api/v1/refunds", refundRoutes);
   app.use("/api/v1/shifts", shiftRoutes);
   app.use((_request, response) => {
     response

@@ -162,8 +162,11 @@ function addDemoOrderItem(
     data.itemCancellationRequest.push({
       id: data.itemCancellationRequest.length + 1,
       orderItemId: itemId,
+      employeeId: null,
       quantity: cancelledQuantity,
       reason: "Customer changed their order before preparation",
+      requestKey: null,
+      requestFingerprint: null,
       createdAt: time,
     });
   }

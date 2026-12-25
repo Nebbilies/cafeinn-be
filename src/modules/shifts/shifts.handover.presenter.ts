@@ -86,7 +86,7 @@ export function pendingHandoverDto(rows: PendingHandoverRows): PendingHandoverDt
     })),
     pendingQrTransactions: rows.pendingQrTransactions.map((transaction) => ({
       ...transactionFields(transaction),
-      kind: "COLLECTION",
+      kind: transaction.kind,
       method: "BANK_TRANSFER",
       status: "PENDING",
     })),

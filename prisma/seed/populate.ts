@@ -148,7 +148,12 @@ export async function populate(
       await tx.itemCancellationRequest.createMany({
         data: data.itemCancellationRequest,
       });
-      await tx.refundRequest.createMany({ data: data.refundRequest });
+      await tx.refundRequest.createMany({
+        data: data.refundRequest.map((row) => ({
+          ...row,
+          returnedItems: row.returnedItems ?? undefined,
+        })),
+      });
       await tx.expenseEntry.createMany({ data: data.expenseEntry });
       await tx.profitReport.createMany({ data: data.profitReport });
       await tx.profitReportLine.createMany({ data: data.profitReportLine });

@@ -127,6 +127,10 @@ export function addDemoRefunds(data: DemoData, { meta }: DemoCalendar) {
       amount,
       reason: "Demo customer refund request",
       status,
+      requestedById: null,
+      requestKey: null,
+      requestFingerprint: null,
+      returnedItems: null,
       reviewerId: status === "PENDING_APPROVAL" ? null : 1,
       approvalBasis:
         status === "PENDING_APPROVAL"

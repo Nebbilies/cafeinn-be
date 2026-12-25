@@ -633,7 +633,11 @@ test(`profit reports use the real MySQL schema with the ${scenario} seed`, async
     ...originalRefundTransaction, id: undefined, bankReference: null, amount: allocation.amount,
   } });
   const extraRefund = await db.refundRequest.create({ data: {
-    ...refund, id: undefined, amount: allocation.amount, refundTransactionId: excess.id,
+    ...refund,
+    id: undefined,
+    amount: allocation.amount,
+    refundTransactionId: excess.id,
+    returnedItems: refund.returnedItems ?? undefined,
   } });
   await db.auditLog.create({ data: {
     action: "REFUND_COMPLETED", entityType: "RefundRequest", entityKey: { id: extraRefund.id },

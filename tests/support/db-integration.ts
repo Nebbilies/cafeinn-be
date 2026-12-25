@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { getPrisma } from '../../src/database/prisma.ts';
-import type { Transaction } from '../../src/database/transaction.ts';
+import { transaction, type Transaction } from '../../src/database/transaction.ts';
 
 /** Sends one JSON request and parses the body, so guarded suites share one HTTP idiom. */
 export async function requestJson(
@@ -44,8 +44,8 @@ export async function login(base: string, identifier: string, password: string) 
  * A `Prisma.join` interpolation arrives as one value wrapping the joined ID list.
  */
 export function isRowLockOn(
-  strings: TemplateStringsArray,
-  values: unknown[],
+  strings: readonly string[],
+  values: readonly unknown[],
   table: string,
   id: number,
 ) {
@@ -57,6 +57,63 @@ export function isRowLockOn(
     const parameters = (value as { values?: unknown } | null)?.values;
     return value === id || (Array.isArray(parameters) && parameters.includes(id));
   });
+}
+
+/** Normalize a tagged raw query and a `Prisma.sql` query into its text and values. */
+export function rawQuery(
+  first: unknown,
+  rest: readonly unknown[],
+): { strings: readonly string[]; values: readonly unknown[] } | null {
+  if (Array.isArray(first)) {
+    return { strings: first as readonly string[], values: rest };
+  }
+  const query = first as { strings?: unknown; values?: unknown } | null;
+  if (Array.isArray(query?.strings) && Array.isArray(query.values)) {
+    return { strings: query.strings as readonly string[], values: query.values };
+  }
+  return null;
+}
+
+/**
+ * Wrap every transaction so `FOR UPDATE` locks on one table row trigger `onHit`
+ * before or after the lock query executes. Keeps proxy setup hoisted out of
+ * individual test bodies.
+ */
+export function createRowLockProbe(
+  table: string,
+  rowId: number,
+  options: {
+    timing?: 'before' | 'after';
+    onHit?: (hit: number) => Promise<void> | void;
+    onQuery?: (strings: readonly string[], values: readonly unknown[]) => void;
+  } = {},
+) {
+  const timing = options.timing ?? 'after';
+  const hits = { count: 0 };
+  const arm = (tx: Transaction): Transaction =>
+    new Proxy(tx, {
+      get(target, prop, receiver) {
+        if (prop !== '$queryRaw') return Reflect.get(target, prop, receiver);
+        return async (strings: TemplateStringsArray, ...values: unknown[]) => {
+          const query = rawQuery(strings, values);
+          if (query === null) return target.$queryRaw(strings, ...values);
+          options.onQuery?.(query.strings, query.values);
+          if (!isRowLockOn(query.strings, query.values, table, rowId)) {
+            return target.$queryRaw(strings, ...values);
+          }
+          if (timing === 'before') {
+            hits.count += 1;
+            await options.onHit?.(hits.count);
+            return target.$queryRaw(strings, ...values);
+          }
+          const locked = await target.$queryRaw(strings, ...values);
+          hits.count += 1;
+          await options.onHit?.(hits.count);
+          return locked;
+        };
+      },
+    });
+  return { arm, hits };
 }
 
 /**
@@ -99,4 +156,38 @@ export async function waitForLockPoint(
   if (outcome === 'timeout') {
     throw new Error(`${label} did not reach its lock query within 5000 ms`);
   }
+}
+
+/** One release-once gate that lets a test hold and then free a worker. */
+export function createGate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((res) => {
+    resolve = res;
+  });
+  return { promise, open: resolve };
+}
+
+/**
+ * Empty every base table of the isolated schema except Prisma's migration
+ * ledger. View definitions stay intact; foreign-key checks are disabled only
+ * inside this connection so a suite can reset any seeded chain.
+ */
+export async function clearTestDatabase() {
+  const db = getPrisma();
+  const tables = await db.$queryRaw<{ name: string }[]>`
+    SELECT table_name AS name
+    FROM information_schema.tables
+    WHERE table_schema = DATABASE()
+      AND table_type = 'BASE TABLE'
+      AND table_name <> '_prisma_migrations'`;
+  await transaction(async (tx) => {
+    await tx.$executeRawUnsafe('SET FOREIGN_KEY_CHECKS = 0');
+    try {
+      for (const { name } of tables) {
+        await tx.$executeRawUnsafe(`DELETE FROM \`${name}\``); // NOSONAR -- sequential cleanup on one connection.
+      }
+    } finally {
+      await tx.$executeRawUnsafe('SET FOREIGN_KEY_CHECKS = 1');
+    }
+  });
 }

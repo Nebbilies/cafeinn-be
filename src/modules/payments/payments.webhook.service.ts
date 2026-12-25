@@ -28,8 +28,9 @@ import {
   type OrderPaymentSourcesRecord,
   type PendingQrIntentCandidate,
 } from "./payments.repository.ts";
+import { isUniqueConflict } from "../../common/utils/prisma-errors.ts";
 import type { PaymentSourcesDto } from "./payments.schema.ts";
-import { isUniqueConflict, settleOrdersAndAudit } from "./payments.settlement.ts";
+import { settleOrdersAndAudit } from "./payments.settlement.ts";
 import { summarizePaymentSources } from "./payments.summary.ts";
 
 export type PaymentWebhookRequest = {

@@ -4,6 +4,7 @@ import { ApiError } from "../../common/api-error.ts";
 import { audit } from "../../common/audit/audit.ts";
 import { createLogger, resolveLogLevel } from "../../common/logger.ts";
 import { formatOrderCode } from "../../common/utils/order-code.ts";
+import { isUniqueConflict } from "../../common/utils/prisma-errors.ts";
 import { transaction, type Transaction } from "../../database/transaction.ts";
 import { authorize } from "../auth/auth.service.ts";
 import { sendMail } from "../notifications/mail.service.ts";
@@ -49,7 +50,6 @@ import type {
 } from "./payments.receipt.types.ts";
 import { buildActiveOrderItemLines } from "./payments.lines.ts";
 import { receiptSnapshotSchema } from "./payments.schema.ts";
-import { isUniqueConflict } from "./payments.settlement.ts";
 
 const RECEIPT_DELIVERY_FAILED_MESSAGE =
   "Receipt delivery failed. The receipt record is preserved and delivery may be retried.";

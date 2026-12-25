@@ -1,10 +1,45 @@
 import type { Transaction } from "../../database/transaction.ts";
 import type { PaymentMethod } from "../../generated/prisma/enums.ts";
+import type { PaidItemEvidence } from "./payments.audit.ts";
 import {
   findConfirmedCollectionRowById,
+  findOrderPaymentSources,
+  findSettledItemsForOrders,
   listConfirmedCollectionRowsForOrder,
+  sumConfirmedSourceCollectionTotals,
   type ConfirmedCollectionRow,
+  type SourceCollectionTotals,
 } from "./payments.repository.ts";
+import { summarizePaymentSources } from "./payments.summary.ts";
+
+export { REFUND_RESERVING_STATUSES } from "./payments.constants.ts";
+export {
+  createRefundTransactionForRequest,
+  finalizePendingBankRefundTransaction,
+  getAllocationRefundBalance,
+  getAllocationRefundBalances,
+  listOrderItemCollectionLockMeta,
+  lockAllocationForRefund,
+  lockOrderItemRefundBalances,
+  resolveSourceKind,
+  type CreateRefundTransactionInput,
+  type CreateRefundTransactionResult,
+  type FinalizePendingBankRefundInput,
+  type FinalizePendingBankRefundResult,
+  type LockAllocationForRefundInput,
+  type LockedAllocationForRefund,
+  type LockedOrderItemRefundBalances,
+  type OrderItemCollectionLockMeta,
+  type PaymentAllocationSourceKind,
+  type RefundBalanceBreakdown,
+  type RefundTransactionRow,
+} from "./payments.refund-ledger.ts";
+export {
+  findRefundRequestAllocationId,
+  lockRefundRequestRow,
+  resolveOriginalOrderId,
+  type LockedRefundRequest,
+} from "./payments.refund-ledger.repository.ts";
 
 export type ConfirmedCollectionAllocation = {
   id: number;
@@ -70,4 +105,65 @@ export async function listConfirmedCollectionsForOrder(
 ): Promise<ConfirmedCollectionRecord[]> {
   const rows = await listConfirmedCollectionRowsForOrder(tx, orderId);
   return rows.map(toConfirmedCollectionRecord);
+}
+
+export type { SourceCollectionTotals };
+
+/**
+ * Narrow read seam for charge adjustments: how much confirmed collection money
+ * already covers each event surcharge and room rental, so a reduction can be
+ * bounded by what the guest still owes.
+ */
+export function sumConfirmedSourceCollections(
+  tx: Transaction,
+  source: {
+    eventSurchargeIds: readonly number[];
+    roomRentalIds: readonly number[];
+  },
+): Promise<SourceCollectionTotals> {
+  return sumConfirmedSourceCollectionTotals(tx, source);
+}
+
+/**
+ * Check whether every payable source on one order (items, event surcharges,
+ * and room rentals) has zero remaining due, without netting an over-collected
+ * source against an uncollected one.
+ */
+export async function readOrderPaymentDueSummary(
+  tx: Transaction,
+  orderId: number,
+): Promise<{
+  totalDue: number;
+  paidAmount: number;
+  allSourcesSettled: boolean;
+} | null> {
+  const record = await findOrderPaymentSources(tx, orderId);
+  if (record === null) return null;
+  const summary = summarizePaymentSources(record);
+  const allSourcesSettled =
+    summary.sources.items.dueAmount === 0 &&
+    summary.sources.eventSurcharges.every(
+      (surcharge) => surcharge.dueAmount === 0,
+    ) &&
+    summary.sources.roomRentals.every((rental) => rental.dueAmount === 0);
+  return {
+    totalDue: summary.dueAmount,
+    paidAmount: summary.collectedAmount,
+    allSourcesSettled,
+  };
+}
+
+/**
+ * Surviving positive-quantity `OrderItem` lines of a settled order, matching
+ * the `paidItems` evidence format consumed by collection-refund reports.
+ */
+export async function readSettledPaidItems(
+  tx: Transaction,
+  orderId: number,
+): Promise<PaidItemEvidence[]> {
+  const rows = await findSettledItemsForOrders(tx, [orderId]);
+  return rows.flatMap((row) => {
+    const quantity = row.quantity - row.cancelledQuantity;
+    return quantity > 0 ? [{ orderItemId: row.id, quantity }] : [];
+  });
 }

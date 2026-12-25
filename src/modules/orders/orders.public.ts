@@ -77,6 +77,36 @@ export async function recalculateOrderTotal(
   return recalculateLockedOrder(tx, orderId, order.status);
 }
 
+/** Read one order's totals without rewriting them, for replay responses. */
+export async function readOrderAmountSummary(
+  tx: Transaction,
+  orderId: number,
+): Promise<RecalculatedOrder> {
+  const order = await tx.order.findUnique({
+    where: { id: orderId },
+    select: { status: true },
+  });
+  if (order === null) throw new ApiError(404, "ORDER_NOT_FOUND");
+  const sources = await readOrderAmountSources(tx, orderId);
+  if (sources === null) throw new ApiError(404, "ORDER_NOT_FOUND");
+  return { orderId, status: order.status, ...summarizeOrderAmounts(sources) };
+}
+
+/**
+ * Mark one locked order `PAID` once nothing remains due. A concurrently closed
+ * order is left untouched, so the caller can report whether the transition ran.
+ */
+export async function markOrderPaid(
+  tx: Transaction,
+  orderId: number,
+): Promise<boolean> {
+  const result = await tx.order.updateMany({
+    where: { id: orderId, status: "OPEN" },
+    data: { status: "PAID" },
+  });
+  return result.count === 1;
+}
+
 /** Totals of a closed order without rewriting collected history. */
 async function readClosedOrderTotals(
   tx: Transaction,

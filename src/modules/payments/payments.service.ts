@@ -33,10 +33,10 @@ import {
   type QrIntentDto,
   type QrIntentInput,
 } from "./payments.schema.ts";
+import { isUniqueConflict } from "../../common/utils/prisma-errors.ts";
 import {
   allocationRentalIds,
   buildDueBySource,
-  isUniqueConflict,
   normalizeAllocation,
   settleOrdersAndAudit,
   validateAllocationsAgainstDue,

@@ -4,6 +4,13 @@ export const PAYMENT_TRANSACTION_ENTITY_TYPE = "PaymentTransaction" as const;
 export const RECEIPT_ENTITY_TYPE = "Receipt" as const;
 export const DISPLAY_SESSION_ENTITY_TYPE = "DisplaySession" as const;
 
+/** Refund request statuses that hold part of an allocation's refundable balance. */
+export const REFUND_RESERVING_STATUSES = [
+  "PENDING_APPROVAL",
+  "APPROVED",
+  "FAILED",
+] as const;
+
 /** Viewing payable sources and collecting money require the sales till permission. */
 export const PAYMENTS_MANAGE_PERMISSION = "sales.manage" as const;
 

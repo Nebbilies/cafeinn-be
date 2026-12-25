@@ -518,8 +518,11 @@ Source: `YEU_CAU_HUY`.
 | --- | --- | --- | --- | --- | --- | --- |
 | ma_yc_huy | id | id | INT | No | PK | autoincrement() |
 | ma_chi_tiet | order_item_id | orderItemId | INT | No | FK -> order_items | Explicit input |
+| (added) | employee_id | employeeId | INT | Yes | FK -> employees, INDEX | NULL |
 | so_luong | quantity | quantity | SMALLINT UNSIGNED | No | - | Explicit input |
 | ly_do | reason | reason | VARCHAR(255) | No | - | Explicit input |
+| (added) | request_key | requestKey | VARCHAR(128) | Yes | UNIQUE | NULL (`utf8mb4_bin`) |
+| (added) | request_fingerprint | requestFingerprint | VARCHAR(64) | Yes | - | NULL |
 | ngay_tao | created_at | createdAt | TIMESTAMP(3) | No | - | now() |
 
 ## RefundRequest (`refund_requests`)
@@ -533,12 +536,39 @@ Source: `YEU_CAU_HOAN`.
 | so_tien | amount | amount | INT UNSIGNED | No | - | Explicit input |
 | ly_do | reason | reason | VARCHAR(255) | No | - | Explicit input |
 | trang_thai | status | status | ENUM(PENDING_APPROVAL,APPROVED,REJECTED,COMPLETED,FAILED) | No | - | Explicit input |
+| (added) | requested_by_id | requestedById | INT | Yes | FK -> employees, INDEX | NULL |
+| (added) | request_key | requestKey | VARCHAR(128) | Yes | UNIQUE | NULL (`utf8mb4_bin`) |
+| (added) | request_fingerprint | requestFingerprint | VARCHAR(64) | Yes | - | NULL |
+| (added) | returned_items | returnedItems | JSON | Yes | - | NULL |
 | ngay_tao | created_at | createdAt | TIMESTAMP(3) | No | - | now() |
 | ma_nv_duyet | reviewer_id | reviewerId | INT | Yes | FK -> employees | NULL |
 | can_cu | approval_basis | approvalBasis | VARCHAR(255) | Yes | - | NULL |
 | ngay_duyet | approved_at | approvedAt | TIMESTAMP(3) | Yes | - | NULL |
 | ma_giao_dich_hoan | refund_transaction_id | refundTransactionId | INT | Yes | UNIQUE FK -> payment_transactions | NULL |
 | (added) | updated_at | updatedAt | TIMESTAMP(3) | No | - | now(); Prisma @updatedAt |
+
+## ChargeAdjustmentRequest (`charge_adjustment_requests`)
+
+Added by migration `202612240003_refund_idempotency_and_charge_adjustments`. Approval-gated pre-collection waivers and discounts on an event surcharge or finalized room rental charge.
+
+| Source field | SQL column | Prisma field | Native type | Nullable | Keys/reference | Default/update |
+| --- | --- | --- | --- | --- | --- | --- |
+| (added) | id | id | INT | No | PK | autoincrement() |
+| (added) | event_surcharge_id | eventSurchargeId | INT | Yes | FK -> event_surcharges, INDEX | NULL |
+| (added) | room_rental_id | roomRentalId | INT | Yes | FK -> room_rentals, INDEX | NULL |
+| (added) | reduction_amount | reductionAmount | INT UNSIGNED | No | CHECK (`> 0`) | Explicit input |
+| (added) | reason | reason | VARCHAR(255) | No | CHECK (non-blank) | Explicit input |
+| (added) | status | status | ENUM(PENDING_APPROVAL,APPROVED,REJECTED) | No | - | Explicit input |
+| (added) | requested_by_id | requestedById | INT | No | FK -> employees, INDEX | Explicit input |
+| (added) | reviewer_id | reviewerId | INT | Yes | FK -> employees, INDEX | NULL |
+| (added) | approval_basis | approvalBasis | VARCHAR(255) | Yes | - | NULL |
+| (added) | reviewed_at | reviewedAt | TIMESTAMP(3) | Yes | - | NULL |
+| (added) | request_key | requestKey | VARCHAR(128) | Yes | UNIQUE | NULL (`utf8mb4_bin`) |
+| (added) | request_fingerprint | requestFingerprint | VARCHAR(64) | Yes | - | NULL |
+| (added) | created_at | createdAt | TIMESTAMP(3) | No | - | now() |
+| (added) | updated_at | updatedAt | TIMESTAMP(3) | No | - | now(); Prisma @updatedAt |
+
+All foreign keys use `RESTRICT`. CHECK constraints enforce single-source targeting (`event_surcharge_id` XOR `room_rental_id`), positive `reduction_amount`, non-blank `reason`, and non-null `reviewer_id`, `approval_basis`, and `reviewed_at` when `status` is not `PENDING_APPROVAL`.
 
 ## CashierShift (`cashier_shifts`)
 
@@ -744,6 +774,10 @@ Each mapping preserves the corresponding source meaning; report codes and existi
 
 `ChoDuyet` -> `PENDING_APPROVAL`, `DaDuyet` -> `APPROVED`, `TuChoi` -> `REJECTED`, `HoanTat` -> `COMPLETED`, `Loi` -> `FAILED`.
 
+### ChargeAdjustmentStatus (added)
+
+`PENDING_APPROVAL`, `APPROVED`, `REJECTED`.
+
 ### KHOAN_CHI_PHI.chi_tieu -> ExpenseCategory
 
 `F` -> `F`, `H1` -> `H1`, `H2` -> `H2`, `H3` -> `H3`, `H4` -> `H4`, `H5` -> `H5`.
@@ -780,7 +814,7 @@ All source payload identifiers must use the English fields above. For example RO
 
 CHECK constraints, opaque identifier collations, and `v_payment_allocation_orders` are authored in the migration. They are not recreated by a plain Prisma schema diff. See the design and verification report for mutation, source-tracing and soft-delete semantics.
 
-The migration explicitly selects InnoDB. Binary `utf8mb4_bin` comparison applies to `auth_sessions.id`, both invitation tokens, `verification_codes.code_hash`, `employees.password_hash`, `payment_transactions.bank_reference`, `payment_transactions.request_key`, `payment_transactions.webhook_payload_hash`, and `order_idempotency_keys.request_key`. Ordinary text retains `utf8mb4_unicode_ci`.
+The migration explicitly selects InnoDB. Binary `utf8mb4_bin` comparison applies to `auth_sessions.id`, both invitation tokens, `verification_codes.code_hash`, `employees.password_hash`, `payment_transactions.bank_reference`, `payment_transactions.request_key`, `payment_transactions.webhook_payload_hash`, `order_idempotency_keys.request_key`, `item_cancellation_requests.request_key`, `refund_requests.request_key`, and `charge_adjustment_requests.request_key`. Ordinary text retains `utf8mb4_unicode_ci`.
 
 ## Program management extension (2026-11-24)
 

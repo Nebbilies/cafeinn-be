@@ -6,6 +6,7 @@ import { expensePaths } from "./expenses-openapi.ts";
 import { profitReportPaths } from "./profit-reports-openapi.ts";
 import { auditLogPaths } from "./audit-logs-openapi.ts";
 import { collectionRefundPaths } from "./collection-refunds-openapi.ts";
+import { chargeAdjustmentPaths } from "./charge-adjustments-openapi.ts";
 import { operationalMetricPaths } from "./operational-metrics-openapi.ts";
 import { menuPaths } from "./menu-openapi.ts";
 import { eventInvitationPaths } from "./event-invitations-openapi.ts";
@@ -20,6 +21,7 @@ import { orderPaths } from "./orders-openapi.ts";
 import { paymentPaths, paymentSecuritySchemes } from "./payments-openapi.ts";
 import { rentalPaths } from "./rentals-openapi.ts";
 import { shiftPaths } from "./shifts-openapi.ts";
+import { refundPaths } from "./refunds-openapi.ts";
 
 export const openApiDocument = {
   openapi: "3.0.3",
@@ -72,6 +74,16 @@ export const openApiDocument = {
       description:
         "Order payable sources, collections, payment intents, reconciliation, customer display sessions, and receipt issuance.",
     },
+    {
+      name: "Refunds",
+      description:
+        "Item and order cancellations and refund request workflows.",
+    },
+    {
+      name: "Charge adjustments",
+      description:
+        "Approval-gated pre-collection waivers and reductions on event surcharges and finalized room rental charges.",
+    },
   ],
   components: {
     securitySchemes: {
@@ -90,6 +102,7 @@ export const openApiDocument = {
     ...profitReportPaths,
     ...auditLogPaths,
     ...collectionRefundPaths,
+    ...chargeAdjustmentPaths,
     ...operationalMetricPaths,
     ...menuPaths,
     ...eventInvitationPaths,
@@ -104,6 +117,7 @@ export const openApiDocument = {
     ...orderPaths,
     ...paymentPaths,
     ...shiftPaths,
+    ...refundPaths,
     "/api/v1/health": {
       get: {
         tags: ["Health"],

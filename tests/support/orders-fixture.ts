@@ -321,6 +321,61 @@ export function seedCollection(
   });
 }
 
+export function seedCashCollection(
+  db: PrismaClient,
+  input: {
+    shiftId: number;
+    orderId: number;
+    amount: number;
+    cashTendered?: number;
+    allocations: Prisma.PaymentAllocationUncheckedCreateWithoutTransactionInput[];
+  },
+) {
+  return db.paymentTransaction.create({
+    data: {
+      receivedInShiftId: input.shiftId,
+      kind: "COLLECTION",
+      method: "CASH",
+      amount: input.amount,
+      cashTendered: input.cashTendered ?? input.amount,
+      status: "SUCCEEDED",
+      targetOrderId: input.orderId,
+      paymentAllocations: { create: input.allocations },
+    },
+    include: { paymentAllocations: true },
+  });
+}
+
+export function seedRefundRequest(
+  db: PrismaClient,
+  input: {
+    allocationId: number;
+    amount: number;
+    status: "PENDING_APPROVAL" | "APPROVED" | "REJECTED" | "COMPLETED" | "FAILED";
+    reason?: string;
+    requestedById?: number;
+    reviewerId?: number;
+  },
+) {
+  const decided =
+    input.status === "APPROVED" ||
+    input.status === "REJECTED" ||
+    input.status === "COMPLETED";
+  const reviewerId = decided && input.reviewerId !== undefined ? input.reviewerId : null;
+  return db.refundRequest.create({
+    data: {
+      allocationId: input.allocationId,
+      amount: input.amount,
+      reason: input.reason ?? "Test refund request",
+      status: input.status,
+      requestedById: input.requestedById ?? null,
+      reviewerId,
+      approvalBasis: decided ? "Verified by supervisor" : null,
+      approvedAt: decided ? POS_NOON : null,
+    },
+  });
+}
+
 /** Seed a two-room rental transfer chain linked by a `ROOM_MOVED` audit entry. */
 export async function seedTransferChain(
   db: PrismaClient,
@@ -371,4 +426,71 @@ export async function withClosedShift(
       data: { closedAt: null },
     });
   }
+}
+
+/** Password of the refund-duty accounts created by `seedRefundStaff`. */
+export const REFUND_STAFF_PASSWORD = "refund-duty-Pass-123";
+
+/**
+ * The grants the refund and charge-adjustment suites sign in with: one cashier
+ * holding `sales.manage` and `refunds.request`, and one duty manager holding
+ * `refunds.approve`. Pass `{ reuseOrderStaff: true }` when `seedOrderStaff`
+ * already created `sales.manage` and the `SALES_STAFF` role.
+ */
+export async function seedRefundStaff(
+  db: PrismaClient,
+  options: { reuseOrderStaff?: boolean } = {},
+) {
+  const refundRequest = await db.permission.create({
+    data: { code: "refunds.request" },
+  });
+  const refundApprove = await db.permission.create({
+    data: { code: "refunds.approve" },
+  });
+  let salesRoleId: number;
+  if (options.reuseOrderStaff) {
+    const salesRole = await db.role.findUniqueOrThrow({
+      where: { name: "SALES_STAFF" },
+    });
+    await db.rolePermission.create({
+      data: { roleId: salesRole.id, permissionId: refundRequest.id },
+    });
+    salesRoleId = salesRole.id;
+  } else {
+    const salesManage = await db.permission.create({
+      data: { code: "sales.manage" },
+    });
+    const salesRole = await db.role.create({
+      data: {
+        name: "SALES_STAFF",
+        rolePermissions: {
+          create: [
+            { permissionId: salesManage.id },
+            { permissionId: refundRequest.id },
+          ],
+        },
+      },
+    });
+    salesRoleId = salesRole.id;
+  }
+  const managerRole = await db.role.create({
+    data: {
+      name: "ADMIN",
+      rolePermissions: { create: [{ permissionId: refundApprove.id }] },
+    },
+  });
+  const passwordHash = await hashPassword(REFUND_STAFF_PASSWORD);
+  const cashier = await createStaffAccount(
+    db,
+    "refund-cashier",
+    salesRoleId,
+    passwordHash,
+  );
+  const manager = await createStaffAccount(
+    db,
+    "refund-manager",
+    managerRole.id,
+    passwordHash,
+  );
+  return { cashier, manager };
 }

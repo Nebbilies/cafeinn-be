@@ -179,6 +179,23 @@ export function linkRentalChargeOrder(
   });
 }
 
+/**
+ * Rewrite the finalized room-charge amount of one locked rental. Check-in,
+ * check-out, and readiness state stay untouched; callers own the decision that
+ * the new amount never falls below what was already collected.
+ */
+export function updateRentalAmountRow(
+  tx: Transaction,
+  rentalId: number,
+  amount: number,
+) {
+  return tx.roomRental.update({
+    where: { id: rentalId },
+    data: { amount },
+    select: { id: true, amount: true },
+  });
+}
+
 const rentalDetailSelect = {
   id: true,
   roomId: true,
