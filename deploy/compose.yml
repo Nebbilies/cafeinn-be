@@ -40,11 +40,11 @@ services:
       PAYMENT_WEBHOOK_MAX_DRIFT_SECONDS: "${PAYMENT_WEBHOOK_MAX_DRIFT_SECONDS:-300}"
       # Optional fields below fail Zod startup validation if passed as empty string ("").
       # Uncomment only when configured with non-empty valid values:
-      # TRUSTED_PROXY_IP: ${TRUSTED_PROXY_IP}
-      # VIETQR_BANK_BIN: ${VIETQR_BANK_BIN}
-      # VIETQR_ACCOUNT_NUMBER: ${VIETQR_ACCOUNT_NUMBER}
-      # VIETQR_ACCOUNT_NAME: ${VIETQR_ACCOUNT_NAME}
-      # PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET}
+      TRUSTED_PROXY_IP: ${TRUSTED_PROXY_IP}
+      VIETQR_BANK_BIN: ${VIETQR_BANK_BIN}
+      VIETQR_ACCOUNT_NUMBER: ${VIETQR_ACCOUNT_NUMBER}
+      VIETQR_ACCOUNT_NAME: ${VIETQR_ACCOUNT_NAME}
+      PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET}
     # entrypoint.sh starts sshd on port 22 (reachable directly from vpn-cafeinn at CAFEINN_API_IP:22
     # and from Tailnet at TAILSCALE_BIND_IP:SSH_PORT, protected by host DOCKER-USER and INPUT
     # isolation plus Docker userns-remap), then drops privileges to node via setpriv.
