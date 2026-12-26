@@ -98,7 +98,7 @@ Existing shift databases can apply the additive drawer request-ID migration with
 | `PORT` | `4000`. |
 | `CORS_ORIGIN` | Defaults to `http://localhost:3000`. Use one HTTP(S) origin, or `*` for cookie-free cross-origin access with staff cookies limited to the default portal origin. |
 | `LOG_LEVEL` | `info`; supports Pino levels and `silent`. |
-| `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM` | Shared mail transport. Defaults target local Mailpit at `127.0.0.1:1025` with sender `cafeinn@example.com`. |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, `SMTP_USER`, `SMTP_PASS` | Shared mail transport. Defaults target local Mailpit at `127.0.0.1:1025` with sender `cafeinn@example.com`. `SMTP_USER` and `SMTP_PASS` are optional for SMTP AUTH and must either both be set or both be omitted. |
 | `PUBLIC_APP_ORIGIN` | Required for artist invitations. Use the backend origin and HTTPS in production. |
 | `EVENT_INVITATION_SECRET` | Required for artist invitations. Set a unique random key containing at least 32 characters. |
 | `RECOVERY_SECRET` | Required for staff password recovery. Use a separate key. |

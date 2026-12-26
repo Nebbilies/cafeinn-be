@@ -12,10 +12,14 @@ export async function sendMail({ to, subject, text, html }: { to: string; subjec
   const family = isIP(env.SMTP_HOST);
   const isLoopback = env.SMTP_HOST.toLowerCase() === 'localhost' ||
     (family !== 0 && loopback.check(env.SMTP_HOST, family === 4 ? 'ipv4' : 'ipv6'));
+  const auth = env.SMTP_USER && env.SMTP_PASS
+    ? { user: env.SMTP_USER, pass: env.SMTP_PASS }
+    : undefined;
   const transport = nodemailer.createTransport({
     host: env.SMTP_HOST,
     port: env.SMTP_PORT,
     requireTLS: !isLoopback,
+    ...(auth ? { auth } : {}),
     connectionTimeout: 5000,
     socketTimeout: 10000,
     socketCloseTimeout: 0,

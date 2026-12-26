@@ -54,6 +54,8 @@ const environmentSchema = z.object({
   SMTP_HOST: z.string().min(1).default('127.0.0.1'),
   SMTP_PORT: z.coerce.number().int().min(1).max(65535).default(1025),
   SMTP_FROM: z.email().default('cafeinn@example.com'),
+  SMTP_USER: z.string().trim().min(1).optional(),
+  SMTP_PASS: z.string().min(1).optional(),
   RECOVERY_SECRET: z.string().min(32).optional(),
   EVENT_INVITATION_SECRET: z.string().min(32).optional(),
   EVENT_BOOKING_SECRET: z.string().min(32).optional(),
@@ -151,6 +153,9 @@ export function readEnvironment(source: NodeJS.ProcessEnv = process.env): Enviro
     result.data.ROOM_AVAILABILITY_STAFF_RATE_LIMIT_PER_MINUTE)
     throw new Error('Invalid environment fields: ROOM_AVAILABILITY_PUBLIC_RATE_LIMIT_PER_MINUTE ' +
       '(must be lower than ROOM_AVAILABILITY_STAFF_RATE_LIMIT_PER_MINUTE)');
+  if (Boolean(result.data.SMTP_USER) !== Boolean(result.data.SMTP_PASS))
+    throw new Error('Invalid environment fields: SMTP_USER, SMTP_PASS ' +
+      '(must both be set or both omitted)');
   return {
     ...result.data,
     CORS_ORIGIN: corsOrigin === '*' ? corsOrigin : new URL(corsOrigin).origin,

@@ -22,10 +22,12 @@ services:
       CORS_ORIGIN: ${CORS_ORIGIN}
       PUBLIC_APP_ORIGIN: ${PUBLIC_APP_ORIGIN}
       EVENT_BOOKING_ORIGIN: ${EVENT_BOOKING_ORIGIN}
-      SMTP_HOST: ${SMTP_HOST:-127.0.0.1}
-      # Non-loopback SMTP hosts require STARTTLS (no SMTP auth credentials are read by mail.service.ts).
+      SMTP_HOST: ${SMTP_HOST:-smtp-relay.brevo.com}
+      # Non-loopback SMTP hosts require STARTTLS. SMTP_USER and SMTP_PASS must both be set or both omitted.
       SMTP_PORT: "${SMTP_PORT:-587}"
       SMTP_FROM: ${SMTP_FROM:-cafeinn@phanm.int.eu.org}
+      SMTP_USER: ${SMTP_USER}
+      SMTP_PASS: ${SMTP_PASS}
       RECOVERY_SECRET: ${RECOVERY_SECRET}
       EVENT_INVITATION_SECRET: ${EVENT_INVITATION_SECRET}
       EVENT_BOOKING_SECRET: ${EVENT_BOOKING_SECRET}
