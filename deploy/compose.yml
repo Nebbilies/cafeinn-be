@@ -2,17 +2,17 @@ services:
   api:
     image: ${CAFEINN_IMAGE:?Set CAFEINN_IMAGE to ghcr.io/nebbilies/cafeinn-be:sha-<commit>}
     networks:
-      - cafeinn
+      cafeinn:
+        ipv4_address: ${CAFEINN_API_IP:-172.24.0.10}
     dns:
       - 1.1.1.1
       - 8.8.8.8
     ports:
-      # Bind explicitly to OpenVPN (vpn-cafeinn) and Tailnet (tailscale0) host IPs; never 0.0.0.0.
+      # OpenVPN (vpn-cafeinn) clients route directly to CAFEINN_SUBNET (CAFEINN_API_IP:22 and :4000).
+      # Publish host ports only on tailscale0 (for e2 Nginx reverse proxy and Tailnet access); never 0.0.0.0.
       # Requires net.ipv4.ip_nonlocal_bind=1 on the host for reboot resilience and DOCKER-USER
-      # isolation on CAFEINN_SUBNET (see host firewall config).
-      - "${VPN_BIND_IP:?Set VPN_BIND_IP to the OpenVPN gateway IP (e.g. 10.155.0.65)}:${API_PORT:-4000}:${PORT:-4000}"
+      # plus INPUT isolation on CAFEINN_SUBNET (see host firewall config).
       - "${TAILSCALE_BIND_IP:?Set TAILSCALE_BIND_IP to the host Tailscale IP}:${API_PORT:-4000}:${PORT:-4000}"
-      - "${VPN_BIND_IP}:${SSH_PORT:-2222}:22"
       - "${TAILSCALE_BIND_IP}:${SSH_PORT:-2222}:22"
     environment:
       NODE_ENV: ${NODE_ENV:-production}
@@ -45,9 +45,9 @@ services:
       # VIETQR_ACCOUNT_NUMBER: ${VIETQR_ACCOUNT_NUMBER}
       # VIETQR_ACCOUNT_NAME: ${VIETQR_ACCOUNT_NAME}
       # PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET}
-    # entrypoint.sh starts sshd on port 22 (published only on VPN_BIND_IP and TAILSCALE_BIND_IP
-    # at SSH_PORT, protected by host DOCKER-USER isolation and Docker userns-remap), then drops
-    # privileges to node via setpriv.
+    # entrypoint.sh starts sshd on port 22 (reachable directly from vpn-cafeinn at CAFEINN_API_IP:22
+    # and from Tailnet at TAILSCALE_BIND_IP:SSH_PORT, protected by host DOCKER-USER and INPUT
+    # isolation plus Docker userns-remap), then drops privileges to node via setpriv.
     restart: unless-stopped
 
 networks:
